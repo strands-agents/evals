@@ -6,6 +6,7 @@ from typing_extensions import Any
 
 from ..tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
+from ._trace_index import TraceIndex
 from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.case_prompt_template import compose_test_prompt
@@ -37,6 +38,7 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
         include_inputs: bool = True,
         name: str | None = None,
         tools: list[Any] | None = None,
+        disclosure: str = "auto",
     ):
         super().__init__(name=name)
         self.rubric = rubric
@@ -50,6 +52,7 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
             *(tools or []),
         ]
         self.system_prompt = system_prompt
+        self.disclosure = self._validate_disclosure(disclosure)
 
     def update_trajectory_description(self, new_description: dict) -> None:
         """
@@ -70,19 +73,14 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
         Returns:
             The results of the evaluation as EvaluationOutput.
         """
+        evaluation_prompt, disclosure_tools = self._render_with_disclosure(
+            evaluation_case, lambda idx: self._compose(evaluation_case, idx)
+        )
         evaluator_agent = Agent(
             model=self.model,
             system_prompt=self.system_prompt,
-            tools=self._tools,
-            callback_handler=None,
-            plugins=[JudgeToolGuard()],
-        )
-        evaluation_prompt = compose_test_prompt(
-            evaluation_case=evaluation_case,
-            rubric=self.rubric,
-            include_inputs=self.include_inputs,
-            uses_trajectory=True,
-            trajectory_description=self.trajectory_description,
+            tools=[*self._tools, *disclosure_tools],
+            callback_handler=None, plugins=[JudgeToolGuard()],
         )
         result = evaluator_agent(evaluation_prompt, structured_output_model=EvaluationOutput)
         return [cast(EvaluationOutput, result.structured_output)]
@@ -97,19 +95,26 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
         Returns:
             The results of the evaluation as EvaluationOutput.
         """
+        evaluation_prompt, disclosure_tools = self._render_with_disclosure(
+            evaluation_case, lambda idx: self._compose(evaluation_case, idx)
+        )
         evaluator_agent = Agent(
             model=self.model,
             system_prompt=self.system_prompt,
-            tools=self._tools,
-            callback_handler=None,
-            plugins=[JudgeToolGuard()],
+            tools=[*self._tools, *disclosure_tools],
+            callback_handler=None, plugins=[JudgeToolGuard()],
         )
-        evaluation_prompt = compose_test_prompt(
+        result = await evaluator_agent.invoke_async(evaluation_prompt, structured_output_model=EvaluationOutput)
+        return [cast(EvaluationOutput, result.structured_output)]
+
+    def _compose(self, evaluation_case: EvaluationData[InputT, OutputT], trace_index: TraceIndex | None) -> str:
+        """Compose the trajectory judge prompt, substituting the trace overview on overflow."""
+        override = self._disclosed_trace_section(trace_index) if trace_index is not None else None
+        return compose_test_prompt(
             evaluation_case=evaluation_case,
             rubric=self.rubric,
             include_inputs=self.include_inputs,
             uses_trajectory=True,
             trajectory_description=self.trajectory_description,
+            trajectory_override=override,
         )
-        result = await evaluator_agent.invoke_async(evaluation_prompt, structured_output_model=EvaluationOutput)
-        return [cast(EvaluationOutput, result.structured_output)]
