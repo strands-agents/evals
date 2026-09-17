@@ -9,7 +9,7 @@ from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.trace import EvaluationLevel, SessionLevelInput
 from ._trace_index import TraceIndex
 from ._judge_tools import JudgeToolGuard
-from .evaluator import Evaluator
+from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.goal_success_rate import get_assertion_template, get_template
 
 
@@ -75,7 +75,7 @@ class GoalSuccessRateEvaluator(Evaluator[InputT, OutputT]):
         system_prompt: str | None = None,
         assertion_system_prompt: str | None = None,
         name: str | None = None,
-        disclosure: str = "auto",
+        disclosure: DisclosureMode = "auto",
     ):
         super().__init__(name=name)
         self.system_prompt = system_prompt if system_prompt is not None else get_template(version).SYSTEM_PROMPT
