@@ -1,4 +1,4 @@
-"""The run directory: `run.json`, the event log, transcripts, effects, and per-candidate file copies."""
+"""The run directory: `run.json`, the event log, transcripts, effects, and the file copies."""
 
 from __future__ import annotations
 
@@ -51,9 +51,11 @@ class RunDirectory:
     `events.jsonl` (the only source of truth on resume), `transcripts/<hash>.json` (each trajectory once,
     a `Session` with each distinct message stored once, named by the first 16 hex of the sha256 of the
     file's canonical JSON; `load_transcript` reads one back), `effects.json`, the review diffs,
-    `result.json` (the whole result, written last; it names transcripts by hash),
-    `candidates/<id>/optimization_files/` (only when a value reaches the agent as a path), and `run.lock`
-    (empty; made by the first `lock()`). No per-candidate values, trial, or report files.
+    `result.json` (the whole result, written last; it names transcripts by hash), `files/` (only when a
+    value reaches the agent as a path, or a `build_task` reads `BuildContext.workspace`): `files/snapshot/`,
+    the file-backed folders as the run's first copy found them, and `files/<16 hex>/`, one copy made from it
+    per distinct set of file-backed values; and `run.lock` (empty; made by the first `lock()`). No
+    per-candidate values, trial, or report files.
 
     One writer per run. `open` only reads (`EventLog` cuts off a killed write's last line at its first append,
     not when it opens the log), and a writer calls `lock()` before it appends to a run it opened or created.
@@ -211,9 +213,17 @@ class RunDirectory:
         if held is not None:
             _release(held)
 
-    def workspace(self, candidate_id: str) -> Path:
-        """`<root>/candidates/<id>/optimization_files/`."""
-        return self.root / "candidates" / candidate_id / "optimization_files"
+    def file_copy(self, copy_key: str) -> Path:
+        """`<root>/files/<first 16 hex of copy_key>/`: the copy for one set of file-backed values.
+
+        `copy_key` is the sha256 of those values (`Space._copy_key`), so every candidate holding them shares
+        one copy.
+        """
+        return self.root / "files" / copy_key[:16]
+
+    def file_snapshot(self) -> Path:
+        """`<root>/files/snapshot/`: the file-backed folders as the run's first copy found them."""
+        return self.root / "files" / "snapshot"
 
     def save_candidate(self, candidate: Candidate, **fields: Any) -> int:
         """Append the `propose` event and return the candidate's display number.
