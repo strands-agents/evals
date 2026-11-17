@@ -28,6 +28,7 @@ from strands.context_manager import ContextState, Offload
 from strands.hooks.events import AfterToolCallEvent
 from strands.models.bedrock import BedrockModel
 from strands.models.model import CacheConfig, Model
+from strands.types.agent import Limits
 from strands.types.content import Message
 from strands.types.exceptions import MaxTokensReachedException
 from strands.types.tools import AgentTool
@@ -125,7 +126,7 @@ _RETRY_DELAY = 4
 _MAX_RETRY_DELAY = 240
 _CUT_OFF_RETRIES = 2  # replies cut at the output limit sent back per conversation; the next one is raised
 _RATIONALE_CHARS = 2_000
-_FALLBACK_RATIONALE = "rewritten by Reflection"  # when the agent's first call ends with no text
+_FALLBACK_RATIONALE = "rewritten by Reflection"  # when the agent's first call ends with no text, or at a limit
 _VERBATIM_CHARS = 40  # a run this long copied from a shown trial is a leak
 
 
@@ -167,6 +168,13 @@ class Reflection(Proposer):
     dropped. A submitted value over its `size_cap` is sent back, in the same conversation, to be shortened, up to
     `over_limit_retries` times; one still over is dropped and the parent's value kept.
 
+    Each proposal (one agent, with its send-backs and its model calls tried again) has a turn limit, `max_turns`
+    model turns, and a time limit, `max_seconds` from its agent's first turn. At the turn limit the last allowed
+    turn's tool calls still run; at the time limit the agent is cancelled where it is (a model call cut off there
+    reports no tokens, and a wait before a model call is tried again ends) and its shell commands are killed.
+    Either way nothing more is sent back, what was submitted by then goes through the guardrails as usual, and the
+    patch's `state["stopped_by"]` names the limit (`"max_turns"`, `"max_seconds"`, or None).
+
     Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows; use WSL or a Linux container there).
 
     Attributes:
@@ -188,6 +196,8 @@ class Reflection(Proposer):
         max_tokens: int | None = None,
         model_attempts: int = _MODEL_ATTEMPTS,
         max_retry_delay: int = _MAX_RETRY_DELAY,
+        max_turns: int | None = 100,
+        max_seconds: float | None = 3600,
     ):
         """Configure the proposer agent.
 
@@ -215,18 +225,22 @@ class Reflection(Proposer):
             model_attempts: Tries per model call on a throttle or another transient error (a service error, a
                 timeout, a lost connection). Other errors are raised at once.
             max_retry_delay: The longest wait, in seconds, between those tries; waits double from 4 s.
+            max_turns: The most model turns one proposal's agent takes, over its first reply and its send-backs;
+                None for no limit.
+            max_seconds: The most seconds one proposal's agent runs, from its first turn, over its send-backs and
+                the waits before a model call is tried again; None for no limit.
 
-        These three are not in `config()`, so a run may resume with other values.
+        These five are not in `config()`, so a run may resume with other values.
 
         Raises:
             TypeError: `model` is not a `Model`, a model id, or None, `system_prompt` is not a string,
                 `success_threshold` is not a number or None, `over_limit_retries` is not an integer, `shell_env`
-                is not a mapping of strings to strings, `max_tokens` is not an integer or None, or
-                `model_attempts` or `max_retry_delay` is not an integer.
+                is not a mapping of strings to strings, `max_tokens` or `max_turns` is not an integer or None,
+                `model_attempts` or `max_retry_delay` is not an integer, or `max_seconds` is not a number or None.
             ValueError: `success_threshold` is outside [0, 1], `over_limit_retries` is below 0, a `shell_env` name
                 holds `=` or NUL or a value holds NUL, the `PATH` in `shell_env` has no `bash` on it, `max_tokens`
-                is below 1, `max_tokens` is given with a `Model`, `model_attempts` is below 1, or `max_retry_delay`
-                is below 0.
+                is below 1, `max_tokens` is given with a `Model`, `model_attempts` is below 1, `max_retry_delay`
+                is below 0, `max_turns` is below 1, or `max_seconds` is not a finite number above 0.
         """
         if model is not None and not isinstance(model, (Model, str)):
             raise TypeError(f"Reflection(model=...) takes a Model, a model id, or None, not {model!r}")
@@ -258,6 +272,16 @@ class Reflection(Proposer):
                 raise TypeError(f"Reflection({setting}=...) must be an integer, not {number!r}")
             if number < least:
                 raise ValueError(f"Reflection({setting}=...) must be {least} or more, not {number!r}")
+        if max_turns is not None:
+            if not isinstance(max_turns, int) or isinstance(max_turns, bool):
+                raise TypeError(f"Reflection(max_turns=...) must be an integer or None, not {max_turns!r}")
+            if max_turns < 1:
+                raise ValueError(f"Reflection(max_turns=...) must be 1 or more, not {max_turns!r}")
+        if max_seconds is not None:
+            if not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool):
+                raise TypeError(f"Reflection(max_seconds=...) must be a number or None, not {max_seconds!r}")
+            if not math.isfinite(max_seconds) or max_seconds <= 0:
+                raise ValueError(f"Reflection(max_seconds=...) must be a finite number above 0, not {max_seconds!r}")
         # Error messages name a variable, never print a value: values may be secrets.
         if shell_env is not None and not isinstance(shell_env, Mapping):
             raise TypeError(f"Reflection(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
@@ -285,6 +309,8 @@ class Reflection(Proposer):
         self.max_tokens = max_tokens
         self.model_attempts = model_attempts
         self.max_retry_delay = max_retry_delay
+        self.max_turns = max_turns
+        self.max_seconds = max_seconds
         self.refused: list[dict[str, Any]] = []
         self._shell_env = env
         self._warned = False
@@ -338,8 +364,8 @@ class Reflection(Proposer):
         The call's three folders (`traces`, `versions`, `work`) are made inside one temp folder of its own, which the
         shell lets the agent name: a model that `cd`s to the folder holding them, or reads `../versions/...` from
         `work`, is not refused. Writing the evidence and the guardrails run in a worker thread, so concurrent calls
-        keep streaming; a shell command still running when the call ends (cancelled) is killed before its folders are
-        removed."""
+        keep streaming; a shell command still running when the call ends (cancelled, or at its time limit) is killed
+        before its folders are removed."""
         keys = list(request.keys)
         parent = dict(request.parent.values)
         running: set[subprocess.Popen[bytes]] = set()
@@ -384,11 +410,20 @@ class Reflection(Proposer):
             refused: list[dict[str, Any]] = []
             rejected: list[dict[str, str]] = []
             submitted: dict[str, str] = {}
+            deadline = None if self.max_seconds is None else time.monotonic() + self.max_seconds
             agent = Agent(
                 model=self._model(),
                 system_prompt=prompt + SUBMIT_INSTRUCTIONS,
                 tools=[
-                    _confined_shell(work, [traces, versions, work], refused, root, running, shell_env=self._shell_env),
+                    _confined_shell(
+                        work,
+                        [traces, versions, work],
+                        refused,
+                        root,
+                        running,
+                        shell_env=self._shell_env,
+                        deadline=deadline,
+                    ),
                     _submit_tool(work, submitted, keys, parent, rejected, caps),
                 ],
                 # At 85% of the model's context window the messages between the first few and the last ones (the
@@ -416,7 +451,9 @@ class Reflection(Proposer):
             agent.add_hook(_cap_tool_output, AfterToolCallEvent)
             started = time.monotonic()
             try:
-                params, rationale, revised = await self._converse(agent, message, submitted, caps, rejected)
+                params, rationale, revised, stopped = await self._converse(
+                    agent, message, submitted, caps, rejected, deadline
+                )
             except Exception:  # a cancellation (not an `Exception`) propagates with no event
                 self.refused.extend(refused)
                 # The agent ran, and no patch will carry its spend.
@@ -424,6 +461,8 @@ class Reflection(Proposer):
                 raise
             usage = _agent_usage(agent, time.monotonic() - started, self._model_id())
             self.refused.extend(refused)
+            if stopped is not None:
+                logger.warning("limit=<%s> | reflection agent stopped at its turn or time limit", stopped)
             try:
                 updates, dropped, screened = await asyncio.to_thread(_guard, request, params or {}, keys, parent)
             except Exception:
@@ -441,6 +480,7 @@ class Reflection(Proposer):
             "dropped": dropped,
             "rejected": [{"name": k, "reason": r[:300]} for reasons in rejected for k, r in reasons.items()][:10],
             "refused": refused[:10],
+            "stopped_by": stopped,
             "digest": {
                 "sha256": hashlib.sha256(evidence.digest_text.encode()).hexdigest(),
                 "chars": len(evidence.digest_text),
@@ -456,7 +496,8 @@ class Reflection(Proposer):
         submitted: dict[str, str],
         caps: Mapping[str, int | None],
         rejected: list[dict[str, str]],
-    ) -> tuple[dict[str, str] | None, str, list[dict[str, int]]]:
+        deadline: float | None,
+    ) -> tuple[dict[str, str] | None, str, list[dict[str, int]], str | None]:
         """Send the task message, then send back, in the same conversation and up to `over_limit_retries` times, a
         submission with values over their `size_cap` (`over_limit_message`) or a turn that ended with nothing
         accepted on a refused submission (`REFUSED`); each new submission replaces the values it gives.
@@ -464,17 +505,21 @@ class Reflection(Proposer):
         A reply cut at the model's output limit is answered with `CUT_OFF` in the same conversation (Strands has
         already added the reply, its tool calls replaced by notes), up to `_CUT_OFF_RETRIES` times in all.
 
+        Nothing is sent back, for either reason, once the proposal's turns (`max_turns`) or time (`deadline`, a
+        `time.monotonic()`) ran out (`_invoke`).
+
         Returns:
             What was submitted (None for nothing), the rationale (the first call's final text, after any cut-off
-            send-backs, capped at `_RATIONALE_CHARS`; `_FALLBACK_RATIONALE` when it has none), and the lengths sent
-            back to be shortened.
+            send-backs, capped at `_RATIONALE_CHARS`; `_FALLBACK_RATIONALE` when it has none or was stopped at a
+            limit), the lengths sent back to be shortened, and the limit that ended the conversation (`"max_turns"`,
+            `"max_seconds"`, or None).
 
         Raises:
             MaxTokensReachedException: A reply was cut at the output limit after `_CUT_OFF_RETRIES` send-backs.
         """
         cut_offs = 0
 
-        async def send(text: str, *, pin: bool = True) -> AgentResult:
+        async def send(text: str, *, pin: bool = True) -> tuple[AgentResult | None, str | None]:
             nonlocal cut_offs
             while True:
                 # A send-back is pinned, so elision keeps it while the agent is still answering it (the SDK strips
@@ -485,7 +530,7 @@ class Reflection(Proposer):
                     "metadata": {"custom": {"pinned": True}},
                 }
                 try:
-                    return await agent.invoke_async([pinned] if pin else text)
+                    return await _invoke(agent, [pinned] if pin else text, self.max_turns, deadline)
                 except MaxTokensReachedException as error:
                     if cut_offs == _CUT_OFF_RETRIES:
                         raise MaxTokensReachedException(
@@ -496,8 +541,9 @@ class Reflection(Proposer):
                     text, pin = CUT_OFF, True
 
         before = len(rejected)
-        result = await send(message, pin=False)
-        rationale = (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
+        result, stopped = await send(message, pin=False)
+        reply = "" if stopped is not None else str(result)  # an agent stopped at a limit gave no final reply
+        rationale = (reply.strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
         params: dict[str, str] | None = dict(submitted) or None
         submitted.clear()
         revised: list[dict[str, int]] = []
@@ -506,19 +552,23 @@ class Reflection(Proposer):
                 k: (len(v), cap) for k, v in (params or {}).items() if (cap := caps.get(k)) is not None and len(v) > cap
             }
             if params and over:
-                revised.append({k: n for k, (n, _) in over.items()})
                 text = over_limit_message(over)
             elif not params and len(rejected) > before:
                 refusal = "Refused, nothing was submitted:\n" + "\n".join(f"{k}: {r}" for k, r in rejected[-1].items())
                 text = REFUSED.format(refusal=refusal)
             else:
                 break
+            stopped = stopped or _limit_reached(agent, self.max_turns, deadline)
+            if stopped is not None:  # a send-back is due, but the proposal has no turn or time left for it
+                break
+            if over:
+                revised.append({k: n for k, (n, _) in over.items()})
             before = len(rejected)
-            await send(text)
+            _, stopped = await send(text)
             if submitted:
                 params = {**(params or {}), **submitted}
                 submitted.clear()
-        return params, rationale, revised
+        return params, rationale, revised, stopped
 
     def _model(self) -> Model:
         """The proposer's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
@@ -562,7 +612,7 @@ class Reflection(Proposer):
     def config(self) -> dict[str, Any]:
         """Model id, the sha256 of the system prompt (None for the default prompt), `success_threshold`, and
         `over_limit_retries`. `shell_env` is left out (its values may be secrets), so a run may resume with a
-        different one."""
+        different one; so are `max_tokens`, `model_attempts`, `max_retry_delay`, `max_turns` and `max_seconds`."""
         if isinstance(self.model, str):
             model_id: str | None = self.model
         elif self.model is None:
@@ -576,6 +626,51 @@ class Reflection(Proposer):
             "success_threshold": self.success_threshold,
             "over_limit_retries": self.over_limit_retries,
         }
+
+
+def _limit_reached(agent: Agent, turns: int | None, deadline: float | None) -> str | None:
+    """The proposal's limit that leaves `agent` no further turn: `"max_turns"` once it has taken `turns` (model calls,
+    counted as event-loop cycles), `"max_seconds"` once `deadline` (`time.monotonic()`) has passed, else None."""
+    if turns is not None and agent.event_loop_metrics.cycle_count >= turns:
+        return "max_turns"
+    if deadline is not None and time.monotonic() >= deadline:
+        return "max_seconds"
+    return None
+
+
+async def _invoke(
+    agent: Agent, prompt: str | list[Message], turns: int | None, deadline: float | None
+) -> tuple[AgentResult | None, str | None]:
+    """Send `prompt` to `agent` within the proposal's limits: Strands' turn limit for the turns it has left (the last
+    turn's tool calls still run), and a task cancelled at `deadline` wherever the agent is, in a model stream that
+    never ends, a wait before a model call is tried again, or a running tool.
+
+    The agent runs in a task of its own, so that how it ends once cancelled (a `CancelledError`, or an error a model
+    raises instead) never reads as its own failure, and a cancellation of this call always propagates.
+
+    Returns:
+        The agent's result (None when a limit was reached before it replied) and the limit that ended it
+        (`"max_turns"`, `"max_seconds"`, or None).
+
+    Raises:
+        Exception: The agent's own error, before the deadline.
+    """
+    stopped = _limit_reached(agent, turns, deadline)
+    if stopped is not None:
+        return None, stopped
+    limits: Limits | None = None if turns is None else {"turns": turns - agent.event_loop_metrics.cycle_count}
+    task = asyncio.create_task(agent.invoke_async(prompt, limits=limits))
+    task.add_done_callback(lambda ended: ended.cancelled() or ended.exception())  # read, so asyncio never logs it
+    try:
+        done, _ = await asyncio.wait({task}, timeout=None if deadline is None else deadline - time.monotonic())
+    finally:
+        if not task.done():  # the deadline passed, or this call was cancelled
+            task.cancel()
+            await asyncio.wait({task})
+    if not done:
+        return None, "max_seconds"
+    result = task.result()
+    return result, "max_turns" if result.stop_reason == "limit_turns" else None
 
 
 def _outside(command: str, roots: Sequence[str], cwd: str, home: str | None = None) -> list[str]:
@@ -638,6 +733,7 @@ def _confined_shell(
     running: set[subprocess.Popen[bytes]] | None = None,
     *,
     shell_env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
 ) -> AgentTool:
     """A shell tool that runs each command with `bash -c` in `work` (also `HOME` and `TMPDIR`) and no standard input,
     and refuses a command naming a path outside `roots` and `home` (`_outside`), appending it to `refused`. Its
@@ -648,8 +744,9 @@ def _confined_shell(
     Each command runs in its own process group, killed when `bash` exits or its timeout passes, so a process it left
     in the background neither holds the call open until the timeout nor outlives it; `bash` is reaped only after, so
     its process id (the group's) can't be reused first. While it runs it is in `running`, for the caller to kill when
-    the call ends early (cancelled). Output that isn't valid UTF-8 (a `head -c` cutting a character) is decoded with
-    replacement characters."""
+    the call ends early (cancelled, or at its time limit); with a `deadline` (`time.monotonic()`), a command's timeout
+    is also cut to the seconds left before it, rounded up (at least 1). Output that isn't valid UTF-8 (a `head -c`
+    cutting a character) is decoded with replacement characters."""
     env = {name: os.environ[name] for name in _INHERITED_ENV if name in os.environ}
     env.update(shell_env or {})
     env.pop("OLDPWD", None)
@@ -678,6 +775,8 @@ def _confined_shell(
                 f"folders and write only in your working folder, {work}.{shared}"
             )
         timeout = min(max(timeout, 1), 3600)
+        if deadline is not None:  # never past it, even for a command that starts as the agent is stopped
+            timeout = min(timeout, max(math.ceil(deadline - time.monotonic()), 1))
         # Files, not pipes: a background process holding a pipe open would keep the call waiting until it exits.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             process = subprocess.Popen(
