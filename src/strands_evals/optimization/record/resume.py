@@ -88,6 +88,8 @@ class ResumeState:
         fits: Each `fit` event, in order: fitted ones are refitted, unfitted ones without an error kept the
             previous fit, ones with an error mean no fit in use from there.
         iterations: Rebuilt from the events, so the result covers the whole run.
+        best_after: Each closed iteration's `iteration_end` `best_after`, in order; the patience count is
+            replayed from them.
         finalists: Already chosen by the end phase, reused rather than re-ranked.
         validation: The end phase already picked; only the test report is left.
         is_test_done: A `test` event exists, so the end phase is finished (a None `test` is a finished
@@ -118,6 +120,7 @@ class ResumeState:
     open_rounds: list[OpenRound]
     fits: list[FitReplay]
     iterations: list[IterationRecord]
+    best_after: list[list[str]]
     finalists: list[str] | None
     validation: ValidationReport | None
     is_test_done: bool
@@ -178,6 +181,7 @@ def load_state(run: RunDirectory, *, config: Mapping[str, Any]) -> ResumeState:
         open_rounds=[],
         fits=[],
         iterations=[],
+        best_after=[],
         finalists=None,
         validation=None,
         is_test_done=False,
@@ -237,6 +241,7 @@ def load_state(run: RunDirectory, *, config: Mapping[str, Any]) -> ResumeState:
         elif name == "iteration_end":
             record = IterationRecord.model_validate(event["record"])
             state.iterations.append(record)
+            state.best_after.append(list(event["best_after"]))
             state.iteration = record.iteration
             for block in record.blocks:
                 if block in event["exhausted"]:
