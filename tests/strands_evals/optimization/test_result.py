@@ -701,7 +701,7 @@ def test_a_result_written_before_the_summary_fields_loads_and_summarizes():
     data = _constrained_run().to_dict()
     for field in ("objective", "constraints", "feasibility_threshold", "proposers", "max_rollouts"):
         del data[field]
-    for field in ("p_met", "rule"):
+    for field in ("p_met", "rule", "constraints"):
         del data["validation"][field]
     result = OptimizationResult.from_dict(data)
     assert result.validation.outcome == "top_finalist"  # derived, never stored

@@ -332,6 +332,8 @@ class OptimizationResult(BaseModel):
         if self.constraints:
             threshold = "-" if self.feasibility_threshold is None else f"{self.feasibility_threshold:g}"
             first += [("Constraints", "; ".join(self.constraints)), ("P(met) >=", threshold)]
+            if v.constraints and v.constraints != self.constraints:
+                first += [("On validation", "; ".join(v.constraints))]
         rollouts = f"{self.rollouts_spent:,}" + ("" if self.max_rollouts is None else f" / {self.max_rollouts:,}")
         pairs = [
             ("Stop reason", self.stop_reason, "Rollouts", rollouts),
@@ -417,8 +419,12 @@ class OptimizationResult(BaseModel):
         v = self.validation
         objectives = [goal for goal in goals if goal["role"] == "objective"]
         constraints = sorted((g for g in goals if g["role"] == "constraint"), key=lambda g: g["index"])
-        # A result written before `constraints` existed labels each constraint by its metric.
-        texts = self.constraints if len(self.constraints) == len(constraints) else [g["metric"] for g in constraints]
+        # As the pick judged them (the keys of `p_met`), else as the search did; a result written before
+        # `constraints` existed labels each constraint by its metric.
+        texts = next(
+            (t for t in (v.constraints, self.constraints) if len(t) == len(constraints)),
+            [g["metric"] for g in constraints],
+        )
         # Each goal row: its label, its metric, and the constraint it checks.
         rows: list[tuple[str, str, str | None]] = [(g["metric"], g["metric"], None) for g in objectives]
         rows += [(text, g["metric"], text) for g, text in zip(constraints, texts, strict=True)]
