@@ -7,6 +7,10 @@ MAX_REFUSED_TURNS = 3
 """Model turns with a refused tool call a judge may make in one invocation before its evaluation fails."""
 
 
+class JudgeToolCallError(RuntimeError):
+    """A judge kept calling tools it doesn't have, so it never gave its evaluation."""
+
+
 class JudgeToolGuard(Plugin):
     """Refuses a judge's calls to tools it doesn't have, and fails the evaluation if they keep coming.
 
@@ -14,8 +18,9 @@ class JudgeToolGuard(Plugin):
     name. The judge has none of them, so Strands would return a "tool not found" error and ask the
     model again, with no limit on the number of attempts. This plugin answers such a call with a
     message saying those calls are part of what is evaluated, and after `MAX_REFUSED_TURNS` model
-    turns that called one in the same invocation, raises `RuntimeError`. The structured output tool
-    and any tool the judge was given run as usual.
+    turns that called one in the same invocation, raises `JudgeToolCallError` (the agent raises it
+    wrapped in Strands' `EventLoopException`). The structured output tool and any tool the judge was
+    given run as usual.
 
     Use a new instance for every judge agent: the count is kept on the instance, and starts over
     at each invocation of the agent.
@@ -42,7 +47,7 @@ class JudgeToolGuard(Plugin):
 
     @hook  # type: ignore[call-overload]
     def before_tool_call(self, event: BeforeToolCallEvent) -> None:
-        """Refuse a call to a tool the judge doesn't have; raise once too many turns did."""
+        """Refuse a call to a tool the judge doesn't have; raise `JudgeToolCallError` once too many turns did."""
         if event.selected_tool is not None:
             return
         if self._model_calls != self._last_turn:
@@ -50,7 +55,7 @@ class JudgeToolGuard(Plugin):
             self._refused_turns += 1
         tool_name = event.tool_use["name"]
         if self._refused_turns > MAX_REFUSED_TURNS:
-            raise RuntimeError(
+            raise JudgeToolCallError(
                 f"The judge called tools it doesn't have ({tool_name!r} last) in more than {MAX_REFUSED_TURNS} "
                 "turns, so its evaluation was stopped."
             )

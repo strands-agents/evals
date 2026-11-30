@@ -1,15 +1,19 @@
+import ast
 import json
 from collections.abc import AsyncIterator
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import BaseModel
 from strands import Agent, tool
 from strands.models import Model
+from strands.types.exceptions import EventLoopException
 
+import strands_evals
 from strands_evals.evaluators import HelpfulnessEvaluator, InteractionsEvaluator, OutputEvaluator
-from strands_evals.evaluators._judge_tools import MAX_REFUSED_TURNS, JudgeToolGuard
+from strands_evals.evaluators._judge_tools import MAX_REFUSED_TURNS, JudgeToolCallError, JudgeToolGuard
 from strands_evals.evaluators.helpfulness_evaluator import HelpfulnessScore
 from strands_evals.types import EvaluationData
 from strands_evals.types.trace import (
@@ -119,21 +123,29 @@ def test_a_call_to_a_missing_tool_is_refused_and_the_judge_then_rates():
 
     assert result.structured_output == Rating(score=3)
     assert model.calls == 2
-    refused = tool_results(model.seen[1])
-    assert len(refused) == 1
-    assert refused[0]["status"] == "error"
-    assert "There is no tool named 'get_details'" in refused[0]["content"][0]["text"]
-    assert "structured output tool" in refused[0]["content"][0]["text"]
+    assert tool_results(model.seen[1]) == [
+        {
+            "toolUseId": "call-1-0",
+            "status": "error",
+            "content": [
+                {
+                    "text": "There is no tool named 'get_details'. The tool calls in what you are evaluating were made "
+                    "by the agent under evaluation and are not available to you. Give your evaluation now with the "
+                    "structured output tool."
+                }
+            ],
+        }
+    ]
 
 
 def test_a_judge_that_keeps_calling_missing_tools_is_stopped():
     model = ScriptedJudge([[("get_details", {"id": 1})]])
     agent = Agent(model=model, callback_handler=None, plugins=[JudgeToolGuard()])
 
-    with pytest.raises(Exception, match="called tools it doesn't have") as raised:
+    with pytest.raises(EventLoopException, match="called tools it doesn't have") as raised:
         agent("rate it", structured_output_model=Rating)
 
-    assert isinstance(raised.value.__cause__ or raised.value, RuntimeError)
+    assert isinstance(raised.value.__cause__, JudgeToolCallError)
     assert model.calls == MAX_REFUSED_TURNS + 1
 
 
@@ -190,9 +202,10 @@ def test_an_evaluator_whose_judge_calls_the_evaluated_agents_tool_still_rates(ev
 async def test_an_async_evaluator_whose_judge_keeps_calling_tools_raises(evaluation_data):
     model = ScriptedJudge([[("search_web", {"query": "capital of France"})]])
 
-    with pytest.raises(Exception, match="called tools it doesn't have"):
+    with pytest.raises(EventLoopException, match="called tools it doesn't have") as raised:
         await HelpfulnessEvaluator(model=model).evaluate_async(evaluation_data)
 
+    assert isinstance(raised.value.__cause__, JudgeToolCallError)
     assert model.calls == MAX_REFUSED_TURNS + 1
 
 
@@ -212,9 +225,10 @@ def test_a_judge_whose_history_is_trimmed_is_still_stopped(count):
     # InteractionsEvaluator's judge trims its history before each model call, so its message count stays the same.
     model = ScriptedJudge([[("search_web", {})]])
 
-    with pytest.raises(Exception, match="called tools it doesn't have"):
+    with pytest.raises(EventLoopException, match="called tools it doesn't have") as raised:
         InteractionsEvaluator(rubric="r", model=model).evaluate(interactions_case(count))
 
+    assert isinstance(raised.value.__cause__, JudgeToolCallError)
     assert model.calls == MAX_REFUSED_TURNS + 1
 
 
@@ -222,9 +236,10 @@ def test_a_judge_whose_history_is_trimmed_is_still_stopped(count):
 async def test_an_async_judge_whose_history_is_trimmed_is_still_stopped():
     model = ScriptedJudge([[("search_web", {})]])
 
-    with pytest.raises(Exception, match="called tools it doesn't have"):
+    with pytest.raises(EventLoopException, match="called tools it doesn't have") as raised:
         await InteractionsEvaluator(rubric="r", model=model).evaluate_async(interactions_case(3))
 
+    assert isinstance(raised.value.__cause__, JudgeToolCallError)
     assert model.calls == MAX_REFUSED_TURNS + 1
 
 
@@ -240,15 +255,27 @@ def test_the_limit_applies_to_each_invocation_of_a_judge():
     assert model.calls == 4 * (MAX_REFUSED_TURNS + 1)
 
 
-def test_each_judge_agent_counts_its_own_turns(evaluation_data):
-    model = ScriptedJudge(
-        [[("search_web", {})]] * MAX_REFUSED_TURNS
-        + [[("HelpfulnessRating", {"reasoning": "ok", "score": HelpfulnessScore.NEUTRAL.value})]]
-    )
-    evaluator = HelpfulnessEvaluator(model=model)
-    evaluator.evaluate(evaluation_data)
-    model.calls = 0
+def judge_sources() -> list[Path]:
+    root = Path(strands_evals.__file__).parent
+    return [*sorted((root / "evaluators").rglob("*.py")), root / "experimental" / "context_utilization_evaluator.py"]
 
-    [output] = evaluator.evaluate(evaluation_data)
 
-    assert output.label == HelpfulnessScore.NEUTRAL
+def test_every_judge_agent_gets_its_own_guard():
+    # A guard built inside each Agent(...) call can't be shared between judges running at once.
+    missing = []
+    agents = 0
+    for path in judge_sources():
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Agent"):
+                continue
+            agents += 1
+            plugins = next((keyword.value for keyword in node.keywords if keyword.arg == "plugins"), None)
+            fresh = isinstance(plugins, ast.List) and any(
+                isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id == "JudgeToolGuard"
+                for item in plugins.elts
+            )
+            if not fresh:
+                missing.append(f"{path.name}:{node.lineno}")
+
+    assert agents >= 39
+    assert missing == []
