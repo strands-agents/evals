@@ -615,10 +615,11 @@ class Optimizer:
 
         Runs before anything is ranked or labeled, and on resume from the saved baseline trials, so the bounds
         are the run's again. With `warn` (a fresh setup, not a resume), warns once per constraint whose bound
-        nothing can meet (outside the metric's range), whose ratio was applied to a mean <= 0, or that sits
-        within the baseline's own noise: closer to its mean than `z * se`, with `se` the standard error of its
-        per-case train means and `z` the normal quantile at `feasibility_threshold`, where the baseline itself
-        would meet it only part of the time and a candidate must be clearly better to count as meeting it.
+        nothing can meet (outside the metric's range), whose ratio was applied to a mean <= 0, that the baseline
+        misses (a target, not a guard), or that sits within the baseline's own noise: closer to its mean than
+        `z * se`, with `se` the standard error of its per-case train means and `z` the normal quantile at
+        `feasibility_threshold`, where the baseline itself would meet it only part of the time and a candidate
+        must be clearly better to count as meeting it. The final pick sets the bounds again on validation (`_pick`).
         """
         if not self._criteria.has_baseline_constraints:
             return
@@ -651,11 +652,19 @@ class Optimizer:
                 margin, room = (mean - bound if at_least else bound - mean), z * se
                 if margin > room and not near(margin, room):
                     continue
-                problem = (
-                    f"it is {margin:.3g} from the baseline's mean, within the baseline's own noise ({room:.3g}: "
-                    f"{z:.2f} standard errors of its train cases), so the baseline meets it only part of the time "
-                    f"and a candidate must be clearly better to count; leave more than {room:.3g} between them"
-                )
+                if margin < 0 and not near(margin, 0):
+                    problem = (
+                        f"the baseline misses it by {-margin:.3g}, so it is a target, not a guard: until a candidate "
+                        "meets it, the search ranks candidates by how far they miss it, not by the objective, and "
+                        "if none meets it on validation the baseline ships, though it misses it too"
+                    )
+                else:
+                    problem = (
+                        f"it is {margin:.3g} from the baseline's mean, within the baseline's own noise ({room:.3g}: "
+                        f"{z:.2f} standard errors of its train cases), so the baseline meets it only part of the "
+                        f"time and a candidate must be clearly better to count; leave more than {room:.3g} between "
+                        "them"
+                    )
             warnings.warn(f"{constraint}: {problem}", UserWarning, stacklevel=2)
 
     def _bind_proposers(self, *, claim: bool) -> None:
@@ -911,12 +920,22 @@ class Optimizer:
         return self._finish(stop_reason, finalists, report, test, test_reason, front_test, test_failed_ids)
 
     async def _pick(self, finalists: Sequence[str]) -> ValidationReport:
-        """E2 and E3: the finalists and the baseline on validation, then the pick on a fresh validation fit."""
+        """E2 and E3: the finalists and the baseline on validation, then the pick on a fresh validation fit.
+
+        A bound set from the baseline is set again from the baseline's validation mean, so the pick compares the
+        finalists with the baseline on the same cases; it keeps its train bound when no validation trial of the
+        baseline completed or the baseline has no validation value of its metric.
+        """
         assert self._run is not None
         criteria, baseline = self._criteria, self._baseline.id
         ids = [baseline, *finalists]
         validation = dict(zip(ids, await self._score_split(ids, "validation"), strict=True))
         completed = {c: self._completed_count(c, "validation") for c in ids}
+        relative = [c for c in criteria.constraints if c.is_relative]
+        if relative and completed[baseline] > 0:
+            means = {m: v.mean for m, v in measured_metrics(validation[baseline], criteria.registry).items()}
+            train = {c.metric: c.baseline for c in relative if c.baseline is not None}
+            criteria = criteria.at_baseline({**train, **{m: means[m] for m in train if m in means}})
         # A fresh fit on the validation runs only, never mixed with the search fit (no previous fit). A candidate
         # with no completed validation trial isn't assessed, so it stays out of the fit too: its failure values
         # would move the intercept, the noise, and the case effects the others' estimates use (and a baseline's

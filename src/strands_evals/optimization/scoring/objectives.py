@@ -141,9 +141,10 @@ Objective = Maximize | Minimize | WeightedSum | Pareto
 class _Bound:
     """A bound on one metric's mean; during the search it only ranks, at the final pick it decides.
 
-    The bound is a number, or is set from the baseline's measured train mean once the baseline is scored:
-    plus `baseline_offset`, or times `baseline_ratio` (for metrics that are > 0). A constraint counts as met only at
-    P(met) >= `feasibility_threshold`, so leave room for noise between the baseline and its bound.
+    The bound is a number, or is set from the baseline's measured mean: on train once the baseline is scored, for
+    the search, and again on validation for the final pick; plus `baseline_offset`, or times `baseline_ratio` (for
+    metrics that are > 0). A constraint counts as met only at P(met) >= `feasibility_threshold`, so leave room for
+    noise between the baseline and its bound.
 
     Attributes:
         metric: The metric's name.
@@ -489,7 +490,8 @@ class Criteria:
         """These criteria with each baseline constraint's bound set from the baseline's mean of its metric.
 
         Args:
-            means: Metric name -> the baseline's measured mean on the train cases.
+            means: Metric name -> the baseline's measured mean (on train for the search, on validation for the
+                final pick).
 
         Raises:
             KeyError: A baseline constraint's metric has no mean.

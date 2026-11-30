@@ -3822,6 +3822,7 @@ async def test_a_baseline_bound_outside_the_metrics_range_warns(tmp_path):
     [
         (AtLeast("Temperature", baseline_offset=0), r"from the baseline's mean, within the baseline's own noise"),
         (AtMost("Temperature", baseline_ratio=1.2), r"a ratio of a mean <= 0 doesn't bound what it says"),
+        (AtLeast("Temperature", baseline_offset=0.2), r"the baseline misses it by 0.2, so it is a target, not a guard"),
     ],
 )
 async def test_a_baseline_bound_the_baseline_cant_reliably_meet_warns_once(tmp_path, constraint, message):
@@ -3843,6 +3844,37 @@ async def test_a_baseline_bound_the_baseline_cant_reliably_meet_warns_once(tmp_p
         warnings.simplefilter("always")
         await resumed.run_async()
     assert not [w for w in again if "(baseline" in str(w.message)]  # resume sets the bound again, quietly
+
+
+async def test_a_baseline_ratio_below_1_on_a_positive_mean_warns_that_it_is_a_target(tmp_path):
+    optimizer = _default_search(
+        tmp_path, rollout_fn=_shifted_rollout, constraints=[AtMost("Temperature", baseline_ratio=0.8)]
+    )
+    with pytest.warns(UserWarning, match=r"Temperature <= .* \(baseline .* \* 0.8\): the baseline misses it by"):
+        await optimizer.run_async()
+
+
+async def test_the_final_pick_sets_a_baseline_bound_again_from_the_baselines_validation_mean(tmp_path):
+    # The per-case offset makes the baseline's validation mean differ from its train mean.
+    optimizer = _default_search(
+        tmp_path, rollout_fn=_shifted_rollout, constraints=[AtLeast("Temperature", baseline_offset=-0.1)]
+    )
+    result = await optimizer.run_async()
+    v = result.validation
+    train_mean = optimizer._criteria.constraints[0].baseline
+    validation_mean = v.measured[result.baseline_id]["Temperature"].mean
+    assert validation_mean != pytest.approx(train_mean)
+    assert result.constraints == [f"Temperature >= {train_mean - 0.1:.6g} (baseline {train_mean:.6g} - 0.1)"]
+    assert v.constraints == [f"Temperature >= {validation_mean - 0.1:.6g} (baseline {validation_mean:.6g} - 0.1)"]
+    assert all(set(p) == set(v.constraints) for p in v.p_met.values())
+    assert f"On validation:  {v.constraints[0]}" in result.summary()
+
+
+async def test_the_final_pick_keeps_a_fixed_bound(tmp_path):
+    optimizer = _default_search(tmp_path, rollout_fn=_shifted_rollout, constraints=[AtLeast("Temperature", 0.1)])
+    result = await optimizer.run_async()
+    assert result.validation.constraints == result.constraints == ["Temperature >= 0.1"]
+    assert "On validation" not in result.summary()
 
 
 async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path):

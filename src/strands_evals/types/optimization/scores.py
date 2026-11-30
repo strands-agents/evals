@@ -196,6 +196,9 @@ class ValidationReport(BaseModel):
             None when the fit judged every goal metric.
         rule: The pick rule's config (`FinalPick.rule.config()`), e.g. `{"kind": "Mean"}`; None in a report
             saved before it existed.
+        constraints: Each constraint as the pick judged it, the keys of `p_met`, in declaration order: a bound set
+            from the baseline is set again from its validation mean (e.g. "H >= 0.55 (baseline 0.6 - 0.05)"); `[]`
+            in a report saved before it existed.
         reason: One sentence, e.g. "c3a1 highest on validation: 0.81 vs baseline 0.77".
     """
 
@@ -211,6 +214,7 @@ class ValidationReport(BaseModel):
     p_met: dict[str, dict[str, float]] = Field(default_factory=dict)
     problem: str | None
     rule: dict[str, Any] | None = None
+    constraints: list[str] = Field(default_factory=list)
     reason: str
 
     @property
