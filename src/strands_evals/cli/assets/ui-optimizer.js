@@ -530,6 +530,11 @@ function renderOptimizerSetup(d, run) {
   rows.push(['Constraints', constraints.length
     ? constraints.map(x => mono(x)).join('<br>') + (feasible ? `<br>${feasible}` : '')
     : '<span class="empty">none</span>']);
+  const picked = d.validationBounds;
+  if (picked.length && picked.join('\n') !== constraints.join('\n')) {
+    rows.push(['On validation', picked.map(x => mono(x)).join('<br>')
+      + '<br><span class="path">set again from the baseline\'s validation mean for the final pick</span>']);
+  }
 
   if (d.explain.sizes.length) {
     rows.push(['Cases', d.explain.sizes.map(s => `${s.n} ${esc(s.name)}`).join(' · ')
