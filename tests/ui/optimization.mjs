@@ -962,6 +962,15 @@ const WRITTEN = configWith(c => {
   eq(['Goal metrics', 'Cases'].map(k => kv(expression, '#opt-setup-kv')[k]),
     ['Helpfulness, tokens', '8 train · 4 validation · 3 test'],
     'an objective over an expression names no goal, so the objective-role metrics are listed; no seed, none shown');
+
+  const relative = {
+    ...WRITTEN,
+    constraints: ['tokens <= baseline * 1.5'],
+    constraint_bounds: ['tokens <= 4500 (baseline 3000 * 1.5)'],
+  };
+  const bounds = await openFixture({ config: relative, tab: 'setup' });
+  eq(kv(bounds, '#opt-setup-kv').Constraints, 'tokens <= 4500 (baseline 3000 * 1.5) met by 0.9 of the cases to count',
+    'a bound set from the baseline shows as the run set it, not as declared');
 }
 
 // ── Tunables: a space that does not cover the log, and a record with none ──

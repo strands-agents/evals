@@ -161,7 +161,7 @@ Ask which constraints the winner must also meet, with what can be constrained li
 Which constraints should the winner also meet?
 1. None (Default)
 2. No evaluator more than D below your agent today: OutputEvaluator at least its current score minus D
-3. Your own, for example "tokens at most 20% more than today", "OutputEvaluator at least 0.9", or "tokens at most 4000"
+3. Your own, for example "tokens at most 20% more than today" or "tokens at most 4000"
 
 A constraint is "at least" or "at most" a number, or a number relative to your agent today (measured at the start of the run), on the average per run of one case:
 - OutputEvaluator: its score, from 0 (worst) to 1 (best)
@@ -175,7 +175,7 @@ The judge's own calls don't count toward tokens, seconds, or model calls.
 
 An evaluator with its own score range shows that range instead of 0 to 1.
 
-**Default**: none, or option 2 when the objective only minimizes a usage metric (step 3, option 2); then say why: with only tokens or time to improve, an agent that answers badly, or not at all, can look best. When a text knob is tuned and the objective doesn't minimize tokens, also offer "tokens at most 20% more than today" under option 3: rewritten texts often add tokens to every case.
+**Default**: none, or option 2 when the objective only minimizes a usage metric (step 3, option 2); then say why: with only tokens or time to improve, an agent that answers badly, or not at all, can look best. When a text knob is tuned and the objective doesn't minimize tokens, also offer "tokens at most 20% more than today" under option 3.
 
 Fill in D in option 2 from the case count: 0.1 with fewer than 20 cases, else 0.05 (an evaluator with its own score range: a tenth or a twentieth of that range). A limit counts as met only when it holds 90% sure, so a limit at today's score (or within the judge's noise of it) is met by today's agent only about half the time, and a new version must be clearly better to count; never offer "at least today's score" itself. When the user's own relative limit on an evaluator is less than D below today (ex. "at least today's score", or `baseline-0.02` with D 0.05), warn in the review that today's agent meets it only about half the time and a new version must be clearly better to count, and suggest D below.
 

@@ -526,8 +526,9 @@ function renderOptimizerSetup(d, run) {
   if (unnamed.length) rows.push(['Goal metrics', unnamed.map(esc).join(', ')]);
   const feasible = c.feasibility_threshold != null
     ? `<span class="path">met by ${esc(c.feasibility_threshold)} of the cases to count</span>` : '';
-  rows.push(['Constraints', (c.constraints || []).length
-    ? c.constraints.map(x => mono(x)).join('<br>') + (feasible ? `<br>${feasible}` : '')
+  const constraints = c.constraint_bounds || c.constraints || [];
+  rows.push(['Constraints', constraints.length
+    ? constraints.map(x => mono(x)).join('<br>') + (feasible ? `<br>${feasible}` : '')
     : '<span class="empty">none</span>']);
 
   if (d.explain.sizes.length) {

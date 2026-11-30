@@ -1325,11 +1325,10 @@ def test_a_constraint_bound_may_be_set_from_the_baseline(spec, expected):
     assert str(_optimize.parse_constraint(spec)) == expected
 
 
-def test_a_constraint_bound_at_the_baseline_warns():
+def test_a_constraint_bound_may_be_the_baseline_itself():
     from strands_evals.cli import _optimize
 
-    with pytest.warns(UserWarning, match="puts the bound at the baseline"):
-        assert str(_optimize.parse_constraint("tokens<=baseline")) == "tokens <= baseline + 0"
+    assert str(_optimize.parse_constraint("tokens<=baseline")) == "tokens <= baseline + 0"
 
 
 @pytest.mark.parametrize(
@@ -1338,8 +1337,10 @@ def test_a_constraint_bound_at_the_baseline_warns():
         ("tokens<=baseline/2", "must be a number, or baseline"),
         ("tokens<=baseline*x", "must be a number, or baseline"),
         ("tokens<=baseline*0", "--constraint 'tokens<=baseline\\*0': AtMost baseline_ratio must be > 0"),
-        ("tokens<=baseline-inf", "--constraint 'tokens<=baseline-inf': AtMost baseline_offset must be a finite"),
-        ("tokens<=baseline+nan", "--constraint 'tokens<=baseline\\+nan': AtMost baseline_offset must be a finite"),
+        ("tokens<=baseline-inf", "must be a number, or baseline"),
+        ("tokens<=baseline+nan", "must be a number, or baseline"),
+        ("tokens<=baseline--0.1", "must be a number, or baseline"),  # not read as baseline + 0.1
+        ("tokens<=baseline*+2", "must be a number, or baseline"),
         ("tokens<=inf", "--constraint 'tokens<=inf': AtMost bound must be a finite"),
     ],
 )

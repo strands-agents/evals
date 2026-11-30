@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import math
 import statistics
-import warnings
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -142,19 +141,9 @@ Objective = Maximize | Minimize | WeightedSum | Pareto
 class _Bound:
     """A bound on one metric's mean; during the search it only ranks, at the final pick it decides.
 
-    The bound is a fixed number, or set from the baseline: `baseline_offset` adds to the baseline's mean
-    (`AtLeast("Helpfulness", baseline_offset=-0.05)`: no more than 0.05 below it), `baseline_ratio` multiplies
-    it (`AtMost("tokens", baseline_ratio=1.2)`: at most 20% more tokens than it). The baseline's mean is its
-    measured mean on the train cases, read once, right after the baseline is scored; from then on the
-    bound is that fixed number for the search, the labels, and the final pick on validation. Each run measures
-    its own baseline, so with an LLM judge two runs of the same setup can set different bounds; `run.json`
-    `constraint_bounds` and `OptimizationResult.constraints` show the one set.
-
-    Leave room for noise: a constraint counts as met only at P(met) >= `feasibility_threshold` (0.9), so a
-    bound at the baseline (`baseline_offset=0`, `baseline_ratio=1`) is met by the baseline itself only about
-    half the time, and a candidate must be clearly better than it to count as meeting it. A guard a few
-    standard errors below the baseline (e.g. `baseline_offset=-0.1` for a 0-1 judge on a few cases) reads as
-    "no worse than the current agent".
+    The bound is a number, or is set from the baseline's measured train mean once the baseline is scored:
+    plus `baseline_offset`, or times `baseline_ratio` (for metrics that are > 0). A constraint counts as met only at
+    P(met) >= `feasibility_threshold`, so leave room for noise between the baseline and its bound.
 
     Attributes:
         metric: The metric's name.
@@ -206,15 +195,6 @@ class _Bound:
             raise TypeError(f"{name} {kind} must be a finite number, got {value!r}")
         if kind == "baseline_ratio" and value <= 0:
             raise ValueError(f"{name} baseline_ratio must be > 0, got {value!r}")
-        if (kind, value) in (("baseline_offset", 0), ("baseline_ratio", 1)):
-            warnings.warn(
-                f"{name}({_metric_name(target)!r}, {kind}={value!r}) puts the bound at the baseline: a constraint "
-                "counts as met only at P(met) >= feasibility_threshold, so the baseline meets it only about half the "
-                "time and a candidate must be clearly better than it; for 'no worse than the baseline', leave room "
-                "for noise (e.g. baseline_offset=-0.1 on a 0-1 score)",
-                UserWarning,
-                stacklevel=2,
-            )
         object.__setattr__(self, "metric", _metric_name(target))
         object.__setattr__(self, "baseline_offset", float(value) if kind == "baseline_offset" else None)
         object.__setattr__(self, "baseline_ratio", float(value) if kind == "baseline_ratio" else None)
@@ -255,8 +235,10 @@ class _Bound:
         return clone
 
     def __str__(self) -> str:
-        """E.g. `"tokens <= 4000"`, `"tokens <= baseline * 1.2"`, or once set `"tokens <= 1840 (baseline 1533 *
-        1.2)"`; the unset form is stored in `run.json`."""
+        """E.g. `"tokens <= 4000"`, `"tokens <= baseline * 1.2"`, or once set `"tokens <= 1800 (baseline 1500 * 1.2)"`.
+
+        The unset form is stored in `run.json`.
+        """
         operator = "<=" if isinstance(self, AtMost) else ">="
         if not self.is_relative:
             return f"{self.metric} {operator} {_number(self.bound)}"

@@ -3815,3 +3815,39 @@ async def test_a_baseline_bound_outside_the_metrics_range_warns(tmp_path):
     with pytest.warns(UserWarning, match=r"Temperature >= 1.5 \(baseline 0 \+ 1.5\): the bound is outside"):
         result = await optimizer.run_async()
     assert result.best.id == result.baseline_id
+
+
+@pytest.mark.parametrize(
+    ("constraint", "message"),
+    [
+        (AtLeast("Temperature", baseline_offset=0), r"from the baseline's mean, within the baseline's own noise"),
+        (AtMost("Temperature", baseline_ratio=1.2), r"a ratio of a mean <= 0 doesn't bound what it says"),
+    ],
+)
+async def test_a_baseline_bound_the_baseline_cant_reliably_meet_warns_once(tmp_path, constraint, message):
+    optimizer = _baseline_bound(tmp_path, constraint)
+    with pytest.warns(UserWarning, match=message) as caught:
+        await _search(optimizer)
+    assert sum(1 for w in caught if "(baseline" in str(w.message)) == 1
+    optimizer._run.unlock()
+    resumed = Optimizer.resume(
+        optimizer.run_dir,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=_temperature_rollout,
+        search=_baseline_bound_search(),
+        objective=Maximize("Temperature"),
+        constraints=[constraint],
+    )
+    with warnings.catch_warnings(record=True) as again:
+        warnings.simplefilter("always")
+        await resumed.run_async()
+    assert not [w for w in again if "(baseline" in str(w.message)]  # resume sets the bound again, quietly
+
+
+async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path):
+    optimizer = _baseline_bound(tmp_path, AtLeast("Temperature", baseline_offset=-0.1))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await optimizer.run_async()
+    assert not [w for w in caught if "(baseline" in str(w.message)]

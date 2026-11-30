@@ -66,7 +66,7 @@ CLI_FILE = "cli.json"
 SCHEMA_VERSION = 1
 
 _CONSTRAINT = re.compile(r"^\s*(?P<metric>[^<>=\s][^<>=]*?)\s*(?P<op><=|>=)\s*(?P<bound>\S.*?)\s*$")
-_BASELINE_BOUND = re.compile(r"^baseline\s*(?:(?P<op>[-+*])\s*(?P<number>\S+))?$")
+_BASELINE_BOUND = re.compile(r"^baseline\s*(?:(?P<op>[-+*])\s*(?P<number>[0-9.][0-9.eE+-]*))?$")
 
 
 @dataclass(frozen=True)
