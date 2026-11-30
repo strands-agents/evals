@@ -14,6 +14,7 @@ from strands.models.model import Model
 from strands.types.exceptions import ContextWindowOverflowException, EventLoopException
 from tenacity import AsyncRetrying, Retrying, retry_if_exception, stop_after_attempt, wait_random_exponential
 
+from ..evaluators._judge_tools import JudgeToolGuard
 from ..evaluators.evaluator import Evaluator
 from ..evaluators.prompt_templates.context_utilization import get_template
 from ..types.evaluation import COULD_NOT_EVALUATE, NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
@@ -450,7 +451,9 @@ class ContextUtilizationEvaluator(Evaluator[InputT, OutputT]):
 
     def _new_judge(self) -> Agent:
         """A fresh judge per call (each turn and each retry), so no prompt or verdict carries over."""
-        return Agent(model=self.model, system_prompt=self.system_prompt, callback_handler=None)
+        return Agent(
+            model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+        )
 
     @staticmethod
     def _not_applicable_row(reason: str, test_pass: bool) -> EvaluationOutput:

@@ -7,6 +7,7 @@ from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.trace import EvaluationLevel, TextContent, ToolExecution, TraceLevelInput
+from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.coherence import get_template
 
@@ -70,7 +71,9 @@ class CoherenceEvaluator(Evaluator[InputT, OutputT]):
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         parsed_input = self._get_last_turn(evaluation_case)
         prompt = self._format_prompt(parsed_input)
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, callback_handler=None)
+        evaluator_agent = Agent(
+            model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+        )
         result = evaluator_agent(prompt, structured_output_model=CoherenceRating)
         return self._create_evaluation_output(result)
 
