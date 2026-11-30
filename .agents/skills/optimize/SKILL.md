@@ -174,7 +174,7 @@ Which constraints should the winner also meet?
 2. No evaluator more than D below your agent today: OutputEvaluator at least its current score minus D
 3. Your own, for example "tokens at most 20% more than today" or "tokens at most 4000"
 
-A constraint is "at least" or "at most" a number, or a number relative to your agent today (measured at the start of the run), on the average per run of one case:
+A constraint is "at least" or "at most" a number, or a number relative to your agent today (measured on the same cases each version is judged on), on the average per run of one case:
 - OutputEvaluator: its score, from 0 (worst) to 1 (best)
 - tokens: all tokens the agent's model used to answer one case (input plus output)
 - input tokens, output tokens: the tokens it read (cached ones included) and the tokens it wrote
@@ -184,7 +184,7 @@ A constraint is "at least" or "at most" a number, or a number relative to your a
 The judge's own calls don't count toward tokens, seconds, or model calls.
 ```
 
-An evaluator with its own score range shows that range instead of 0 to 1. When a text knob is tuned and the objective doesn't minimize tokens, also offer "tokens at most 20% more than today" under option 3: a rewritten text often adds tokens to every case.
+An evaluator with its own score range shows that range instead of 0 to 1. When a text knob is tuned and the objective doesn't minimize tokens, also offer "tokens at most 20% more than today" under option 3.
 
 Fill in D from the case count: 0.1 with fewer than 20 cases, else 0.05 (an evaluator with its own score range: a tenth or a twentieth of that range). A limit counts as met only when it holds 90% sure, so a limit at today's score (or within the judge's noise of it) is met by today's agent only about half the time, and a new version must be clearly better to count; never offer "at least today's score" itself.
 
@@ -194,12 +194,13 @@ Fill in D from the case count: 0.1 with fewer than 20 cases, else 0.05 (an evalu
 
 - When the user names a fixed limit on an evaluator, suggest the relative one (no more than D below today) and say why.
 - When the user's own relative limit on an evaluator is less than D below today (ex. "at least today's score", or `baseline-0.02` with D 0.05), warn in the review that today's agent meets it only about half the time and a new version must be clearly better to count, and suggest D below.
+- A relative limit today's agent misses (ex. "at least 0.1 above today", "tokens at most 20% fewer than today") is a target the same way: flag it in the review.
 - A limit the user wants to reach rather than keep (ex. "get it to 0.9") fits the objective better: maximize it (step 3).
 - Keep the objective as the user gave it: don't add a constrained evaluator to it. Once a version meets the limit, that would let the search buy score with tokens.
 
-**Rules.** Each constraint is one metric from the list, "at least" or "at most", and a number or a number relative to today: "no more than D below today", "at most D above today", or "at most P% more than today" (P above -100); a metric name with `<`, `>`, or `=` can't be used.
+**Rules.** Each constraint is one metric from the list, "at least" or "at most", and a number or a number relative to today: D above or below today, or P% more or fewer than today (fewer by less than 100%); a metric name with `<`, `>`, or `=` can't be used.
 
-**Build.** Each constraint is `--constraint 'METRIC>=X'` or `--constraint 'METRIC<=X'`, with X a number, or relative to the current agent's train mean: `baseline-D` / `baseline+D`, or `baseline*R` with R = 1 + P/100 (ex. `--constraint 'OutputEvaluator>=baseline-0.1'`, `--constraint 'tokens<=baseline*1.2'`). The summary shows the limit it set (ex. `OutputEvaluator >= 0.65 (baseline 0.7 - 0.05)`); say so in the report (step 8).
+**Build.** Each constraint is `--constraint 'METRIC>=X'` or `--constraint 'METRIC<=X'`, with X a number, or relative to the current agent's mean (on the train cases during the search, on the validation cases at the final pick): `baseline-D` / `baseline+D`, or `baseline*R` with R = 1 + P/100 for P% more (1 - P/100 for fewer) (ex. `--constraint 'OutputEvaluator>=baseline-0.1'`, `--constraint 'tokens<=baseline*1.2'`). The summary shows the limit it set (ex. `OutputEvaluator >= 0.65 (baseline 0.7 - 0.05)`), and the one the final pick used on validation when it differs (`On validation:`); say so in the report (step 8).
 
 ### 5. Budget
 
