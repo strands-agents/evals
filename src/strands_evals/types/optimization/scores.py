@@ -187,7 +187,7 @@ class ValidationReport(BaseModel):
         infeasible: Candidate id -> why it can't ship (a constraint not met on validation, not eligible
             there, or no validation trial of it completed).
         measured: Candidate id -> every metric measured on validation.
-        p_met: Candidate id -> constraint (as `run.json` writes it, e.g. "tokens <= 4000") -> P(met) under the
+        p_met: Candidate id -> constraint (as `constraints` lists it, e.g. "tokens <= 4000") -> P(met) under the
             validation fit, for each constraint the fit judged (its metric not flagged); `{}` when assessed by
             measured means, and in a report saved before it existed.
         problem: Why the validation fit wasn't used for every goal metric: "fewer than 2 eligible candidates",
