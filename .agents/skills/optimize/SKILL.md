@@ -64,7 +64,7 @@ The first line lists the agent files; the rest lists the workspace's experiments
 
 Then, in a step-by-step setup, ask which experiment to use: up to three, by name with their cases and evaluators (ex. `capitals: 6 cases, scored by OutputEvaluator`), the most cases first as the default, then "Your own: another experiment's name or path", naming any others found in one line under the list. With none found, ask for the path of an experiment file (the JSON file with cases and evaluators that `strands-evals run` reads), and stop if there is none.
 
-**Few cases.** Once the experiment is known, check its case count. With fewer than 20 cases in a step-by-step setup, say that the optimizer splits them into train, validation, and test, so a few cases per part can't tell versions apart (a judge's score moves by a tenth or more between runs on 3 cases), and ask:
+**Few cases.** Once the experiment is known, check its case count. With fewer than 20 cases in a step-by-step setup, say why, as the review's cases row does (step 6), and ask:
 
 ```text
 This experiment has N cases; 20 or more give the optimizer enough to compare versions.
@@ -129,12 +129,12 @@ A choice the user narrows (ex. "effort low or medium") always keeps the current 
 **Build, Python.** Each knob is one entry of `MARKERS` in `$F/tunable_agent.py` (step 7), named as the call names the argument, and each switch one entry of `SWITCHES`; `CURRENT` holds each plain knob's value in the call:
 
 - Instructions: `"instructions": TextValue(default=CURRENT["instructions"])`, with `""` when the call sets none (the harness treats both alike). The system prompt: `"system_prompt": TextValue(default=CURRENT["system_prompt"])`.
-- A choice: `OneOf(...)` over its options, the current value among them, ex. `"effort": OneOf("auto", "low", "high", default=CURRENT["effort"])`, for `model`, `effort`, `caching`, `context_manager` (its off is `False`), or `background_tasks`. For an argument the call leaves out, the current value is its harness default, with `None` for the model and background tasks.
+- A choice: `OneOf(...)` over its options, the current value among them, ex. `"effort": OneOf("auto", "low", "high", default=CURRENT["effort"])`, for `model`, `effort`, `caching`, `context_manager` (its off is `False`), or `background_tasks`. For an argument the call leaves out, use `None` for the model and background tasks.
 - Skill wording: `"skills": SkillLibrary("<absolute skills folder>")` (a relative folder in the call is taken from the project folder), with `only=("geo",)` for named skills.
 - Each switch: `"<parameter>": ("<argument>", "<entry name>")` in `SWITCHES`, ex. `"skill_geo": ("skills", "geo")` or `"builtin_shell": ("builtin_tools", "shell")`, with a parameter name that is a Python identifier. An entry's name is a skill's folder name, a built-in's name, a tool's name, a plugin's `name` (else its class name), or an MCP server's key.
 - Tool descriptions: the tools' names in `DESCRIBED`, built-in (ex. `"read"`) or the agent's own, ex. `DESCRIBED = ("lookup", "search")`, or `()` when none.
 
-**Build, TypeScript.** Each knob is a `--tune` over an argument of the call, named as the call names it (ex. `--tune systemPrompt`, `contextManager`, `backgroundTasks`). The instructions are tuned unless `--no-tune-instructions` is passed. A choice is `--tune 'OPTION=JSON_LIST'` with a list that includes the current value, for `model`, `effort`, `caching`, `contextManager` (its off is `false`), or `backgroundTasks`, ex. `--tune 'effort=["auto","low","high"]'`. For an option the call leaves out, the current value is its harness default, with the harness's default model id for the model (ex. `bedrock/global.anthropic.claude-opus-5`). Skill wording is `--tune skills` (the call's folder, read from the project folder). TypeScript has no separate switch per entry: switching is one choice among sets of entries, `--tune 'OPTION=JSON_LIST'` whose options are lists, the call's own list first, for `builtinTools`, `builtinPlugins`, or `skills` (a skills folder as the list of its skill subfolders, ex. `--tune 'skills=[["./skills/geo","./skills/maps"],["./skills/geo"],["./skills/maps"],[]]'`). With at most 4 entries, offer every set; with more, the full set and each set with one entry left out. Say that in TypeScript the search picks among these sets rather than switching each entry freely. Tools and plugins written in code can't be switched there.
+**Build, TypeScript.** Each knob is a `--tune` over an argument of the call, named as the call names it (ex. `--tune systemPrompt`, `contextManager`, `backgroundTasks`). The instructions are tuned unless `--no-tune-instructions` is passed. A choice is `--tune 'OPTION=JSON_LIST'` with a list that includes the current value, for `model`, `effort`, `caching`, `contextManager` (its off is `false`), or `backgroundTasks`, ex. `--tune 'effort=["auto","low","high"]'`. For a model the call leaves out, use the harness's default model id (ex. `bedrock/global.anthropic.claude-opus-5`). Skill wording is `--tune skills` (the call's folder, read from the project folder). TypeScript has no separate switch per entry: switching is one choice among sets of entries, `--tune 'OPTION=JSON_LIST'` whose options are lists, the call's own list first, for `builtinTools`, `builtinPlugins`, or `skills` (a skills folder as the list of its skill subfolders, ex. `--tune 'skills=[["./skills/geo","./skills/maps"],["./skills/geo"],["./skills/maps"],[]]'`). With at most 4 entries, offer every set; with more, the full set and each set with one entry left out. Say that in TypeScript the search picks among these sets rather than switching each entry freely. Tools and plugins written in code can't be switched there.
 
 A tunable factory, the user's or the skill's, takes no `--tune` and no `--no-tune-instructions` (the optimizer refuses both).
 
@@ -162,7 +162,7 @@ Follow-ups, in plain words:
 
 **Rules.** Every metric is one listed above; a metric appears once; an experiment with no evaluator needs a usage goal (option 2); balancing needs two metrics or more; a metric name with `:` can't be used.
 
-**Build.** Each goal is one `--objective {maximize,minimize}:METRIC[:weight=X][:scale=X]` (maximize an evaluator, minimize a usage metric). The mean of every evaluator passes no `--objective`. Several goals form a weighted sum, with `weight=` from how much each counts, or, with `--pareto`, a front of the best trade-offs (also for a "Your own" asking for trade-offs without weighing). A limit in a "Your own" answer (ex. "scoring >= 0.8") becomes a constraint of step 4, not a goal. With several goals, each usage metric needs `scale=`, the size of a meaningful change (default `scale=1000` for tokens, `scale=10` for seconds; `scale=100` on output tokens weighs 100 tokens like an evaluator's whole 0-1 range).
+**Build.** Each goal is one `--objective {maximize,minimize}:METRIC[:weight=X][:scale=X]` (maximize an evaluator, minimize a usage metric). The mean of every evaluator passes no `--objective`. Several goals form a weighted sum, with `weight=` from how much each counts, or, with `--pareto`, a front of the best trade-offs (also for a "Your own" asking for trade-offs without weighing). A limit in a "Your own" answer (ex. "scoring >= 0.8") becomes a constraint of step 4, not a goal. With several goals, each usage metric needs `scale=`, the size from the follow-up (ex. `scale=1000` for tokens).
 
 ### 4. Constraints: limits on top of the objective
 
@@ -171,10 +171,10 @@ Ask which constraints the winner must also meet, with what can be constrained li
 ```text
 Which constraints should the winner also meet?
 1. None (Default)
-2. Every evaluator at least its current score minus 0.05: OutputEvaluator at least 0.65
-3. Your own, for example "OutputEvaluator at least 0.9" or "tokens at most 4000"
+2. No evaluator more than D below your agent today: OutputEvaluator at least its current score minus D
+3. Your own, for example "tokens at most 20% more than today" or "tokens at most 4000"
 
-A constraint is "at least" or "at most" a number, or a number relative to your agent today (measured on the same cases each version is judged on), on the average per run of one case:
+A constraint is "at least" or "at most" a number, or a number relative to your agent today (measured at the start of the run), on the average per run of one case:
 - OutputEvaluator: its score, from 0 (worst) to 1 (best)
 - tokens: all tokens the agent's model used to answer one case (input plus output)
 - input tokens, output tokens: the tokens it read (cached ones included) and the tokens it wrote
@@ -184,38 +184,22 @@ A constraint is "at least" or "at most" a number, or a number relative to your a
 The judge's own calls don't count toward tokens, seconds, or model calls.
 ```
 
-An evaluator with its own score range shows that range instead of 0 to 1.
+An evaluator with its own score range shows that range instead of 0 to 1. When a text knob is tuned and the objective doesn't minimize tokens, also offer "tokens at most 20% more than today" under option 3: a rewritten text often adds tokens to every case.
 
-**Default**: none.
+Fill in D from the case count: 0.1 with fewer than 20 cases, else 0.05 (an evaluator with its own score range: a tenth or a twentieth of that range). A limit counts as met only when it holds 90% sure, so a limit at today's score (or within the judge's noise of it) is met by today's agent only about half the time, and a new version must be clearly better to count; never offer "at least today's score" itself.
 
-**A limit guards, the goal improves.** A constraint keeps the winner from getting worse; it doesn't make the search try to raise the score. When the objective only minimizes usage metrics and no constraint names an evaluator, add a guard, or an agent that answers badly, or not at all, can look best: every evaluator at least the current agent's score minus 0.05 (option 2, from the score below), and say why (ex. "I'll also keep Helpfulness at least 0.65, 0.05 below your agent's score: with only tokens to improve, an agent that answers badly can look best"). With no score known, also maximize the evaluators instead: the objective becomes a balance of them and the usage metric (step 3, with the usage metric's default size), and say why. When a constraint names an evaluator, keep the objective as the user gave it: adding the evaluator to it would let the search buy score with tokens once a version meets the limit. Leave the guard out only when the user says so.
+**Default**: none, or option 2 when the objective only minimizes usage metrics and no constraint names an evaluator; then say why (ex. "I'll also keep Helpfulness no more than 0.1 below your agent today: with only tokens to improve, an agent that answers badly, or not at all, can look best"). Leave it out only when the user says so.
 
-**The current agent's scores.** A constraint the current agent already misses changes the search: until a version meets it, versions are ranked by how close they come, not by the goal (ex. minimizing tokens is ignored while the search chases a score), and when no version meets it on validation, the current agent ships though it misses it too. So before asking, read the current agent's scores from the newest earlier run of this experiment that measured it, when there is one (`<run folders>` is `optimization/runs/*/ optimization/runs/*/record/*/` from the project, the second for runs from before the skill used the default folder, or `strands-dev/experiments/<name>/optimizations/*/record/*/` in a strands-dev workspace, step 7; `<experiment>` the experiment file's absolute path). A run of a copy the skill wrote with every case named (step 7) matches through the `experiment_source` file next to the copy; a run with no setup `label` (killed before the baseline was scored, stopped at setup, or still running) is skipped; a resumed run's setup `label` may be written twice, so the first is read:
+**Guards, not targets.** A constraint keeps the winner from getting worse; it doesn't make the search raise a score. A limit relative to today is met by today's agent, so the search goes for the objective from the start. A fixed limit can sit above what the agent scores today; then, until a version meets it, the search ranks versions by how close they come and ignores the objective (ex. minimizing tokens is ignored while the search chases a score), and the current agent ships when none meets it on validation, though it misses it too. So:
 
-```bash
-bash <<'SH'
-for D in $(ls -td <run folders> 2>/dev/null); do
-  E=$(jq -r .experiment_file "$D/cli.json" 2>/dev/null)
-  [ "$E" = "<experiment>" ] || [ "$(cat "$(dirname "$E")/experiment_source" 2>/dev/null)" = "<experiment>" ] || continue
-  S=$(jq -rn 'first(inputs | select(.event=="label" and .iteration==0)) | .label.measured | to_entries[] | "\(.key) \(.value.mean)"' "$D/events.jsonl" 2>/dev/null)
-  [ -n "$S" ] && { echo "$S"; break; }
-done
-SH
-```
+- When the user names a fixed limit on an evaluator, suggest the relative one (no more than D below today) and say why.
+- When the user's own relative limit on an evaluator is less than D below today (ex. "at least today's score", or `baseline-0.02` with D 0.05), warn in the review that today's agent meets it only about half the time and a new version must be clearly better to count, and suggest D below.
+- A limit the user wants to reach rather than keep (ex. "get it to 0.9") fits the objective better: maximize it (step 3).
+- Keep the objective as the user gave it: don't add a constrained evaluator to it. Once a version meets the limit, that would let the search buy score with tokens.
 
-Run it in bash as written: in zsh, a folder pattern that matches nothing stops the whole loop, so it would find no score. The score comes from that run's own train cases, which may have been split differently, so it is a rough guide.
+**Rules.** Each constraint is one metric from the list, "at least" or "at most", and a number or a number relative to today: "no more than D below today", "at most D above today", or "at most P% more than today" (P above -100); a metric name with `<`, `>`, or `=` can't be used.
 
-With a score, show it under each metric of the list (ex. `OutputEvaluator: its score, from 0 (worst) to 1 (best); your agent scored 0.70 last time`), with option 2 filled in from it (ex. `OutputEvaluator at least 0.65`), so the constraint guards against getting worse. Say the score comes from that run, so it is stale if the agent changed since. Without an earlier run, there is no score to guard: leave option 2 out (None, then Your own), and say that a limit is best set from what the agent scores today, which this run measures, so the next run can offer it; a limit chosen now that turns out above that score has the effect above.
-
-When a constraint is at or above the current agent's score, or above it minus 0.05 (judges vary that much between runs on a few cases), warn in the review: the search ignores the goal until a version meets it, and the current agent may ship. A limit the user wants to reach rather than keep (ex. "get it to 0.9") fits the objective better (step 3, maximize).
-
-**Rules.** Each constraint is one metric from the list, "at least" or "at most", and a number; a metric name with `<`, `>`, or `=` can't be used.
-
-**Guards, not targets.** A limit relative to today keeps the winner from getting worse, and today's agent meets it, so the search goes for the objective from the start. A fixed limit can sit above what the agent scores today; then, until a version meets it, the search ranks versions by how close they come and ignores the objective, and the current agent ships when none meets it on validation, though it misses it too. A relative limit today's agent misses (ex. "at least 0.1 above today", "tokens at most 20% fewer than today") is a target the same way: flag it in the review. So suggest a relative limit when the user names a fixed one on an evaluator, and to raise a score, maximize it (step 3).
-
-**Rules.** Each constraint is one metric from the list, "at least" or "at most", and a number or a number relative to today: "no more than D below today", "at most D above today", or "at most P% more than today" (P 0 or more); a metric name with `<`, `>`, or `=` can't be used.
-
-**Build.** Each constraint is `--constraint 'METRIC>=X'` or `--constraint 'METRIC<=X'`, with X a number, or relative to the current agent's mean (on the train cases during the search, on the validation cases at the final pick): `baseline-D` / `baseline+D`, or `baseline*R` with R = 1 + P/100 (ex. `--constraint 'OutputEvaluator>=baseline-0.1'`, `--constraint 'tokens<=baseline*1.2'`). The summary shows the limit it set (ex. `OutputEvaluator >= 0.65 (baseline 0.7 - 0.05)`), and the one the final pick used on validation when it differs (`On validation:`); say so in the report (step 8).
+**Build.** Each constraint is `--constraint 'METRIC>=X'` or `--constraint 'METRIC<=X'`, with X a number, or relative to the current agent's train mean: `baseline-D` / `baseline+D`, or `baseline*R` with R = 1 + P/100 (ex. `--constraint 'OutputEvaluator>=baseline-0.1'`, `--constraint 'tokens<=baseline*1.2'`). The summary shows the limit it set (ex. `OutputEvaluator >= 0.65 (baseline 0.7 - 0.05)`); say so in the report (step 8).
 
 ### 5. Budget
 
@@ -241,7 +225,7 @@ Don't show a rollout estimate. When the user asks how a setting relates to the m
 
 ### 6. Review
 
-**Skipping the confirmation.** When the run goes without questions (**Running without questions**, under **Steps**), don't wait for a reply here, but don't skip the review either: before starting the run, write the summary, every warning (the case counts, a constraint at or near the current agent's score or with no score known, the runs of each case), and the command as a message, say the run is starting, and only then go to step 7. A warning given only in the final report comes too late to act on. In a headless run, where nobody reads until the end, also put the review's warnings first in the final report (step 8).
+**Skipping the confirmation.** When the run goes without questions (**Running without questions**, under **Steps**), don't wait for a reply here, but don't skip the review: write it as below (the summary, its warnings, and the command) in a message, say the run is starting, and only then go to step 7. A warning given only in the final report comes too late to act on.
 
 Otherwise, show the setup as one summary, then the command, and ask the user to start or to name a row to change. For a row of steps 2 to 5, go back to that step (a tunable factory's tune row changes only in its markers: propose the code edit, and make it only when the user agrees); for a default row, take the new value here and check it against its rules below. Then show the review again.
 
@@ -288,7 +272,7 @@ The command is step 7's **Start**, with the flags of the **Build** notes of step
 - For an experiment of a strands-dev workspace, where the Strands CLI keeps its runs: `F` is `strands-dev/experiments/<name>/optimizations/<stamp>/` and `<runs>` is `$F/record`.
 - Otherwise: `<runs>` is the optimizer's default, `<project>/optimization/runs/` (the run passes no `--base-dir`), so a run sits where `strands-evals optimize` and `strands-evals ui` put and look for runs; `F` is `<project>/optimization/skill/<stamp>/`.
 
-Suggest adding `/optimization/runs/` and `/optimization/skill/` to the `.gitignore` in the project folder when it's a git repository that doesn't ignore them (the leading `/` keeps them from matching a folder of that name deeper in the tree, ex. a source package called `optimization`). Create `F` first (`mkdir -p "$F"`), before writing anything in it. Every case needs a unique `name`: when one doesn't have it, write a copy with every case named (keep existing names, add `case-<n>` to the rest, `-2`, `-3` to repeats) as `$F/experiment.json`, write the original file's absolute path to `$F/experiment_source` (so a later run finds this one's scores, step 4), and run the copy.
+Suggest adding `/optimization/runs/` and `/optimization/skill/` to the `.gitignore` in the project folder when it's a git repository that doesn't ignore them (the leading `/` keeps them from matching a folder of that name deeper in the tree, ex. a source package called `optimization`). Create `F` first (`mkdir -p "$F"`), before writing anything in it. Every case needs a unique `name`: when one doesn't have it, write a copy with every case named (keep existing names, add `case-<n>` to the rest, `-2`, `-3` to repeats) as `$F/experiment.json`, and run the copy.
 
 **tunable_agent.py**, Python without its own tunable factory: copy [assets/tunable_agent.py](assets/tunable_agent.py) to `$F/tunable_agent.py` (`cp <skill_dir>/assets/tunable_agent.py "$F/tunable_agent.py"`) and edit the copy where its `# Edit:` comments say, with the knobs of step 2's **Build**; never edit the asset itself. Set `AGENT_FILE` to the agent file's absolute path and `CALL` to the position of the call that builds `agent` among the file's `create_harness` calls (0 when it has one); leave out what isn't tuned, with `SWITCHES = {}` when nothing is switched. Keep the file with the run folder: a resumed run loads it again.
 
@@ -311,7 +295,7 @@ baseline_only = Search([], schedule=BaselineOnly())
 final_pick = FinalPick(n_finalists=N, rule=LowerBound(q=Q))  # a cautious pick
 ```
 
-**Start.** Only after the review (step 6) is written to the user, in a message of its own. Run in the background from the project, with stdout, stderr, and the exit code in their own files:
+**Start.** Run in the background from the project, with stdout, stderr, and the exit code in their own files:
 
 ```bash
 cd <project> && touch "$F/run.started" && (strands-evals optimize run <experiment> \
@@ -326,18 +310,16 @@ cd <project> && touch "$F/run.started" && (strands-evals optimize run <experimen
 **Exit codes**, from `$F/run.exit`:
 
 - **0**: the run finished. Go to step 8.
-- **3 with a `strands-evals optimize: continue with ... resume <RUN_DIR>` line in `run.log`**: the search stopped on a proposer error (ex. Reflection's model failed) before picking a winner; the rollouts spent are kept. Show the error, and tell the user the run can continue where it stopped once the cause is fixed (ex. fresh credentials for the proposer's model). Don't start a new run.
-- **3 without that line**: a setup or runtime failure. Show the error line. When it says the baseline's train cases are unmeasured or every baseline trial failed, the agent or a model service failed (ex. `NoCredentialsError`): ask the user to check that the agent answers a case and that the credentials are fresh, then run again in a new run folder. When the first error is `tunable_agent.py`'s `didn't build agent from create_harness call`, check `CALL` against the file, and that the file builds `agent` when imported (not only under `if __name__ == "__main__":`); fix `CALL` or ask the user, then run again in a new run folder.
+- **3 with a `strands-evals optimize: continue with ... resume <RUN_DIR>` line in `run.log`**: the search stopped on a proposer error (ex. Reflection's model failed) before picking a winner; the rollouts spent are kept. Show the error, and tell the user they can ask to resume it once the cause is fixed (ex. fresh credentials for the proposer's model; see "Resuming a run"). Don't start a new run.
+- **3 without that line**: a setup or runtime failure. Show the error line. When it says the baseline's train cases are unmeasured or every baseline trial failed, the agent or a model service failed (ex. `NoCredentialsError`): ask the user to check that the agent answers a case and that the credentials are fresh. When the first error is `tunable_agent.py`'s `didn't build agent from create_harness call`, check `CALL` against the file, and that the file builds `agent` when imported (not only under `if __name__ == "__main__":`); fix `CALL` or ask the user. Either way, run again in a new run folder.
 - **2**: bad input (a flag, the experiment, a TypeScript `--tune` the agent's call can't take, or an agent the optimizer can't load: a `tunable_agent.py` whose markers fail, ex. a choice without its current value or a skills folder without a skill, the user's tunable factory whose markers fail, ex. a `JsonField` on a number without its `Int` or `Float`, or given a `JsonChoice`, a file whose `agent` no `createHarness` call built, or a TypeScript agent without Node.js 22.18 or `@strands-agents/harness`). Show the error, fix the value in its step or review row (or the marker in `tunable_agent.py`; in the user's factory, propose the marker fix and make it only when the user agrees), and show the review again.
-- **130**, or the process is gone without writing `run.exit` (killed): tell the user the run stopped early and give its folder.
-
-After a 3 with the `continue` line or a 130, say the user can ask to resume it (see "Resuming a run").
+- **130**, or the process is gone without writing `run.exit` (killed): tell the user the run stopped early, give its folder, and say they can ask to resume it.
 
 **The UI.** To browse a run, its progress included, start `strands-evals ui` from the project. It scans 3 folders deep by default, which finds `optimization/runs/<run>/`; when `<RUN_DIR>` sits deeper below the project (a strands-dev workspace: `strands-dev/experiments/<name>/optimizations/<stamp>/record/<run>/`, 7 deep), pass `--depth N` with N its number of folders below the project, or the run isn't listed.
 
 ### 8. Report
 
-The report is `$F/summary.txt`, the optimizer's own summary: why the search stopped, what ships, every finalist on validation, the test check (the winner against the current agent on the test cases, with its 90% interval), the effects of each option, and the costs. In a headless run, start the report with the review's warnings (step 6), as warnings about this setup (nobody saw them before the run) and any change the skill made to the request (ex. a guard added on an evaluator, step 4). When the current agent misses a constraint on validation, say the limit is above what it scores today and suggest its measured score minus 0.05 as the limit (a guard, step 4), not a search for a version that reaches it. Then give the user its path and the headline in plain words: the version that ships, or that none beat the current agent; whether the test gain is likely real (the whole interval above 0), likely worse (below 0), or may be luck (it includes 0; more test cases narrow it).
+The report is `$F/summary.txt`, the optimizer's own summary: why the search stopped, what ships, every finalist on validation, the test check (the winner against the current agent on the test cases, with its 90% interval), the effects of each option, and the costs. In a headless run, start the report with the review's warnings (step 6), as warnings about this setup (nobody saw them before the run) and any change the skill made to the request (ex. a guard added on an evaluator, step 4). When the current agent misses a fixed constraint on validation, say the limit is above what it scores today and suggest the relative limit of step 4 instead. Then give the user its path and the headline in plain words: the version that ships, or that none beat the current agent; whether the test gain is likely real (the whole interval above 0), likely worse (below 0), or may be luck (it includes 0; more test cases narrow it).
 
 A run can exit 0 before its test check ran: skipped because the budget couldn't afford it, or waiting to re-run trials that hit infrastructure failures (ex. throttling). `jq -r '.test_reason // "done"' "<RUN_DIR>/result.json"` prints `done`, or why the test check didn't fully run. When it isn't `done`, tell the user in plain words: what ships is final; when the reason is the budget or trials waiting to re-run, resuming the run can still run the test check, with more rollouts allowed when the budget was the reason.
 
