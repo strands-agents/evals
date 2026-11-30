@@ -20,7 +20,7 @@ Ask in plain chat, one step at a time unless a step says to ask its questions to
 
 **Setting up from the request.** When the message that started the skill says how to optimize (ex. "make the support agent shorter without losing helpfulness, about 100 rollouts"), ask no setup question: take every value it gives (the experiment, steps 2 to 5, and the review rows), infer the rest from it and the files, give the others their defaults, and go to the review (step 6). Only a skill started without such a prompt (ex. `/optimize` alone, or "optimize my agent") goes step by step, skipping a question the user already answered. A value that breaks a rule becomes the closest valid one and is flagged in the review.
 
-**Running without questions.** When the user explicitly asks to run, in any message (ex. "just run it", "2 steps, then start it", "no need to confirm"; "optimize my agent" isn't one), or you can't wait for a reply (a headless run, ex. `claude -p` or a scheduled job; Claude Code sets `CLAUDE_CODE_SESSION_ATTENDED=0`, so check `printenv CLAUDE_CODE_SESSION_ATTENDED` before asking anything), stop asking: give every value still missing its default and skip only the review's wait (step 6). The review itself, with its warnings, is still written to the user before the run starts. Still stop at exit code 2 (step 7).
+**Running without questions.** When the user explicitly asks to run, in any message (ex. "just run it", "2 steps, then start it", "no need to confirm"; "optimize my agent" isn't one), or you can't wait for a reply (a headless run, ex. `claude -p` or a scheduled job; Claude Code sets `CLAUDE_CODE_SESSION_ATTENDED=0`, so check `printenv CLAUDE_CODE_SESSION_ATTENDED` before asking anything), stop asking: give every value still missing its default and skip only the review's wait (step 6). Still stop at exit code 2 (step 7).
 
 In every setup, what has no default (the agent or experiment file when none is found, the model ids for a model choice, an install step) is asked for, or in a headless run named as missing before stopping.
 
@@ -64,16 +64,16 @@ The first line lists the agent files; the rest lists the workspace's experiments
 
 Then, in a step-by-step setup, ask which experiment to use: up to three, by name with their cases and evaluators (ex. `capitals: 6 cases, scored by OutputEvaluator`), the most cases first as the default, then "Your own: another experiment's name or path", naming any others found in one line under the list. With none found, ask for the path of an experiment file (the JSON file with cases and evaluators that `strands-evals run` reads), and stop if there is none.
 
-**Few cases.** Once the experiment is known, check its case count. With fewer than 20 cases, say that the optimizer splits them into train, validation, and test, so a few cases per part can't tell versions apart (a judge's score moves by a tenth or more between runs on 3 cases), and ask:
+**Few cases.** Once the experiment is known, check its case count. With fewer than 20 cases in a step-by-step setup, say that the optimizer splits them into train, validation, and test, so a few cases per part can't tell versions apart (a judge's score moves by a tenth or more between runs on 3 cases), and ask:
 
 ```text
 This experiment has N cases; 20 or more give the optimizer enough to compare versions.
-1. Add cases first: write more like the current ones (Default)
-2. Add cases from past conversations with the agent
-3. Continue with N cases
+1. Continue with N cases (Default)
+2. Add cases first: write more like the current ones
+3. Add cases from past conversations with the agent
 ```
 
-Option 1 uses the `strands-evals` skill (its experiment generator, or cases written from the existing ones), option 2 the `session-converter` skill; either writes a new experiment file, then come back here with it. Running without questions, continue with the cases there are and put this in the review's warnings.
+Option 2 uses the `strands-evals` skill (its experiment generator, or cases written from the existing ones), option 3 the `session-converter` skill; either writes a new experiment file, then come back here with it. In a setup from the request, or running without questions, don't ask: continue, and the review's cases row warns (step 6).
 
 ### 2. Knobs: what may change
 
@@ -188,20 +188,22 @@ An evaluator with its own score range shows that range instead of 0 to 1.
 
 **Default**: none.
 
-**A limit guards, the goal improves.** A constraint keeps the winner from getting worse; it doesn't make the search try to raise the score. So when the objective only minimizes usage metrics, also maximize the evaluators (those a constraint names, else the mean of every evaluator): the objective becomes a balance of them and the usage metric (step 3, with the usage metric's default size), and say why (ex. "I'll also maximize Helpfulness: with only tokens to improve, an agent that answers badly, or not at all, can look best"). Leave it out only when the user says so.
+**A limit guards, the goal improves.** A constraint keeps the winner from getting worse; it doesn't make the search try to raise the score. When the objective only minimizes usage metrics and no constraint names an evaluator, add a guard, or an agent that answers badly, or not at all, can look best: every evaluator at least the current agent's score minus 0.05 (option 2, from the score below), and say why (ex. "I'll also keep Helpfulness at least 0.65, 0.05 below your agent's score: with only tokens to improve, an agent that answers badly can look best"). With no score known, also maximize the evaluators instead: the objective becomes a balance of them and the usage metric (step 3, with the usage metric's default size), and say why. When a constraint names an evaluator, keep the objective as the user gave it: adding the evaluator to it would let the search buy score with tokens once a version meets the limit. Leave the guard out only when the user says so.
 
 **The current agent's scores.** A constraint the current agent already misses changes the search: until a version meets it, versions are ranked by how close they come, not by the goal (ex. minimizing tokens is ignored while the search chases a score), and when no version meets it on validation, the current agent ships though it misses it too. So before asking, read the current agent's scores from the newest earlier run of this experiment that measured it, when there is one (`<run folders>` is `optimization/runs/*/ optimization/runs/*/record/*/` from the project, the second for runs from before the skill used the default folder, or `strands-dev/experiments/<name>/optimizations/*/record/*/` in a strands-dev workspace, step 7; `<experiment>` the experiment file's absolute path). A run of a copy the skill wrote with every case named (step 7) matches through the `experiment_source` file next to the copy; a run with no setup `label` (killed before the baseline was scored, stopped at setup, or still running) is skipped; a resumed run's setup `label` may be written twice, so the first is read:
 
 ```bash
+bash <<'SH'
 for D in $(ls -td <run folders> 2>/dev/null); do
   E=$(jq -r .experiment_file "$D/cli.json" 2>/dev/null)
   [ "$E" = "<experiment>" ] || [ "$(cat "$(dirname "$E")/experiment_source" 2>/dev/null)" = "<experiment>" ] || continue
   S=$(jq -rn 'first(inputs | select(.event=="label" and .iteration==0)) | .label.measured | to_entries[] | "\(.key) \(.value.mean)"' "$D/events.jsonl" 2>/dev/null)
   [ -n "$S" ] && { echo "$S"; break; }
 done
+SH
 ```
 
-The score comes from that run's own train cases, which may have been split differently, so it is a rough guide.
+Run it in bash as written: in zsh, a folder pattern that matches nothing stops the whole loop, so it would find no score. The score comes from that run's own train cases, which may have been split differently, so it is a rough guide.
 
 With a score, show it under each metric of the list (ex. `OutputEvaluator: its score, from 0 (worst) to 1 (best); your agent scored 0.70 last time`), with option 2 filled in from it (ex. `OutputEvaluator at least 0.65`), so the constraint guards against getting worse. Say the score comes from that run, so it is stale if the agent changed since. Without an earlier run, there is no score to guard: leave option 2 out (None, then Your own), and say that a limit is best set from what the agent scores today, which this run measures, so the next run can offer it; a limit chosen now that turns out above that score has the effect above.
 
@@ -239,7 +241,7 @@ Don't show a rollout estimate. When the user asks how a setting relates to the m
 
 ### 6. Review
 
-**Skipping the confirmation.** When the run goes without questions (**Running without questions**, under **Steps**), don't wait for a reply here, but don't skip the review either: before starting the run, write the summary, every warning (the case counts, a constraint at or near the current agent's score or with no score known, the runs of each case), and the command as a message, say the run is starting, and only then go to step 7. A warning given only in the final report comes too late to act on. In a headless run, where nobody reads until the end, put the review's warnings first in the final report (step 8) instead.
+**Skipping the confirmation.** When the run goes without questions (**Running without questions**, under **Steps**), don't wait for a reply here, but don't skip the review either: before starting the run, write the summary, every warning (the case counts, a constraint at or near the current agent's score or with no score known, the runs of each case), and the command as a message, say the run is starting, and only then go to step 7. A warning given only in the final report comes too late to act on. In a headless run, where nobody reads until the end, also put the review's warnings first in the final report (step 8).
 
 Otherwise, show the setup as one summary, then the command, and ask the user to start or to name a row to change. For a row of steps 2 to 5, go back to that step (a tunable factory's tune row changes only in its markers: propose the code edit, and make it only when the user agrees); for a default row, take the new value here and check it against its rules below. Then show the review again.
 
@@ -286,7 +288,7 @@ The command is step 7's **Start**, with the flags of the **Build** notes of step
 - For an experiment of a strands-dev workspace, where the Strands CLI keeps its runs: `F` is `strands-dev/experiments/<name>/optimizations/<stamp>/` and `<runs>` is `$F/record`.
 - Otherwise: `<runs>` is the optimizer's default, `<project>/optimization/runs/` (the run passes no `--base-dir`), so a run sits where `strands-evals optimize` and `strands-evals ui` put and look for runs; `F` is `<project>/optimization/skill/<stamp>/`.
 
-Suggest adding `optimization/` to the project's `.gitignore` when it's a git repository that doesn't ignore it. Create `F` first (`mkdir -p "$F"`), before writing anything in it. Every case needs a unique `name`: when one doesn't have it, write a copy with every case named (keep existing names, add `case-<n>` to the rest, `-2`, `-3` to repeats) as `$F/experiment.json`, write the original file's absolute path to `$F/experiment_source` (so a later run finds this one's scores, step 4), and run the copy.
+Suggest adding `/optimization/runs/` and `/optimization/skill/` to the `.gitignore` in the project folder when it's a git repository that doesn't ignore them (the leading `/` keeps them from matching a folder of that name deeper in the tree, ex. a source package called `optimization`). Create `F` first (`mkdir -p "$F"`), before writing anything in it. Every case needs a unique `name`: when one doesn't have it, write a copy with every case named (keep existing names, add `case-<n>` to the rest, `-2`, `-3` to repeats) as `$F/experiment.json`, write the original file's absolute path to `$F/experiment_source` (so a later run finds this one's scores, step 4), and run the copy.
 
 **tunable_agent.py**, Python without its own tunable factory: copy [assets/tunable_agent.py](assets/tunable_agent.py) to `$F/tunable_agent.py` (`cp <skill_dir>/assets/tunable_agent.py "$F/tunable_agent.py"`) and edit the copy where its `# Edit:` comments say, with the knobs of step 2's **Build**; never edit the asset itself. Set `AGENT_FILE` to the agent file's absolute path and `CALL` to the position of the call that builds `agent` among the file's `create_harness` calls (0 when it has one); leave out what isn't tuned, with `SWITCHES = {}` when nothing is switched. Keep the file with the run folder: a resumed run loads it again.
 
@@ -309,7 +311,7 @@ baseline_only = Search([], schedule=BaselineOnly())
 final_pick = FinalPick(n_finalists=N, rule=LowerBound(q=Q))  # a cautious pick
 ```
 
-**Start.** Only after the review (step 6) is written to the user, in a message of its own, also when running without questions. Run in the background from the project, with stdout, stderr, and the exit code in their own files:
+**Start.** Only after the review (step 6) is written to the user, in a message of its own. Run in the background from the project, with stdout, stderr, and the exit code in their own files:
 
 ```bash
 cd <project> && touch "$F/run.started" && (strands-evals optimize run <experiment> \
@@ -335,7 +337,7 @@ After a 3 with the `continue` line or a 130, say the user can ask to resume it (
 
 ### 8. Report
 
-The report is `$F/summary.txt`, the optimizer's own summary: why the search stopped, what ships, every finalist on validation, the test check (the winner against the current agent on the test cases, with its 90% interval), the effects of each option, and the costs. In a headless run, start the report with the review's warnings (step 6), as warnings about this setup (nobody saw them before the run) and any change the skill made to the request (ex. also maximizing a guarded evaluator, step 4). When the current agent misses a constraint on validation, say the limit is above what it scores today and suggest its measured score minus 0.05 as the limit (a guard, step 4), not a search for a version that reaches it. Then give the user its path and the headline in plain words: the version that ships, or that none beat the current agent; whether the test gain is likely real (the whole interval above 0), likely worse (below 0), or may be luck (it includes 0; more test cases narrow it).
+The report is `$F/summary.txt`, the optimizer's own summary: why the search stopped, what ships, every finalist on validation, the test check (the winner against the current agent on the test cases, with its 90% interval), the effects of each option, and the costs. In a headless run, start the report with the review's warnings (step 6), as warnings about this setup (nobody saw them before the run) and any change the skill made to the request (ex. a guard added on an evaluator, step 4). When the current agent misses a constraint on validation, say the limit is above what it scores today and suggest its measured score minus 0.05 as the limit (a guard, step 4), not a search for a version that reaches it. Then give the user its path and the headline in plain words: the version that ships, or that none beat the current agent; whether the test gain is likely real (the whole interval above 0), likely worse (below 0), or may be luck (it includes 0; more test cases narrow it).
 
 A run can exit 0 before its test check ran: skipped because the budget couldn't afford it, or waiting to re-run trials that hit infrastructure failures (ex. throttling). `jq -r '.test_reason // "done"' "<RUN_DIR>/result.json"` prints `done`, or why the test check didn't fully run. When it isn't `done`, tell the user in plain words: what ships is final; when the reason is the budget or trials waiting to re-run, resuming the run can still run the test check, with more rollouts allowed when the budget was the reason.
 
