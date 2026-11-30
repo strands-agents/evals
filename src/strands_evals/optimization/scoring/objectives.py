@@ -254,13 +254,17 @@ class _Bound:
 
 
 class AtMost(_Bound):
-    """The metric's mean must not exceed `bound`, e.g. `AtMost("tokens", 4000)`, or a limit set from the
-    baseline, e.g. `AtMost("tokens", baseline_ratio=1.2)`."""
+    """The metric's mean must not exceed the bound.
+
+    E.g. `AtMost("tokens", 4000)`, or set from the baseline: `AtMost("tokens", baseline_ratio=1.2)`.
+    """
 
 
 class AtLeast(_Bound):
-    """The metric's mean must not fall below `bound`, e.g. `AtLeast("Correctness", 0.8)`, or a limit set from the
-    baseline, e.g. `AtLeast("Correctness", baseline_offset=-0.05)`."""
+    """The metric's mean must not fall below the bound.
+
+    E.g. `AtLeast("Correctness", 0.8)`, or set from the baseline: `AtLeast("Correctness", baseline_offset=-0.1)`.
+    """
 
 
 Constraint = AtMost | AtLeast

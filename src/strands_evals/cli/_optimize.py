@@ -202,8 +202,11 @@ def parse_constraints(spec: str) -> list[Constraint]:
 
 
 def parse_constraint(spec: str) -> Constraint:
-    """`METRIC<=X` (`AtMost`) or `METRIC>=X` (`AtLeast`); X is a number, or set from the baseline's mean:
-    `baseline-D` / `baseline+D` (`baseline_offset`), `baseline*R` (`baseline_ratio`), or `baseline` (offset 0)."""
+    """`METRIC<=X` (`AtMost`) or `METRIC>=X` (`AtLeast`).
+
+    X is a number, or set from the baseline's mean: `baseline-D` / `baseline+D` (`baseline_offset`), `baseline*R`
+    (`baseline_ratio`), or `baseline` (offset 0).
+    """
     match = _CONSTRAINT.match(spec)
     if match is None:
         raise ValueError(f"--constraint must be METRIC<=X or METRIC>=X (got '{spec}')")
@@ -711,8 +714,10 @@ def _objective_spec(where: str, entry: dict[str, Any]) -> str:
 
 
 def _constraint_spec(where: str, entry: dict[str, Any]) -> str:
-    """`{metric = METRIC, at_most | at_least = X}` -> `METRIC<=X` / `METRIC>=X`; X is a number or a
-    `"baseline..."` string as `--constraint` takes it (e.g. `at_least = "baseline-0.05"`)."""
+    """`{metric = METRIC, at_most | at_least = X}` -> `METRIC<=X` / `METRIC>=X`.
+
+    X is a number, or a `"baseline..."` string as `--constraint` takes it (e.g. `at_least = "baseline-0.05"`).
+    """
     if not isinstance(entry.get("metric"), str):
         raise ValueError(f'{where} needs metric = "METRIC"')
     bound = _one_of(where, entry, ("at_most", "at_least"), (int, float, str), "X")
