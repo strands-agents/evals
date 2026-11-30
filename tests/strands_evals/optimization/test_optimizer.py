@@ -3870,6 +3870,29 @@ async def test_the_final_pick_sets_a_baseline_bound_again_from_the_baselines_val
     assert f"On validation:  {v.constraints[0]}" in result.summary()
 
 
+async def test_the_final_pick_keeps_the_train_bound_when_the_baseline_isnt_eligible_on_validation(tmp_path):
+    # The baseline's first validation case fails on infrastructure every time, so its validation mean would cover
+    # fewer cases than an eligible finalist's.
+    failing: dict[str, str] = {}
+
+    async def rollout(agent_factory, case):
+        manager, temperature = agent_factory()
+        is_baseline = isinstance(manager, Window) and manager.size == 10 and temperature == 0.0
+        if is_baseline and case.name == failing["case"]:
+            raise InfrastructureError("sandbox down")
+        return await _shifted_rollout(agent_factory, case)
+
+    optimizer = _default_search(
+        tmp_path, rollout_fn=rollout, rerun_passes=0, constraints=[AtLeast("Temperature", baseline_offset=-0.1)]
+    )
+    failing["case"] = optimizer._case_split.validation[0]
+    result = await optimizer.run_async()
+    assert result.validation.infeasible[result.baseline_id].startswith("not eligible on validation")
+    assert result.validation.constraints == result.constraints
+    assert "(baseline" in result.constraints[0]
+    assert "On validation" not in result.summary()
+
+
 async def test_the_final_pick_keeps_a_fixed_bound(tmp_path):
     optimizer = _default_search(tmp_path, rollout_fn=_shifted_rollout, constraints=[AtLeast("Temperature", 0.1)])
     result = await optimizer.run_async()

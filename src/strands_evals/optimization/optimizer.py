@@ -923,8 +923,10 @@ class Optimizer:
         """E2 and E3: the finalists and the baseline on validation, then the pick on a fresh validation fit.
 
         A bound set from the baseline is set again from the baseline's validation mean, so the pick compares the
-        finalists with the baseline on the same cases; it keeps its train bound when no validation trial of the
-        baseline completed or the baseline has no validation value of its metric.
+        finalists with the baseline on the same cases. It keeps its train bound when the baseline isn't eligible on
+        validation (a case without a value, so its mean would cover fewer cases than an eligible finalist's), when no
+        validation trial of it completed (its values would be failure values alone), or when it has no validation
+        value of the constraint's metric.
         """
         assert self._run is not None
         criteria, baseline = self._criteria, self._baseline.id
@@ -932,7 +934,7 @@ class Optimizer:
         validation = dict(zip(ids, await self._score_split(ids, "validation"), strict=True))
         completed = {c: self._completed_count(c, "validation") for c in ids}
         relative = [c for c in criteria.constraints if c.is_relative]
-        if relative and completed[baseline] > 0:
+        if relative and validation[baseline].is_eligible and completed[baseline] > 0:
             means = {m: v.mean for m, v in measured_metrics(validation[baseline], criteria.registry).items()}
             train = {c.metric: c.baseline for c in relative if c.baseline is not None}
             criteria = criteria.at_baseline({**train, **{m: means[m] for m in train if m in means}})
