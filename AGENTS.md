@@ -74,6 +74,7 @@ strands-evals/
 │   │
 │   ├── evaluators/                           # Evaluator implementations
 │   │   ├── evaluator.py                      # Base Evaluator[InputT, OutputT]
+│   │   ├── _judge_tools.py                   # JudgeToolGuard: refuses a judge's calls to tools it doesn't have
 │   │   ├── cascade.py                        # Cascade: typed rubric first, fallback evaluator for uncertain cases
 │   │   ├── coherence_evaluator.py
 │   │   ├── conciseness_evaluator.py
