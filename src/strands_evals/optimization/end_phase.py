@@ -220,6 +220,7 @@ def pick(
         p_met={c: dict(assessments[c].p_met) for c in ids if c in assessments},
         problem=problem,
         rule=rule.config(),
+        constraints=[str(c) for c in criteria.constraints],
         reason="",
     )
     return report.model_copy(update={"reason": _pick_reason(report, feasible)})

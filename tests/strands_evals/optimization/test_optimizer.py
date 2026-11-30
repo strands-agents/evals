@@ -22,6 +22,7 @@ from strands_evals.optimization import (
     TPE,
     Alternate,
     AtLeast,
+    AtMost,
     Block,
     Budget,
     Evidence,
@@ -3717,3 +3718,191 @@ async def test_resume_inside_a_two_level_nested_matches_the_uninterrupted_run(tm
         search=_two_structural_search(),
     ).run_async()
     _assert_same(resumed, original, rerun=killed)
+
+
+def _baseline_bound_search():
+    return Search(
+        [Block(Scripted({"temperature": 0.5}, {"temperature": 1.0}), "temperature"), Block(Scripted(), "manager")],
+        schedule=Alternate(),
+    )
+
+
+def _baseline_bound(base_dir, constraint):
+    return _optimizer(
+        _experiment(evaluators=[Temperature()]),
+        rollout_fn=_temperature_rollout,
+        search=_baseline_bound_search(),
+        objective=Maximize("Temperature"),
+        constraints=[constraint],
+        base_dir=base_dir,
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=2,
+        max_workers=64,
+    )
+
+
+async def test_a_baseline_constraint_takes_its_bound_from_the_baselines_train_mean(tmp_path):
+    # The baseline's temperature is 0, so the bound is 0 + 0.6: 0.5 meets it and 1.0 doesn't.
+    optimizer = _baseline_bound(tmp_path, AtMost("Temperature", baseline_offset=0.6))
+    result = await optimizer.run_async()
+    assert result.best.values["temperature"] == 0.5
+    assert result.constraints == ["Temperature <= 0.6 (baseline 0 + 0.6)"]
+    assert json.loads((optimizer.run_dir / "run.json").read_text())["constraints"] == ["Temperature <= baseline + 0.6"]
+    (setup_label,) = [e for e in _events(optimizer) if e["event"] == "label" and e["iteration"] == 0]
+    assert setup_label["constraints"] == ["Temperature <= 0.6 (baseline 0 + 0.6)"]
+
+
+async def _shifted_rollout(agent_factory, case):
+    """The temperature plus a per-case offset, so the baseline's train mean isn't 0 and its cases differ."""
+    _, temperature = agent_factory()
+    return str(min(1.0, temperature + 0.2 + 0.01 * int(case.name[-2:])))
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "during setup",  # some baseline trials saved, no iteration closed
+        "mid-iteration",  # iteration 3 proposed and scored, not closed
+        "after the search",  # stopped, finalists chosen, nothing validated
+    ],
+)
+async def test_a_killed_run_sets_its_baseline_bounds_again_and_resumes_to_the_same_result(tmp_path, where):
+    constraints = [AtLeast("Temperature", baseline_offset=-0.1), AtMost("Temperature", baseline_ratio=3)]
+    original_optimizer = _default_search(tmp_path / "runs", rollout_fn=_shifted_rollout, constraints=constraints)
+    original = await original_optimizer.run_async()
+    assert all("(baseline 0." in c for c in original.constraints)  # set from a non-zero baseline
+    assert json.loads((original.run_dir / "run.json").read_text())["constraint_bounds"] == original.constraints
+    cuts = {
+        "during setup": lambda events: _index(events, "trial", nth=3),
+        "mid-iteration": lambda events: _index(events, "score", after=_index(events, "iteration_end", nth=2)),
+        "after the search": lambda events: _index(events, "finalists"),
+    }
+    copy = _killed(original_optimizer._run.root, tmp_path, cuts[where])
+    trials_cut = len(_events_at(copy))
+    resumed = await Optimizer.resume(
+        copy,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=_shifted_rollout,
+        constraints=[AtLeast("Temperature", baseline_offset=-0.1), AtMost("Temperature", baseline_ratio=3)],
+    ).run_async()
+    killed = 1 + sum(1 for e in _events_at(copy)[:trials_cut] if e["event"] == "iteration_end")
+    _assert_same(resumed, original, rerun=killed if where == "mid-iteration" else None)
+
+
+async def test_resume_without_the_baselines_train_trials_says_the_bounds_cant_be_set(tmp_path):
+    optimizer = _baseline_bound(tmp_path, AtMost("Temperature", baseline_offset=0.6))
+    await _search(optimizer)
+    optimizer._run.unlock()
+    resumed = Optimizer.resume(
+        optimizer.run_dir,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=_temperature_rollout,
+        search=_baseline_bound_search(),
+        objective=Maximize("Temperature"),
+        constraints=[AtMost("Temperature", baseline_offset=0.6)],
+    )
+    resumed._resumed.trials = {
+        k: v for k, v in resumed._resumed.trials.items() if k[0] != resumed._resumed.candidates[0]
+    }
+    with pytest.raises(RuntimeError, match="the baseline has no saved train trials"):
+        await resumed.run_async()
+
+
+async def test_a_baseline_bound_outside_the_metrics_range_warns(tmp_path):
+    optimizer = _baseline_bound(tmp_path, AtLeast("Temperature", baseline_offset=1.5))
+    with pytest.warns(UserWarning, match=r"Temperature >= 1.5 \(baseline 0 \+ 1.5\): the bound is outside"):
+        result = await optimizer.run_async()
+    assert result.best.id == result.baseline_id
+
+
+@pytest.mark.parametrize(
+    ("constraint", "message"),
+    [
+        (AtLeast("Temperature", baseline_offset=0), r"from the baseline's mean, within the baseline's own noise"),
+        (AtMost("Temperature", baseline_ratio=1.2), r"a ratio of a mean <= 0 doesn't bound what it says"),
+        (AtLeast("Temperature", baseline_offset=0.2), r"the baseline misses it by 0.2, so it is a target, not a guard"),
+    ],
+)
+async def test_a_baseline_bound_the_baseline_cant_reliably_meet_warns_once(tmp_path, constraint, message):
+    optimizer = _baseline_bound(tmp_path, constraint)
+    with pytest.warns(UserWarning, match=message) as caught:
+        await _search(optimizer)
+    assert sum(1 for w in caught if "(baseline" in str(w.message)) == 1
+    optimizer._run.unlock()
+    resumed = Optimizer.resume(
+        optimizer.run_dir,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=_temperature_rollout,
+        search=_baseline_bound_search(),
+        objective=Maximize("Temperature"),
+        constraints=[constraint],
+    )
+    with warnings.catch_warnings(record=True) as again:
+        warnings.simplefilter("always")
+        await resumed.run_async()
+    assert not [w for w in again if "(baseline" in str(w.message)]  # resume sets the bound again, quietly
+
+
+async def test_a_baseline_ratio_below_1_on_a_positive_mean_warns_that_it_is_a_target(tmp_path):
+    optimizer = _default_search(
+        tmp_path, rollout_fn=_shifted_rollout, constraints=[AtMost("Temperature", baseline_ratio=0.8)]
+    )
+    with pytest.warns(UserWarning, match=r"Temperature <= .* \(baseline .* \* 0.8\): the baseline misses it by"):
+        await optimizer.run_async()
+
+
+async def test_the_final_pick_sets_a_baseline_bound_again_from_the_baselines_validation_mean(tmp_path):
+    # The per-case offset makes the baseline's validation mean differ from its train mean.
+    optimizer = _default_search(
+        tmp_path, rollout_fn=_shifted_rollout, constraints=[AtLeast("Temperature", baseline_offset=-0.1)]
+    )
+    result = await optimizer.run_async()
+    v = result.validation
+    train_mean = optimizer._criteria.constraints[0].baseline
+    validation_mean = v.measured[result.baseline_id]["Temperature"].mean
+    assert validation_mean != pytest.approx(train_mean)
+    assert result.constraints == [f"Temperature >= {train_mean - 0.1:.6g} (baseline {train_mean:.6g} - 0.1)"]
+    assert v.constraints == [f"Temperature >= {validation_mean - 0.1:.6g} (baseline {validation_mean:.6g} - 0.1)"]
+    assert all(set(p) == set(v.constraints) for p in v.p_met.values())
+    assert f"On validation:  {v.constraints[0]}" in result.summary()
+
+
+async def test_the_final_pick_keeps_the_train_bound_when_the_baseline_isnt_eligible_on_validation(tmp_path):
+    # The baseline's first validation case fails on infrastructure every time, so its validation mean would cover
+    # fewer cases than an eligible finalist's.
+    failing: dict[str, str] = {}
+
+    async def rollout(agent_factory, case):
+        manager, temperature = agent_factory()
+        is_baseline = isinstance(manager, Window) and manager.size == 10 and temperature == 0.0
+        if is_baseline and case.name == failing["case"]:
+            raise InfrastructureError("sandbox down")
+        return await _shifted_rollout(agent_factory, case)
+
+    optimizer = _default_search(
+        tmp_path, rollout_fn=rollout, rerun_passes=0, constraints=[AtLeast("Temperature", baseline_offset=-0.1)]
+    )
+    failing["case"] = optimizer._case_split.validation[0]
+    result = await optimizer.run_async()
+    assert result.validation.infeasible[result.baseline_id].startswith("not eligible on validation")
+    assert result.validation.constraints == result.constraints
+    assert "(baseline" in result.constraints[0]
+    assert "On validation" not in result.summary()
+
+
+async def test_the_final_pick_keeps_a_fixed_bound(tmp_path):
+    optimizer = _default_search(tmp_path, rollout_fn=_shifted_rollout, constraints=[AtLeast("Temperature", 0.1)])
+    result = await optimizer.run_async()
+    assert result.validation.constraints == result.constraints == ["Temperature >= 0.1"]
+    assert "On validation" not in result.summary()
+
+
+async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path):
+    optimizer = _baseline_bound(tmp_path, AtLeast("Temperature", baseline_offset=-0.1))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await optimizer.run_async()
+    assert not [w for w in caught if "(baseline" in str(w.message)]
