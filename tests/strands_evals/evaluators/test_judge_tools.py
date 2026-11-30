@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from strands import Agent, tool
 from strands.models import Model
 
-from strands_evals.evaluators import HelpfulnessEvaluator, OutputEvaluator
+from strands_evals.evaluators import HelpfulnessEvaluator, InteractionsEvaluator, OutputEvaluator
 from strands_evals.evaluators._judge_tools import MAX_REFUSED_TURNS, JudgeToolGuard
 from strands_evals.evaluators.helpfulness_evaluator import HelpfulnessScore
 from strands_evals.types import EvaluationData
@@ -194,6 +194,50 @@ async def test_an_async_evaluator_whose_judge_keeps_calling_tools_raises(evaluat
         await HelpfulnessEvaluator(model=model).evaluate_async(evaluation_data)
 
     assert model.calls == MAX_REFUSED_TURNS + 1
+
+
+def interactions_case(count: int) -> EvaluationData:
+    return EvaluationData(
+        input="q",
+        actual_output="a",
+        name="case",
+        actual_interactions=[
+            {"node_name": f"node{i}", "dependencies": [], "messages": [f"m{i}"]} for i in range(count)
+        ],
+    )
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_a_judge_whose_history_is_trimmed_is_still_stopped(count):
+    # InteractionsEvaluator's judge trims its history before each model call, so its message count stays the same.
+    model = ScriptedJudge([[("search_web", {})]])
+
+    with pytest.raises(Exception, match="called tools it doesn't have"):
+        InteractionsEvaluator(rubric="r", model=model).evaluate(interactions_case(count))
+
+    assert model.calls == MAX_REFUSED_TURNS + 1
+
+
+@pytest.mark.asyncio
+async def test_an_async_judge_whose_history_is_trimmed_is_still_stopped():
+    model = ScriptedJudge([[("search_web", {})]])
+
+    with pytest.raises(Exception, match="called tools it doesn't have"):
+        await InteractionsEvaluator(rubric="r", model=model).evaluate_async(interactions_case(3))
+
+    assert model.calls == MAX_REFUSED_TURNS + 1
+
+
+def test_the_limit_applies_to_each_invocation_of_a_judge():
+    # One judge agent rates every interaction; refused turns don't add up across them.
+    stray = [[("search_web", {})]] * MAX_REFUSED_TURNS
+    rating = [("EvaluationOutput", {"score": 1.0, "test_pass": True, "reason": "ok"})]
+    model = ScriptedJudge([*stray, rating] * 4)
+
+    outputs = InteractionsEvaluator(rubric="r", model=model).evaluate(interactions_case(4))
+
+    assert [output.score for output in outputs] == [1.0] * 4
+    assert model.calls == 4 * (MAX_REFUSED_TURNS + 1)
 
 
 def test_each_judge_agent_counts_its_own_turns(evaluation_data):
