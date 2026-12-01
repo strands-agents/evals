@@ -26,7 +26,7 @@ class FitData:
 
     Attributes:
         space: The declared space.
-        text_blocks: Block name -> its text keys (each block's "rewritten?" factor).
+        text_blocks: Block name -> its text and curated skill-library keys (each block's "rewritten?" factor).
         candidates: Candidate id -> values, in scoring order (the baseline first; the end phase's validation
             fit leaves out a baseline with no completed validation trial).
         cases: The split's case names (train for the search fit, validation in the end phase).

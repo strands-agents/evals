@@ -24,6 +24,9 @@ from .files import (
     SkillLibrary,
     _folder_in_copy,
     _ignore_containing,
+    _library_files,
+    _library_problems,
+    _library_value,
     _location_in_copy,
     _outer_folders,
     _SkillFile,
@@ -47,7 +50,7 @@ Marker: TypeAlias = (
     Int | Float | OneOf | TextValue | Component | Choice | FileText | JsonField | SkillLibrary | ToolDescriptions
 )
 
-ParamKind = Literal["int", "float", "one_of", "choice", "text"]
+ParamKind = Literal["int", "float", "one_of", "choice", "text", "skill_library"]
 
 
 @dataclass(frozen=True)
@@ -107,15 +110,18 @@ class Space:
         Raises:
             TypeError: No markers, a name that is empty or contains `.` or `/`, an unknown marker
                 type, a marker with no default, a default that fails `validate` (e.g. a text
-                default over its size cap), or two file markers on the same text (a `FileText`'s
+                default over its size cap), two file markers on the same text (a `FileText`'s
                 or a skill's file declared again, or two `JsonField`s on one field or one inside
-                the other).
+                the other), or a file marker or another `SkillLibrary` inside a `SkillLibrary(curate=True)`
+                (each of its versions replaces the whole directory).
         """
         if not markers:
             raise TypeError("nothing to optimize: declare at least one marker")
         self._markers: dict[str, Marker] = {}
         self._params: dict[str, ParamInfo] = {}
         self._files: dict[str, FileText | JsonField | _SkillFile] = {}  # file-backed key -> its marker
+        self._libraries: dict[str, SkillLibrary] = {}  # a curated library's key -> its marker
+        self._library_problems: dict[tuple[str, str], str | None] = {}  # (key, version) -> its problem, once
         for name, marker in markers.items():
             if not isinstance(name, str) or not name or "." in name or "/" in name:
                 raise TypeError(f"declared name {name!r} must be a non-empty string without '.' or '/'")
@@ -127,6 +133,8 @@ class Space:
             files: dict[str, FileText | JsonField | _SkillFile]
             if isinstance(marker, SkillLibrary):
                 files = {f"{name}/{relative}": member for relative, member in marker._members.items()}
+                if marker.curate:
+                    self._libraries[name] = marker
             else:
                 files = {name: marker} if isinstance(marker, (FileText, JsonField)) else {}
             for info in _flatten(name, marker):
@@ -137,12 +145,27 @@ class Space:
                 if problem is not None:
                     raise TypeError(f"invalid default: {problem}")
                 self._params[info.key] = info
+        for key, library in self._libraries.items():
+            inside = [k for k, m in self._files.items() if m.path.is_relative_to(library.path)]
+            inside += [
+                k
+                for k, other in self._libraries.items()
+                if k != key and (other.path.is_relative_to(library.path) or library.path.is_relative_to(other.path))
+            ]
+            if inside:
+                raise TypeError(
+                    f"{key}: {inside[0]} is inside the curated library {library.path}, whose every version "
+                    "replaces the whole directory; declare it outside the library, or drop curate=True"
+                )
         # Folders a candidate's copy holds (a SkillLibrary's whole directory); fixed by the declaration,
         # so every copy has one layout.
         self._copy_folders = _outer_folders(
-            m.copied if isinstance(m, _SkillFile) else m.path.parent for m in self._files.values()
+            [
+                *(m.copied if isinstance(m, _SkillFile) else m.path.parent for m in self._files.values()),
+                *(library.path for library in self._libraries.values()),
+            ]
         )
-        self._copies_files = any(
+        self._copies_files = bool(self._libraries) or any(
             isinstance(m, _SkillFile) or (isinstance(m, FileText) and m.as_path) for m in self._files.values()
         )
 
@@ -249,7 +272,7 @@ class Space:
         - `FileText(as_path=True)`: the path of the file inside `workspace`, or the original path
           when `workspace` is None (the plain call).
         - `SkillLibrary`: the path of the directory inside `workspace`, or the original directory
-          when `workspace` is None.
+          when `workspace` is None. With `curate=True` the copy holds the value's version.
         - `JsonChoice`: the chosen option decoded from its canonical JSON text, e.g. `["read"]`.
         - Any other marker: the value itself, e.g. `0.2` or the prompt text.
 
@@ -310,17 +333,31 @@ class Space:
         building = Path(tempfile.mkdtemp(prefix=f".{directory.name}-", dir=directory.parent))
         try:
             destinations = (building.resolve(), directory.resolve())
+            libraries = {library.path for library in self._libraries.values()}
             for folder in self._copy_folders:
+                if folder in libraries:  # written from its version below
+                    continue
                 shutil.copytree(
                     folder, building / _folder_in_copy(folder), symlinks=True, ignore=_ignore_containing(destinations)
                 )
             _make_folders_writable(building)  # a read-only source folder would block the writes below
+            for library_key, library in self._libraries.items():
+                target = building / _location_in_copy(self._copy_folders, library.path)
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                elif target.exists():
+                    shutil.rmtree(target)
+                target.mkdir(parents=True)
+                for relative, file in _library_files(library._version(cast(str, values[library_key]))):
+                    (target / relative).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(file, target / relative)
+                    shutil.copymode(file, target / relative)
             for folder in self._copy_folders:
                 _relink(building, folder, self._copy_folders)
             for info in self._params.values():
-                if info.source is None or not self.is_active(info.key, values):
+                if info.key not in self._files or not self.is_active(info.key, values):
                     continue
-                target = building / _location_in_copy(self._copy_folders, info.source.path)
+                target = building / _location_in_copy(self._copy_folders, cast(FileSource, info.source).path)
                 marker, value = self._files[info.key], values[info.key]
                 if isinstance(marker, JsonField):
                     marker.write(value, target)  # a number or boolean is written as one, not as its str()
@@ -341,7 +378,7 @@ class Space:
 
     def _copy_key(self, values: Values) -> str:
         """sha256 of the canonical JSON of the active file-backed values: what a copy holds."""
-        held = {k: values[k] for k in self._files if k in values and self.is_active(k, values)}
+        held = {k: values[k] for k in [*self._files, *self._libraries] if k in values and self.is_active(k, values)}
         canonical = json.dumps(held, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -379,21 +416,103 @@ class Space:
         """
         texts: dict[Path, str] = {}
         for info in self._params.values():
-            if info.source is None or not self.is_active(info.key, values):
+            if info.key not in self._files or not self.is_active(info.key, values):
                 continue
             marker, value = self._files[info.key], values[info.key]
-            text = texts.get(info.source.path, marker._original())
-            texts[info.source.path] = (
+            path = cast(FileSource, info.source).path
+            text = texts.get(path, marker._original())
+            texts[path] = (
                 marker._render(value, text) if isinstance(marker, JsonField) else marker._render(str(value), text)
             )
         return texts
+
+    def _render_libraries(self, values: Values) -> dict[Path, bytes]:
+        """Each curated library's files under `values`: the file's path in the declared directory -> its bytes."""
+        files: dict[Path, bytes] = {}
+        for key, library in self._libraries.items():
+            for relative, file in _library_files(library._version(cast(str, values[key]))):
+                files[library.path / relative] = file.read_bytes()
+        return files
+
+    def _use_library_store(self, store: Path) -> None:
+        """Keep every curated library's versions under `store / <key>` (`<run>/skill_libraries/<key>`).
+
+        Each library then knows only its baseline and the versions already there (a resumed run's), so
+        another run's versions are forgotten; the declared directory is stored as the baseline's version.
+
+        Raises:
+            ValueError: `store` is inside a curated library (its files would become part of every version),
+                or a declared directory changed since declaration (its version isn't the baseline's value) or
+                can't be read.
+        """
+        for key, library in self._libraries.items():
+            self._check_store_outside(key, store)
+            try:
+                value = _library_value(library.path)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"{key}: {error}") from error
+            if value != library.default:
+                raise ValueError(
+                    f"{key}: {library.path} changed since it was declared ({library.default} then, {value} now); "
+                    "declare it again"
+                )
+            library._use_store(store / key)
+            library._store(library.path, store / key)
+
+    def _check_store_outside(self, key: str, store: Path) -> None:
+        """Raise `ValueError` when `store` (a run's folder, or a folder of runs) is inside the curated library `key`."""
+        library = self._libraries[key]
+        if store.resolve().is_relative_to(library.path):
+            raise ValueError(
+                f"{key}: the run folder {store} is inside the curated library {library.path}, so the run's own "
+                "files would become part of every version; pass a base_dir outside it"
+            )
+
+    def library_path(self, key: str, value: str) -> Path:
+        """The folder holding version `value` of the curated `SkillLibrary` `key`, e.g. a parent's library.
+
+        Read it, never change it: a version is shared by every candidate holding it. To propose a new
+        version, copy it elsewhere, edit the copy, and store it with `ProposalRequest.store_library`.
+
+        Raises:
+            KeyError: `key` is not a `SkillLibrary(curate=True)`, or no run has stored `value` here.
+        """
+        if key not in self._libraries:
+            raise KeyError(f"{key!r} is not a SkillLibrary(curate=True); curated: {list(self._libraries)}")
+        return self._libraries[key]._version(value)
+
+    def _store_library(self, key: str, folder: Path, store: Path) -> str:
+        """Store `folder` as a version of the curated library `key` under `store / <key>` and return its value.
+
+        Raises:
+            KeyError: `key` is not a curated library.
+            ValueError: `folder` can't be stored (a symlink loop, an unreadable file).
+        """
+        if key not in self._libraries:
+            raise KeyError(f"{key!r} is not a SkillLibrary(curate=True); curated: {list(self._libraries)}")
+        return self._libraries[key]._store(folder, store / key)
 
     def _problem(self, info: ParamInfo, value: Any) -> str | None:
         """A one-line problem with one value, including a file marker's format check, or None.
 
         A file-backed value is checked as `complete` stores it, so a value that passes here also
         passes once completed (e.g. compact JSON that the stored 2-space indent puts over `size_cap`).
+        A curated library's version is checked once per value: versions are never changed.
         """
+        if info.kind == "skill_library":
+            if not isinstance(value, str):
+                return f"{info.key}: expected a skill library version (str), got {type(value).__name__}"
+            if (info.key, value) not in self._library_problems:
+                try:
+                    folder = self._libraries[info.key]._version(value)
+                except KeyError as error:  # not cached: a resumed run may register it later
+                    return f"{info.key}: {error.args[0]}"
+                try:
+                    problems = _library_problems(folder, info.size_cap)
+                except OSError as error:
+                    problems = [f"can't read version {value}: {error}"]
+                self._library_problems[(info.key, value)] = f"{info.key}: {'; '.join(problems)}" if problems else None
+            return self._library_problems[(info.key, value)]
         if info.key in self._files:
             value = self._files[info.key]._canonical(value)
         problem = _check_value(info, value)
@@ -449,6 +568,18 @@ def _flatten(name: str, marker: Marker) -> list[ParamInfo]:
         if marker._typed is not None:
             return [_number(name, name, marker._typed, None, source)]
         return [_text(name, name, cast(str, marker.default), marker.size_cap, marker.edit_instructions, source)]
+    if isinstance(marker, SkillLibrary) and marker.curate:
+        return [
+            ParamInfo(
+                name,
+                name,
+                "skill_library",
+                marker.default,
+                size_cap=marker.size_cap,
+                edit_instructions=marker.edit_instructions,
+                source=FileSource(marker.path, None, True),
+            )
+        ]
     if isinstance(marker, SkillLibrary):
         return [
             _text(

@@ -118,7 +118,7 @@ class _Design:
 
         Args:
             space: The declared space.
-            text_blocks: Block name -> its text keys.
+            text_blocks: Block name -> its text and curated skill-library keys.
             candidates: The fitted candidates' values, in scoring order (the baseline first when it is
                 eligible).
             cases: The split's case names.
@@ -131,7 +131,11 @@ class _Design:
         for info in infos.values():
             key = info.key
             # A one-option choice (a bare component()) can never change, so it isn't a factor.
-            if key in in_texts or info.kind == "text" or (info.kind == "choice" and len(info.options or ()) < 2):
+            if (
+                key in in_texts
+                or info.kind in ("text", "skill_library")
+                or (info.kind == "choice" and len(info.options or ()) < 2)
+            ):
                 continue
             present = [v[key] for v in fitted if key in v]
             absent = [_INACTIVE] if any(key not in v for v in fitted) else []

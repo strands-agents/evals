@@ -29,7 +29,7 @@ class Block:
         proposer: Proposes values for these variables.
         variables: The declared names or keys as given.
         name: The name given, else None: `Search.resolve` returns a copy named after the kind of keys it
-            holds ("structure", "numbers", "text", else "block"), made unique among the search's blocks
+            holds ("structure", "numbers", "text", "skills", else "block"), made unique among the search's blocks
             ("numbers 2"), and leaves this block unchanged. It keys `observe` events and the resume state,
             so it must be stable across resume: the same search over the same space always gets the same
             names.
@@ -493,15 +493,17 @@ class Search:
         `int`, `float`, and `one_of` keys, those under a choice's alternatives included -> `TPE()`
         ("numbers"). So `manager` goes to "structure" and `manager.window.window_size` to "numbers". A
         choice key with one option (a bare `component()`) goes to no block, since nothing can change it.
+        A curated `SkillLibrary` key has no default block: put it in a `Block` of your own.
         Default blocks are appended after the user's blocks, in the order their first key is declared, so
         `Search()` is the default search. `Thompson` is never a default block.
 
         Every block gets a name: an unnamed one is named after the kind of keys it holds ("structure" for
         `choice()` selectors only, "numbers" for `int` / `float` / `one_of` only, "text" for text only,
-        else "block"); the default blocks after their kind. A name already taken gets the next free number
-        ("numbers 2", "numbers 3"), your named blocks first, then your unnamed ones in order, then the
-        defaults. The returned blocks are copies holding the names (sharing your proposers); your blocks
-        and schedule are not changed, so the same search resolves the same way every time.
+        "skills" for curated skill libraries only, else "block"); the default blocks after their kind. A
+        name already taken gets the next free number ("numbers 2", "numbers 3"), your named blocks first,
+        then your unnamed ones in order, then the defaults. The returned blocks are copies holding the
+        names (sharing your proposers); your blocks and schedule are not changed, so the same search
+        resolves the same way every time.
 
         The schedule is `self.schedule`, else the default built over every resolved block, defaults
         included: one `Nested` per structural block (one holding a choice key with 2+ options), outermost
@@ -518,7 +520,8 @@ class Search:
                 `TPE`), naming the key and the block; or a `Nested` (given, or in `within`) whose
                 outer block is an unnamed `Block` not in this search, is outside its scope, or has keys that
                 exist only under a choice in one of its inner blocks; or, for the default schedule,
-                structural blocks whose choices depend on each other in a cycle.
+                structural blocks whose choices depend on each other in a cycle; or a curated
+                `SkillLibrary` key in no block.
         """
         params = space.params()
         order = {info.key: i for i, info in enumerate(params)}
@@ -584,6 +587,11 @@ class Search:
         for info in params:
             if info.key in owner:
                 continue
+            if info.kind == "skill_library":
+                raise ValueError(
+                    f"{info.key} is a SkillLibrary(curate=True), which no default block proposes; put it in a "
+                    "Block whose proposer's kinds include 'skill_library'"
+                )
             if info.kind == "text":
                 defaults.setdefault("text", []).append(info.key)
             elif info.kind == "choice":
@@ -616,6 +624,7 @@ _GROUPS: dict[str, frozenset[str]] = {
     "structure": frozenset({"choice"}),
     "numbers": frozenset({"int", "float", "one_of"}),
     "text": frozenset({"text"}),
+    "skills": frozenset({"skill_library"}),
 }  # the kinds of keys a block may hold to be named after its group
 
 

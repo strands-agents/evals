@@ -2,6 +2,7 @@ import asyncio
 import gc
 import json
 import os
+import shutil
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -20,6 +21,7 @@ from strands_evals.optimization import (
     TextValue,
     tunable,
 )
+from strands_evals.optimization.candidate import Candidate
 from strands_evals.optimization.declaration.files import _location_in_copy, _write_text_atomically
 from strands_evals.optimization.declaration.tunable import _KEPT_UNTIL_EXIT
 
@@ -1226,3 +1228,273 @@ def test_a_failed_replace_keeps_the_old_file_and_leaves_no_temp_file(tmp_path, m
 
     assert target.read_text() == "old"
     assert [p.name for p in tmp_path.iterdir()] == ["a.txt"]
+
+
+# SkillLibrary(curate=True): the whole library as one value
+
+
+def _write_skill(library, name, description="Use when needed.", body="Do the thing.\n", *, file="SKILL.md"):
+    (library / name).mkdir(parents=True, exist_ok=True)
+    (library / name / file).write_text(skill_text(name, description, body), newline="")
+
+
+def _curated(library, **kwargs):
+    return Space({"skills": SkillLibrary(library, curate=True, **kwargs)})
+
+
+def test_a_curated_library_is_one_key_whose_value_names_its_version(library):
+    space = _curated(library)
+    (info,) = space.params()
+    assert (info.key, info.name, info.kind) == ("skills", "skills", "skill_library")
+    assert info.default.startswith("skill_libraries/") and len(info.default.split("/")[1]) == 16
+    assert info.size_cap is None
+    assert (info.source.path, info.source.as_path) == (library.resolve(), True)
+
+
+def test_a_version_is_its_files_content_without_os_junk(tmp_path, library):
+    value = SkillLibrary(library, curate=True).default
+    (library / ".DS_Store").write_bytes(b"junk")
+    (library / "triage" / "__pycache__").mkdir()
+    (library / "triage" / "__pycache__" / "x.pyc").write_bytes(b"junk")
+    assert SkillLibrary(library, curate=True).default == value
+    copy = tmp_path / "elsewhere" / "skills"
+    shutil.copytree(library, copy)
+    assert SkillLibrary(copy, curate=True).default == value  # the path isn't part of it
+    (copy / "README.md").write_text("Changed.\n")
+    assert SkillLibrary(copy, curate=True).default != value
+
+
+def test_a_curated_library_follows_symlinks(tmp_path, library):
+    shared = tmp_path / "shared"
+    _write_skill(shared, "faq")
+    (library / "faq").symlink_to(shared / "faq", target_is_directory=True)
+    space = _curated(library)
+    base = Candidate.baseline(space)
+    copy = space.create_candidate_copy(base.values, tmp_path / "copy")
+    in_copy = copy / _location_in_copy(space._copy_folders, library.resolve())
+    assert not (in_copy / "faq").is_symlink() and (in_copy / "faq" / "SKILL.md").read_text() == skill_text(
+        "faq", "Use when needed."
+    )
+
+
+def test_a_symlink_to_a_folder_containing_it_is_rejected(library):
+    (library / "triage" / "loop").symlink_to(library, target_is_directory=True)
+    with pytest.raises(TypeError, match="symlink to a folder containing it"):
+        SkillLibrary(library, curate=True)
+
+
+def test_an_empty_directory_is_a_library_with_no_skill(tmp_path):
+    (tmp_path / "skills").mkdir()
+    space = _curated(tmp_path / "skills")
+    assert space.param("skills").default.startswith("skill_libraries/")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"curate": "yes"}, TypeError, "curate must be a bool"),
+        ({"curate": True, "only": ("triage",)}, TypeError, "only= picks skills"),
+    ],
+)
+def test_curate_settings_are_checked(library, kwargs, error, match):
+    with pytest.raises(error, match=match):
+        SkillLibrary(library, **kwargs)
+
+
+def test_a_single_skill_cant_be_curated(library):
+    with pytest.raises(TypeError, match="single skill; curate=True needs the directory"):
+        SkillLibrary(library / "triage", curate=True)
+
+
+def test_a_missing_directory_cant_be_curated(tmp_path):
+    with pytest.raises(FileNotFoundError, match="is not a directory"):
+        SkillLibrary(tmp_path / "nowhere", curate=True)
+
+
+@pytest.mark.parametrize(
+    ("write", "size_cap", "match"),
+    [
+        (lambda lib: _write_skill(lib, "refunds", body="x" * 50), 40, "over the size_cap of 40"),
+        (lambda lib: (lib / "triage" / "SKILL.md").write_text(skill_text("other", "d")), None, "skill's folder name"),
+        (lambda lib: (lib / "triage" / "SKILL.md").write_text("no frontmatter\n"), None, "triage:"),
+        (lambda lib: (lib / "triage" / "SKILL.md").write_bytes(b"\xff\xfe"), None, "not readable UTF-8"),
+    ],
+)
+def test_a_baseline_skill_breaking_the_rules_fails_at_declaration(library, write, size_cap, match):
+    write(library)
+    with pytest.raises(TypeError, match=match):
+        SkillLibrary(library, curate=True, size_cap=size_cap)
+
+
+def test_a_file_marker_inside_a_curated_library_is_a_type_error(library):
+    with pytest.raises(TypeError, match="inside the curated library"):
+        Space(
+            {
+                "skills": SkillLibrary(library, curate=True),
+                "levels": FileText(library / "triage" / "references" / "levels.md"),
+            }
+        )
+
+
+def test_a_skill_library_inside_a_curated_one_is_a_type_error(library):
+    with pytest.raises(TypeError, match="inside the curated library"):
+        Space({"skills": SkillLibrary(library, curate=True), "triage": SkillLibrary(library / "triage")})
+    with pytest.raises(TypeError, match="inside the curated library"):
+        Space({"a": SkillLibrary(library, curate=True), "b": SkillLibrary(library, curate=True)})
+
+
+def test_a_file_marker_next_to_a_curated_library_shares_its_copy(tmp_path, library):
+    (tmp_path / "prompt.md").write_text("You help.\n")
+    space = Space(
+        {"skills": SkillLibrary(library, curate=True), "prompt": FileText(tmp_path / "prompt.md", as_path=True)}
+    )
+    store = tmp_path / "run" / "skill_libraries"
+    space._use_library_store(store)
+    new = tmp_path / "new"
+    _write_skill(new, "refunds")
+    value = space._store_library("skills", new, store)
+    values = Candidate.baseline(space).child(space, {"skills": value}, origin=["skills"], rationale="").values
+    copy = space.create_candidate_copy(values, tmp_path / "copy")
+    in_copy = copy / _location_in_copy(space._copy_folders, library.resolve())
+    # The library sits inside the FileText's folder: the outer copy holds the version, not the original.
+    assert sorted(p.name for p in in_copy.iterdir()) == ["refunds"]
+    assert (copy / _location_in_copy(space._copy_folders, (tmp_path / "prompt.md").resolve())).read_text() == (
+        "You help.\n"
+    )
+
+
+def test_the_store_keeps_each_version_once_and_the_baseline_first(tmp_path, library):
+    space = _curated(library)
+    store = tmp_path / "run" / "skill_libraries"
+    space._use_library_store(store)
+    baseline = space.param("skills").default
+    assert [p.name for p in (store / "skills").iterdir()] == [baseline.split("/")[1]]
+    new = tmp_path / "new"
+    _write_skill(new, "refunds")
+    first = space._store_library("skills", new, store)
+    assert space._store_library("skills", new, store) == first  # the same library, the same value
+    shutil.rmtree(new)  # a stored version needs nothing outside the store
+    assert sorted(p.name for p in (store / "skills").iterdir()) == sorted({baseline.split("/")[1], first.split("/")[1]})
+    space.validate({"skills": first})
+
+
+def test_a_declared_directory_changed_since_declaration_fails_at_the_store(tmp_path, library):
+    space = _curated(library)
+    (library / "README.md").write_text("Changed.\n")
+    with pytest.raises(ValueError, match="changed since it was declared"):
+        space._use_library_store(tmp_path / "skill_libraries")
+
+
+def test_storing_needs_a_curated_key(tmp_path, library):
+    with pytest.raises(KeyError, match="not a SkillLibrary"):
+        Space({"skills": SkillLibrary(library)})._store_library("skills", library, tmp_path)
+
+
+def test_a_version_is_checked_like_the_baseline(tmp_path, library):
+    space = _curated(library, size_cap=1000)
+    store = tmp_path / "skill_libraries"
+    space._use_library_store(store)
+    bad = tmp_path / "bad"
+    _write_skill(bad, "refunds")
+    (bad / "refunds" / "SKILL.md").write_text(skill_text("refund", "d"))
+    _write_skill(bad, "huge", body="x" * 2000)
+    value = space._store_library("skills", bad, store)
+    with pytest.raises(ValueError, match="huge: .* over the size_cap.*refunds: the frontmatter name is 'refund'"):
+        space.validate({"skills": value})
+
+
+def test_a_version_this_space_never_stored_is_unknown_until_its_store_is_used(tmp_path, library):
+    store = tmp_path / "run" / "skill_libraries"
+    first = _curated(library)
+    first._use_library_store(store)
+    new = tmp_path / "new"
+    _write_skill(new, "refunds")
+    value = first._store_library("skills", new, store)
+    resumed = _curated(library)  # e.g. the space a resumed run declares again
+    with pytest.raises(ValueError, match="not known here"):
+        resumed.validate({"skills": value})
+    resumed._use_library_store(store)
+    resumed.validate({"skills": value})  # an unknown version isn't remembered as a problem
+
+
+def test_a_non_string_version_is_invalid(library):
+    with pytest.raises(ValueError, match="expected a skill library version"):
+        _curated(library).validate({"skills": 3})
+
+
+def test_bind_outside_a_run_copies_the_baseline_version(library):
+    @tunable(skills=SkillLibrary(library, curate=True))
+    def create_agent(skills):
+        return skills
+
+    assert create_agent() == library.resolve()  # the plain call: the declared directory
+    path = create_agent.bind({})()
+    assert path != library.resolve() and path.name == "skills"
+    # A version holds files, so the empty `notes/` folder isn't in it.
+    assert sorted(p.name for p in path.iterdir()) == ["README.md", "billing", "triage"]
+
+
+def test_an_executable_bit_is_part_of_a_version(tmp_path, library):
+    (library / "triage" / "run.sh").write_text("echo hi\n")
+    before = SkillLibrary(library, curate=True).default
+    (library / "triage" / "run.sh").chmod(0o755)
+    assert SkillLibrary(library, curate=True).default != before
+
+
+def test_each_library_keeps_its_own_versions(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _write_skill(a, "triage")
+    _write_skill(b, "billing")
+    store = tmp_path / "run" / "skill_libraries"
+
+    def declared():
+        return Space({"a": SkillLibrary(a, curate=True), "b": SkillLibrary(b, curate=True)})
+
+    space = declared()
+    space._use_library_store(store)
+    b_value = space.param("b").default
+    assert sorted(p.name for p in store.iterdir()) == ["a", "b"]
+    with pytest.raises(ValueError, match="not known here"):
+        space.validate({"a": b_value, "b": b_value})
+    resumed = declared()  # a resumed run finds b's version under b only, so a still rejects it
+    resumed._use_library_store(store)
+    with pytest.raises(ValueError, match="not known here"):
+        resumed.validate({"a": b_value, "b": b_value})
+
+
+def test_a_run_forgets_another_runs_versions(tmp_path, library):
+    space = _curated(library)
+    first = tmp_path / "run1" / "skill_libraries"
+    space._use_library_store(first)
+    new = tmp_path / "new"
+    _write_skill(new, "refunds")
+    value = space._store_library("skills", new, first)
+    space._use_library_store(tmp_path / "run2" / "skill_libraries")
+    with pytest.raises(ValueError, match="not known here"):
+        space.validate({"skills": value})
+
+
+def test_the_baseline_falls_back_to_the_declared_directory_once_its_run_is_gone(tmp_path, library):
+    @tunable(skills=SkillLibrary(library, curate=True))
+    def create_agent(skills):
+        return skills
+
+    run = tmp_path / "run"
+    create_agent.space._use_library_store(run / "skill_libraries")
+    shutil.rmtree(run)
+    path = create_agent.bind({})()
+    assert (path / "triage" / "SKILL.md").read_text() == (library / "triage" / "SKILL.md").read_text()
+
+
+def test_a_store_inside_a_curated_library_is_rejected(library):
+    with pytest.raises(ValueError, match="is inside the curated library .* pass a base_dir outside it"):
+        _curated(library)._use_library_store(library / "optimization" / "runs" / "r1" / "skill_libraries")
+
+
+def test_a_changed_declared_directory_stores_nothing(tmp_path, library):
+    space = _curated(library)
+    (library / "README.md").write_text("Changed.\n")
+    store = tmp_path / "skill_libraries"
+    with pytest.raises(ValueError, match="changed since it was declared"):
+        space._use_library_store(store)
+    assert not store.exists()

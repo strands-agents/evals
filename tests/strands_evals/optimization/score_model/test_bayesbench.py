@@ -11,6 +11,7 @@ from strands_evals.optimization import (
     Maximize,
     MetricRegistry,
     OneOf,
+    SkillLibrary,
     TextValue,
     choice,
     component,
@@ -550,6 +551,23 @@ def test_the_design_lists_factors_inactive_levels_and_omitted_keys():
     assert "fixed" not in factors  # a bare component can never change
     assert described["omitted"] == [{"key": "k", "why": "one value"}]
     assert {row["level"] for row in effects(fit)} == {"off", "rewritten", *factors["cm.window.size"]["levels"][1:-1]}
+
+
+def test_a_curated_skill_library_is_a_rewritten_factor_like_text(tmp_path):
+    (tmp_path / "skills" / "triage").mkdir(parents=True)
+    (tmp_path / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\n")
+    space = Space({"skills": SkillLibrary(tmp_path / "skills", curate=True), "k": Int(1, 9, default=3)})
+    baseline = space.param("skills").default
+    candidates = {
+        "c0": {"skills": baseline, "k": 3},
+        "c1": {"skills": "skill_libraries/0123456789abcdef", "k": 3},
+        "c2": {"skills": baseline, "k": 7},
+    }
+    observations = {cid: {"x": [0.5], "y": [0.6]} for cid in candidates}
+    fit = _fit(candidates, observations, ["x", "y"], space=space, text_blocks={"skills": ["skills"]})
+    factors = {f["key"]: f for f in design(fit)["factors"]}
+    assert set(factors) == {"k", "rewritten:skills"}
+    assert factors["rewritten:skills"]["levels"] == ["default", "rewritten"]
 
 
 class Moded:

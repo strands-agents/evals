@@ -135,7 +135,10 @@ def diff(space: Space, base: Candidate, other: Candidate, *, root: Path) -> str:
 
     File-backed values are hunks on their real files, headed `--- a/<path>` / `+++ b/<path>` with the
     path relative to `root` (a file outside it is headed by its absolute path, without `a/` / `b/`); a
-    `JsonField`'s hunk is on its whole file. Each changed non-file text value follows as a hunk headed
+    `JsonField`'s hunk is on its whole file. A curated `SkillLibrary`'s files follow, each file that differs
+    between the two versions on its path in the declared directory: a file only `other` has is headed
+    `--- /dev/null`, one only `base` has `+++ /dev/null`, and a file that isn't UTF-8 text is one
+    `Binary files ... differ` line. Each changed non-file text value follows as a hunk headed
     `--- <key>` / `+++ <key>`. Not promised to apply with `git apply`: the CLI applies a candidate from its
     values. Numbers and choices are in `changed_values`; one in a JSON file (a `JsonField`) also shows in
     that file's hunk.
@@ -151,14 +154,30 @@ def diff(space: Space, base: Candidate, other: Candidate, *, root: Path) -> str:
     """
     before_files, after_files = space._render_files(base.values), space._render_files(other.values)
     root = root.resolve()
-    hunks: list[str] = []
-    for path in dict.fromkeys([*before_files, *after_files]):
-        before, after = before_files.get(path, ""), after_files.get(path, "")
+
+    def labels(path: Path) -> tuple[str, str]:
         if path.is_relative_to(root):
             relative = path.relative_to(root).as_posix()
-            hunks.extend(_unified(before, after, f"a/{relative}", f"b/{relative}"))
-        else:
-            hunks.extend(_unified(before, after, path.as_posix(), path.as_posix()))
+            return f"a/{relative}", f"b/{relative}"
+        return path.as_posix(), path.as_posix()
+
+    hunks: list[str] = []
+    for path in dict.fromkeys([*before_files, *after_files]):
+        hunks.extend(_unified(before_files.get(path, ""), after_files.get(path, ""), *labels(path)))
+    before_library, after_library = space._render_libraries(base.values), space._render_libraries(other.values)
+    for path in sorted({*before_library, *after_library}):
+        before_bytes, after_bytes = before_library.get(path), after_library.get(path)
+        if before_bytes == after_bytes:
+            continue
+        from_label, to_label = labels(path)
+        from_label = "/dev/null" if before_bytes is None else from_label
+        to_label = "/dev/null" if after_bytes is None else to_label
+        try:
+            before_text, after_text = (b.decode("utf-8") if b is not None else "" for b in (before_bytes, after_bytes))
+        except UnicodeDecodeError:
+            hunks.append(f"Binary files {from_label} and {to_label} differ\n")
+            continue
+        hunks.extend(_unified(before_text, after_text, from_label, to_label) or [f"--- {from_label}\n+++ {to_label}\n"])
     for info in space.params():
         if info.kind != "text" or info.source is not None:
             continue
@@ -172,7 +191,7 @@ def changed_values(space: Space, base: Candidate, other: Candidate) -> dict[str,
 
     Each changed key maps to `{"old": base value, "new": other value}`; a key active on one side only
     (a sub-key of a switched `choice()`) has only that side's entry, since None is a valid value.
-    Text never appears (see `diff`). Keys in declaration order.
+    Text and curated skill libraries never appear (see `diff`). Keys in declaration order.
 
     Args:
         space: Tells numbers and choices apart from text.
@@ -184,7 +203,7 @@ def changed_values(space: Space, base: Candidate, other: Candidate) -> dict[str,
     """
     changed: dict[str, dict[str, Value]] = {}
     for info in space.params():
-        if info.kind == "text":
+        if info.kind in ("text", "skill_library"):
             continue
         before, after = base.values.get(info.key, _ABSENT), other.values.get(info.key, _ABSENT)
         if _same(before, after):

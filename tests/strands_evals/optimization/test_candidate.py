@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from strands_evals.optimization import (
     Int,
     JsonField,
     OneOf,
+    SkillLibrary,
     Space,
     TextValue,
     choice,
@@ -335,3 +337,62 @@ def test_a_reformatted_json_value_is_the_same_candidate(tmp_path):
     same = baseline.child(space, {"stop": '[ "a",\n"b" ]'}, origin=["text"], rationale="")
     assert same.id == baseline.id
     assert diff(space, baseline, same, root=tmp_path) == ""
+
+
+# a curated SkillLibrary's diff
+
+
+def _skill(folder, name, body="Do the thing.\n"):
+    (folder / name).mkdir(parents=True, exist_ok=True)
+    (folder / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Use when.\n---\n{body}", newline="")
+
+
+@pytest.fixture
+def curated(tmp_path):
+    library = tmp_path / "skills"
+    _skill(library, "triage")
+    _skill(library, "billing")
+    (library / "logo.png").write_bytes(b"\x89PNG\xff")
+    space = Space({"skills": SkillLibrary(library, curate=True)})
+    store = tmp_path / "run" / "skill_libraries"
+    space._use_library_store(store)
+
+    def version(edit):
+        new = tmp_path / f"new{len(list(store.iterdir()))}"
+        shutil.copytree(library, new)
+        edit(new)
+        value = space._store_library("skills", new, store)
+        return Candidate.baseline(space).child(space, {"skills": value}, origin=["skills"], rationale="")
+
+    return space, version, tmp_path
+
+
+def test_a_curated_librarys_diff_shows_created_removed_and_revised_skills(curated):
+    space, version, root = curated
+
+    def edit(folder):
+        shutil.rmtree(folder / "billing")
+        _skill(folder, "refunds")
+        _skill(folder, "triage", "Sort by severity first.\n")
+
+    base, other = Candidate.baseline(space), version(edit)
+    text = diff(space, base, other, root=root)
+    assert "--- a/skills/billing/SKILL.md\n+++ /dev/null\n" in text
+    assert "--- /dev/null\n+++ b/skills/refunds/SKILL.md\n" in text
+    assert "-Do the thing.\n+Sort by severity first.\n" in text
+    assert "logo.png" not in text  # unchanged
+    assert changed_values(space, base, other) == {}
+
+
+def test_a_curated_librarys_binary_file_is_one_line(curated):
+    space, version, root = curated
+    other = version(lambda folder: (folder / "logo.png").write_bytes(b"\x89PNG\xfe"))
+    assert diff(space, Candidate.baseline(space), other, root=root) == (
+        "Binary files a/skills/logo.png and b/skills/logo.png differ\n"
+    )
+
+
+def test_a_curated_librarys_new_empty_file_still_shows(curated):
+    space, version, root = curated
+    other = version(lambda folder: (folder / "NOTES.md").write_text(""))
+    assert diff(space, Candidate.baseline(space), other, root=root) == "--- /dev/null\n+++ b/skills/NOTES.md\n"
