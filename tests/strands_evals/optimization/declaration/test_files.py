@@ -1430,3 +1430,22 @@ def test_bind_outside_a_run_copies_the_value(library):
     path = create_agent.bind({})()
     assert path != library.resolve() and path.name == "skills"
     assert sorted(p.name for p in path.iterdir()) == ["README.md", "billing", "notes", "triage"]
+
+
+def test_a_curated_skill_is_capped_at_10000_characters_or_three_times_its_baseline(library):
+    _write_skill(library, "long", body="x" * 5000)  # its SKILL.md is just over 5000 characters
+    space = _curated(library)
+    baseline_long = json.loads(space.param("skills").default)["long"]
+    _with(space, refunds=skill_text("refunds", "d", "x" * 9900))  # a new skill: up to 10000
+    with pytest.raises(ValueError, match="refunds: 10[0-9]{3} characters, over the size_cap of 10000"):
+        _with(space, refunds=skill_text("refunds", "d", "x" * 10000))
+    cap = 3 * len(baseline_long)  # over 10000, so three times the baseline wins
+    _with(space, long=baseline_long + "y" * (cap - len(baseline_long)))
+    with pytest.raises(ValueError, match=f"long: {cap + 1} characters, over the size_cap of {cap}"):
+        _with(space, long=baseline_long + "y" * (cap + 1 - len(baseline_long)))
+
+
+def test_an_explicit_size_cap_applies_to_every_curated_skill(library):
+    space = _curated(library, size_cap=200)
+    with pytest.raises(ValueError, match="over the size_cap of 200"):
+        _with(space, refunds=skill_text("refunds", "d", "x" * 200))

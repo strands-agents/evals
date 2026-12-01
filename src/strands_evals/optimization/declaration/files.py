@@ -337,7 +337,8 @@ class SkillLibrary(_Marker):
     the declared directory's skills. A skill is a direct subdirectory holding a `SKILL.md` (or
     `skill.md`); a folder nested deeper is one of its files, copied and never edited. Each text needs
     frontmatter, parsed as the Strands skills runtime parses it, with a `description` and a `name`
-    equal to the skill's folder name. A candidate's copy is the declared directory with the value
+    equal to the skill's folder name, and at most `size_cap` characters (by default `max(10000, 3 *
+    len(baseline))` per skill, 10000 for a new one). A candidate's copy is the declared directory with the value
     applied: a skill the value leaves out loses its folder, a revised skill keeps the baseline's other
     files (references, scripts), and a new skill is a new folder holding only its `SKILL.md`. The
     directory may hold no skill yet. The factory receives the path of the copy, as above.
@@ -360,7 +361,7 @@ class SkillLibrary(_Marker):
             only: The skills to tune, a list or tuple of directory names, e.g. `("triage", "billing")`;
                 None tunes every skill. The others are copied but not edited.
             size_cap: Max characters per `SKILL.md`; None means `max(2000, 3 * len(baseline))` for each,
-                or no cap with `curate=True`.
+                or with `curate=True` `max(10000, 3 * len(baseline))` (10000 for a new skill).
             edit_instructions: Shown to the proposer next to every `SKILL.md`, or next to the library.
             curate: Make the whole library one value, so skills can also be added and removed.
 
@@ -501,6 +502,7 @@ class SkillLibrary(_Marker):
                 )
             skills[child.name] = _read_text(skill_file, "SkillLibrary")
             self._skill_files[child.name] = skill_file.name
+        self._baseline_skills = skills
         self.default = _skills_json(skills)
         problems = self._problems(skills)
         if problems:
@@ -533,8 +535,9 @@ class SkillLibrary(_Marker):
             if name not in self._skill_files and os.path.lexists(self.path / name):
                 problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
                 continue
-            if self.size_cap is not None and len(text) > self.size_cap:
-                problems.append(f"{name}: {len(text)} characters, over the size_cap of {self.size_cap}")
+            cap = self._cap(name)
+            if len(text) > cap:
+                problems.append(f"{name}: {len(text)} characters, over the size_cap of {cap}")
             try:
                 text.encode("utf-8")
                 skill_name = _skill_name(text)
@@ -547,6 +550,12 @@ class SkillLibrary(_Marker):
             if skill_name != name:
                 problems.append(f"{name}: the frontmatter name is {skill_name!r}; it must be the skill's folder name")
         return problems
+
+    def _cap(self, name: str) -> int:
+        """The most characters skill `name`'s `SKILL.md` may hold: `size_cap`, else `max(10000, 3 * baseline)`."""
+        if self.size_cap is not None:
+            return self.size_cap
+        return max(10000, 3 * len(self._baseline_skills.get(name, "")))
 
     def write(self, value: str, target: Path) -> None:
         """Make `target`, a copy of the library, hold `value`'s skills.
