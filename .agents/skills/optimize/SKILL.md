@@ -49,6 +49,8 @@ The first line lists the agent files; the rest lists the workspace's experiments
   - **Setup the framework needs** once before it runs, if any (ex. for the OpenAI Agents SDK, `set_trace_processors([])`, so its traces aren't also sent to OpenAI).
 
   A file that builds `agent` only under `if __name__ == "__main__":` can't be loaded: ask the user to build it at module level.
+
+  When a host tool runs the optimizer for you and sets `--agent` itself (ex. strands dev), this path doesn't apply: such a host tunes only strands-harness agents. For an agent built another way there, say the host can't tune it and that `strands-evals optimize run` from a terminal can; stop.
 - **TypeScript** only: Node.js 22.18 or later must be on `PATH`, and the agent file must be able to import `@strands-agents/harness`. Check from the project with `node --version` and `node --input-type=module -e "import('@strands-agents/harness')"`; when either fails, give the user the fix (install a newer Node.js, or `npm install @strands-agents/harness`) and wait, without installing anything yourself.
 - **Project.** The `.config`'s agent path, else the agent file's folder. Commands run from there.
 - **Python.** The interpreter of the `strands-evals` command on `PATH`, for both languages. The optimizer imports a Python agent in that strands-evals process, so it must also have the agent's packages. `strands-harness` comes with the optimizer's `[optimization]` extra, as it did under the Strands CLI, so the agent's code must work with the version that extra pins; the check below catches an install without the extra:
