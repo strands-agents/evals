@@ -1,0 +1,225 @@
+"""The optimize skill's `framework_agent.py` asset, copied and filled in as the skill does (SKILL.md step 7), over a
+small fake framework: a generic agent class, a model factory taking `**kwargs`, and agents that emit OpenTelemetry
+spans."""
+
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+from strands_evals import Case
+from strands_evals.optimization import InfrastructureError
+
+ASSET = Path(__file__).parents[2] / ".agents" / "skills" / "optimize" / "assets" / "framework_agent.py"
+
+FRAMEWORK = """
+import json
+from typing import Generic, TypeVar
+
+from opentelemetry import trace
+
+T = TypeVar("T")
+BUILT = []
+
+
+class Agent(Generic[T]):
+    def __init__(self, name, instructions="", model=None):
+        self.name, self.instructions, self.model = name, instructions, model
+        BUILT.append(self)
+
+    async def invoke_async(self, prompt):
+        print("a log line a model client writes to stdout")
+        tracer = trace.get_tracer("fake_framework")
+        common = {"gen_ai.provider.name": "fake", "gen_ai.conversation.id": "conversation-1"}
+        details = "gen_ai.client.inference.operation.details"
+        user = {"role": "user", "parts": [{"type": "text", "content": prompt}]}
+        invoke = {**common, "gen_ai.operation.name": "invoke_agent"}
+        with tracer.start_as_current_span("invoke_agent", attributes=invoke) as run:
+            for number in (1, 2):
+                answer = {"role": "assistant", "parts": [{"type": "text", "content": f"answer {number}"}]}
+                attributes = {**common, "gen_ai.operation.name": "chat", "gen_ai.usage.total_tokens": 10 * number}
+                with tracer.start_as_current_span("chat", attributes=attributes) as chat:
+                    chat.add_event(details, {"gen_ai.input.messages": json.dumps([user]),
+                                             "gen_ai.output.messages": json.dumps([answer])})
+            run.add_event(details, {"gen_ai.input.messages": json.dumps([user]),
+                                    "gen_ai.output.messages": json.dumps([answer])})
+        return "answer 2"
+
+
+def init_chat_model(model, **kwargs):
+    return {"model": model, **kwargs}
+
+
+def plain(model):
+    return {"model": model}
+
+
+class Throttled(Exception):
+    pass
+
+
+Throttled.__name__ = "RateLimitError"
+"""
+
+
+@pytest.fixture(scope="module")
+def framework(tmp_path_factory):
+    """A fake framework module in its own folder, importable once the asset puts that folder on sys.path."""
+    folder = tmp_path_factory.mktemp("framework")
+    name = f"fakefw_{uuid.uuid4().hex[:8]}"
+    (folder / f"{name}.py").write_text(FRAMEWORK)
+    return folder, name
+
+
+def _copy(folder, name, agent_code, knobs, markers, run="str(await agent.invoke_async(prompt))"):
+    """The asset filled in as the skill does: the agent file, no instrumentor or setup, KNOBS, MARKERS, and run."""
+    agent_file = folder / f"agent_{uuid.uuid4().hex[:8]}.py"
+    agent_file.write_text(agent_code.replace("FW", name))
+    source = ASSET.read_text()
+    source = source.replace('AGENT_FILE = "/absolute/path/agent.py"', f'AGENT_FILE = "{agent_file}"')
+    source = re.sub(r"^INSTRUMENTORS = \[.*\]$", "INSTRUMENTORS = []", source, flags=re.M)
+    source = source.replace('import_module("agents").set_trace_processors([])\n', "")
+    source = re.sub(r"^KNOBS = \{.*?^\}", f"KNOBS = {knobs.replace('FW', name)}", source, flags=re.M | re.S)
+    source = re.sub(r"^MARKERS = \{.*?^\}", f"MARKERS = {markers}", source, flags=re.M | re.S)
+    source = source.replace(
+        '    return (await import_module("agents").Runner.run(agent, prompt)).final_output', f"    return {run}"
+    )
+    copy = folder / f"framework_agent_{uuid.uuid4().hex[:8]}.py"
+    copy.write_text(source)
+    return copy
+
+
+def _load(copy):
+    spec = importlib.util.spec_from_file_location(copy.stem, copy)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+INSTRUCTIONS = '{"instructions": ("FW:Agent", 0, "instructions", "Be brief.")}'
+INSTRUCTIONS_MARKER = '{"instructions": TextValue(default=KNOBS["instructions"][3])}'
+
+
+@pytest.mark.parametrize(
+    "agent_code",
+    [
+        'from FW import Agent\nagent = Agent("support", instructions="Be brief.")\n',
+        'from FW import Agent\nagent = Agent("support", "Be brief.")\n',  # passed by position
+        'from FW import Agent\nagent = Agent("support")\n',  # left out: its default
+    ],
+)
+def test_a_knob_reaches_its_call_however_the_file_passes_it(framework, agent_code):
+    knobs = INSTRUCTIONS if "Be brief" in agent_code else '{"instructions": ("FW:Agent", 0, "instructions", "")}'
+    module = _load(_copy(*framework, agent_code, knobs, INSTRUCTIONS_MARKER))
+
+    assert module.create_agent.bind({"instructions": "Quote the code."})().instructions == "Quote the code."
+
+
+def test_the_baseline_changes_nothing_and_every_build_is_fresh(framework):
+    module = _load(
+        _copy(*framework, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER)
+    )
+
+    first, second = module.create_agent(), module.create_agent()
+
+    assert first is not second
+    assert first.instructions == second.instructions == "Be brief."
+
+
+def test_a_knob_on_a_keyword_arguments_parameter_reaches_the_call(framework):
+    agent_code = (
+        'from FW import Agent, init_chat_model\nagent = Agent("s", model=init_chat_model("m", temperature=0.8))\n'
+    )
+    knobs = '{"temperature": ("FW:init_chat_model", 0, "temperature", 0.8)}'
+    module = _load(_copy(*framework, agent_code, knobs, '{"temperature": Float(0.0, 1.0, default=0.8)}'))
+
+    assert module.create_agent.bind({"temperature": 0.2})().model == {"model": "m", "temperature": 0.2}
+
+
+def test_a_knob_the_call_cant_take_raises_instead_of_being_dropped(framework):
+    agent_code = 'from FW import Agent, plain\nagent = Agent("s", model=plain("m"))\n'
+    knobs = '{"temperature": ("FW:plain", 0, "temperature", 0.8)}'
+    module = _load(_copy(*framework, agent_code, knobs, '{"temperature": Float(0.0, 1.0, default=0.8)}'))
+
+    with pytest.raises(TypeError, match="takes no argument 'temperature'"):
+        module.create_agent.bind({"temperature": 0.2})()
+
+
+def test_a_generic_alias_a_subclass_and_isinstance_work_while_the_class_is_swapped(framework):
+    agent_code = (
+        "from FW import Agent\n"
+        "class Mine(Agent):\n    pass\n"
+        'agent = Agent[dict]("s", instructions="Be brief.")\n'
+        "assert isinstance(agent, Agent) and issubclass(Mine, Agent)\n"
+        "assert Agent.__name__ == 'Agent'\n"
+    )
+    module = _load(_copy(*framework, agent_code, INSTRUCTIONS, INSTRUCTIONS_MARKER))
+
+    assert module.create_agent.bind({"instructions": "Quote the code."})().instructions == "Quote the code."
+
+
+def test_the_real_callables_are_back_after_each_build(framework):
+    folder, name = framework
+    module = _load(
+        _copy(
+            folder, name, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER
+        )
+    )
+    module.create_agent()
+
+    assert isinstance(sys.modules[name].Agent, type)
+
+
+def test_a_knob_whose_call_the_file_never_makes_stops_the_build(framework):
+    knobs = '{"instructions": ("FW:Agent", 1, "instructions", "Be brief.")}'  # a second call that never comes
+    module = _load(
+        _copy(*framework, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', knobs, INSTRUCTIONS_MARKER)
+    )
+
+    with pytest.raises(RuntimeError, match="not reached"):
+        module.create_agent()
+
+
+async def test_a_transient_model_error_is_infrastructure_and_others_are_not(framework):
+    folder, name = framework
+    module = _load(
+        _copy(
+            folder, name, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER
+        )
+    )
+    errors = importlib.import_module(name)
+
+    async def throttled(agent, prompt):
+        raise errors.Throttled("429")
+
+    async def broken(agent, prompt):
+        raise ValueError("bad answer")
+
+    case = Case(name="c", input="hi")
+    module.run = throttled
+    with pytest.raises(InfrastructureError, match="429"):
+        await module.rollout(module.create_agent, case)
+    module.run = broken
+    with pytest.raises(ValueError, match="bad answer"):
+        await module.rollout(module.create_agent, case)
+
+
+def test_the_probe_reports_what_the_optimizer_reads(framework):
+    copy = _copy(
+        *framework, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER
+    )
+
+    run = subprocess.run([sys.executable, str(copy), "Where is my order?"], capture_output=True, text=True, check=True)
+    report = json.loads(run.stdout)
+
+    assert report["answer"] == "answer 2"
+    assert report["chat_spans"] == report["chat_spans_with_usage"] == 2  # usage from total_tokens alone counts
+    assert report["tokens"] == 30
+    # Each model call once, though the spans carry a conversation id of their own
+    assert report["trajectory"]["model_calls_with_messages"] == 2
+    assert report["trajectory"]["agent_response"] == "answer 2"

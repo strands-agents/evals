@@ -75,31 +75,60 @@ _TRANSIENT = {
 }
 
 
-def _swapped(target, real):
-    """`real` while the file isn't running; while it is, `real` with each knob's argument changed on its call."""
+class _Swapped:
+    """Stands in for `real` while the file runs: a call to it is `real` with each knob's argument changed on that call.
 
-    def call(*args, **kwargs):
+    Otherwise it acts as `real`: a generic class's alias (ex. `Agent[Context](...)`, a call counted the same), a base
+    class (`class MyAgent(Agent)` subclasses the real class; MyAgent's own calls aren't counted), `isinstance`, and its
+    attributes.
+    """
+
+    def __init__(self, target, real):
+        self._target, self._real = target, real
+
+    def __call__(self, *args, **kwargs):
         run_state = _RUN.get()
-        if run_state is None:
-            return real(*args, **kwargs)
-        counts, changes = run_state
-        index = counts.get(target, 0)
-        counts[target] = index + 1
-        for name, (of, at, argument, _) in KNOBS.items():
-            if of == target and at == index and name in changes:
-                args, kwargs = _with(real, args, kwargs, argument, changes[name])
-        return real(*args, **kwargs)
+        if run_state is not None:
+            counts, changes = run_state
+            index = counts.get(self._target, 0)
+            counts[self._target] = index + 1
+            for name, (of, at, argument, _) in KNOBS.items():
+                if of == self._target and at == index and name in changes:
+                    args, kwargs = _with(self._real, args, kwargs, argument, changes[name])
+        return self._real(*args, **kwargs)
 
-    return call
+    def __getitem__(self, item):
+        return _Swapped(self._target, self._real[item])
+
+    def __mro_entries__(self, bases):
+        return (self._real,)
+
+    def __instancecheck__(self, instance):
+        return isinstance(instance, self._real)
+
+    def __subclasscheck__(self, subclass):
+        return issubclass(subclass, self._real)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
 
 
 def _with(real, args, kwargs, argument, value):
     """The call's arguments with `argument` set to `value`, whether the file passed it by position, keyword, or not."""
     try:
-        bound = inspect.signature(real).bind_partial(*args, **kwargs)
+        signature = inspect.signature(real)
     except (TypeError, ValueError):  # no signature to bind to: set it by keyword
         return args, {**kwargs, argument: value}
-    bound.arguments[argument] = value
+    bound = signature.bind_partial(*args, **kwargs)
+    parameter = signature.parameters.get(argument)
+    if parameter is not None and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+        bound.arguments[argument] = value
+        return bound.args, bound.kwargs
+    # Not a named parameter: it goes in **kwargs (ex. `init_chat_model(model, **kwargs)`), or the call can't take it.
+    var_keyword = next((p.name for p in signature.parameters.values() if p.kind is p.VAR_KEYWORD), None)
+    if var_keyword is None:
+        raise TypeError(f"{real!r} takes no argument {argument!r}; check KNOBS")
+    bound.arguments[var_keyword] = {**bound.arguments.get(var_keyword, {}), argument: value}
     return bound.args, bound.kwargs
 
 
@@ -112,7 +141,7 @@ def _build(changes):
     with _LOCK:
         token = _RUN.set((counts, changes))
         for target in targets:
-            setattr(modules[target], target.split(":")[1], _swapped(target, reals[target]))
+            setattr(modules[target], target.split(":")[1], _Swapped(target, reals[target]))
         try:
             module = runpy.run_path(AGENT_FILE, run_name="_framework_agent_source")
         finally:
@@ -159,7 +188,7 @@ def _probe(prompt):
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from strands_evals.mappers import StrandsInMemorySessionMapper
+    from strands_evals.optimization.execution.traces import _session  # the trajectory a run builds from its spans
     from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
 
     exporter = InMemorySpanExporter()
@@ -174,12 +203,18 @@ def _probe(prompt):
         report["error"] = f"{type(err).__name__}: {err}"
     spans = [span for span in exporter.get_finished_spans() if span.name != "probe"]
     chats = [span for span in spans if (span.attributes or {}).get("gen_ai.operation.name") == "chat"]
-    usage = [span for span in chats if "gen_ai.usage.output_tokens" in (span.attributes or {})]
+    token_keys = ("gen_ai.usage.total_tokens", "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens")
+    usage = [span for span in chats if any(key in (span.attributes or {}) for key in token_keys)]
     report |= {
         "spans": len(spans),
         "chat_spans": len(chats),  # model calls, as the optimizer counts them
-        "chat_spans_with_usage": len(usage),  # the ones it reads tokens from
-        "output_tokens": sum(int(span.attributes["gen_ai.usage.output_tokens"]) for span in usage),
+        "chat_spans_with_usage": len(usage),  # the ones it reads tokens from (total, else input plus output)
+        "tokens": sum(
+            int(span.attributes.get("gen_ai.usage.total_tokens") or 0)
+            or int(span.attributes.get("gen_ai.usage.input_tokens") or 0)
+            + int(span.attributes.get("gen_ai.usage.output_tokens") or 0)
+            for span in usage
+        ),
         "models": sorted(
             {
                 str(span.attributes["gen_ai.request.model"])
@@ -189,14 +224,8 @@ def _probe(prompt):
         ),
         "operations": sorted({str((span.attributes or {}).get("gen_ai.operation.name")) for span in spans}),
     }
-    first = next((span for span in spans if "gen_ai.operation.name" in (span.attributes or {})), None)
-    mapped = (
-        []
-        if first is None
-        else [
-            s for t in StrandsInMemorySessionMapper().map_to_session([first, *spans], "probe").traces for s in t.spans
-        ]
-    )
+    session = _session("probe", spans, None)
+    mapped = [] if session is None else [s for t in session.traces for s in t.spans]
     report["trajectory"] = {  # what trajectory-reading evaluators and the proposer would see
         "model_calls_with_messages": sum(isinstance(s, InferenceSpan) and bool(s.messages) for s in mapped),
         "agent_response": next(
@@ -210,8 +239,18 @@ def _probe(prompt):
 
 if __name__ == "__main__":
     import json
+    import os
 
-    sys.stdout.write(json.dumps(_probe(sys.argv[1]), indent=2) + "\n")
+    # Whatever the agent prints (ex. a model client's log lines) goes to stderr, so stdout holds only the report.
+    sys.stdout.flush()
+    stdout = os.dup(1)
+    os.dup2(2, 1)
+    try:
+        report = _probe(sys.argv[1])
+    finally:
+        sys.stdout.flush()
+        os.dup2(stdout, 1)
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")
 
 
 # Edit: append the hooks of SKILL.md step 7 here for 0 steps or a cautious pick.
