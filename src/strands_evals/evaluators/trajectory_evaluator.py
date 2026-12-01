@@ -6,6 +6,7 @@ from typing_extensions import Any
 
 from ..tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
+from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.case_prompt_template import compose_test_prompt
 from .prompt_templates.prompt_templates import judge_trajectory_template_tools as SYSTEM_PROMPT
@@ -70,7 +71,11 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
             The results of the evaluation as EvaluationOutput.
         """
         evaluator_agent = Agent(
-            model=self.model, system_prompt=self.system_prompt, tools=self._tools, callback_handler=None
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=self._tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         evaluation_prompt = compose_test_prompt(
             evaluation_case=evaluation_case,
@@ -92,7 +97,11 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
             The results of the evaluation as EvaluationOutput.
         """
         evaluator_agent = Agent(
-            model=self.model, system_prompt=self.system_prompt, tools=self._tools, callback_handler=None
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=self._tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         evaluation_prompt = compose_test_prompt(
             evaluation_case=evaluation_case,

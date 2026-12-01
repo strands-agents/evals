@@ -7,6 +7,7 @@ from strands.models.model import Model
 
 from ..extractors.skills import InvokedSkill, extract_selected_skills
 from ..types.evaluation import NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
+from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.skill_instruction_following import get_template
 from .prompt_templates.trajectory_prompt_template import serialize_trajectory
@@ -207,7 +208,9 @@ class SkillInstructionFollowingEvaluator(Evaluator[InputT, OutputT]):
                 results.append(self._not_applicable_row(reason))
                 continue
             prompt = self._build_prompt(skill, evaluation_case)
-            evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, callback_handler=None)
+            evaluator_agent = Agent(
+                model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+            )
             result = evaluator_agent(prompt, structured_output_model=SkillFollowingRating)
             rating = cast(SkillFollowingRating, result.structured_output)
             results.append(self._rating_to_output(skill, rating))
@@ -225,7 +228,9 @@ class SkillInstructionFollowingEvaluator(Evaluator[InputT, OutputT]):
                 results.append(self._not_applicable_row(reason))
                 continue
             prompt = self._build_prompt(skill, evaluation_case)
-            evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, callback_handler=None)
+            evaluator_agent = Agent(
+                model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+            )
             result = await evaluator_agent.invoke_async(prompt, structured_output_model=SkillFollowingRating)
             rating = cast(SkillFollowingRating, result.structured_output)
             results.append(self._rating_to_output(skill, rating))
