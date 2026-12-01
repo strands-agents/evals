@@ -42,7 +42,12 @@ class Agent(Generic[T]):
         with tracer.start_as_current_span("invoke_agent", attributes=invoke) as run:
             for number in (1, 2):
                 answer = {"role": "assistant", "parts": [{"type": "text", "content": f"answer {number}"}]}
-                attributes = {**common, "gen_ai.operation.name": "chat", "gen_ai.usage.total_tokens": 10 * number}
+                attributes = {
+                    **common,
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.request.model": "fake-model",
+                    "gen_ai.usage.total_tokens": 10 * number,
+                }
                 with tracer.start_as_current_span("chat", attributes=attributes) as chat:
                     chat.add_event(details, {"gen_ai.input.messages": json.dumps([user]),
                                              "gen_ai.output.messages": json.dumps([answer])})
@@ -111,6 +116,7 @@ INSTRUCTIONS_MARKER = '{"instructions": TextValue(default=KNOBS["instructions"][
         'from FW import Agent\nagent = Agent("support", instructions="Be brief.")\n',
         'from FW import Agent\nagent = Agent("support", "Be brief.")\n',  # passed by position
         'from FW import Agent\nagent = Agent("support")\n',  # left out: its default
+        'from FW import Agent\nagent = Agent[dict]("support", "Be brief.")\n',  # by position, through a generic alias
     ],
 )
 def test_a_knob_reaches_its_call_however_the_file_passes_it(framework, agent_code):
@@ -217,9 +223,18 @@ def test_the_probe_reports_what_the_optimizer_reads(framework):
     run = subprocess.run([sys.executable, str(copy), "Where is my order?"], capture_output=True, text=True, check=True)
     report = json.loads(run.stdout)
 
-    assert report["answer"] == "answer 2"
-    assert report["chat_spans"] == report["chat_spans_with_usage"] == 2  # usage from total_tokens alone counts
-    assert report["tokens"] == 30
-    # Each model call once, though the spans carry a conversation id of their own
-    assert report["trajectory"]["model_calls_with_messages"] == 2
-    assert report["trajectory"]["agent_response"] == "answer 2"
+    assert report == {
+        "answer": "answer 2",
+        "spans": 3,
+        "chat_spans": 2,
+        "chat_spans_with_usage": 2,  # usage from total_tokens alone counts
+        "tokens": 30,
+        "models": ["fake-model"],
+        "operations": ["chat", "invoke_agent"],
+        "trajectory": {  # each model call once, though the spans carry a conversation id of their own
+            "model_calls_with_messages": 2,
+            "agent_response": "answer 2",
+            "tool_calls": 0,
+            "tool_results": 0,
+        },
+    }

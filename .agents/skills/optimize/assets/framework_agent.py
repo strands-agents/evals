@@ -13,6 +13,7 @@ import inspect
 import runpy
 import sys
 import threading
+import typing
 from contextvars import ContextVar
 from importlib import import_module
 from pathlib import Path
@@ -115,8 +116,8 @@ class _Swapped:
 
 def _with(real, args, kwargs, argument, value):
     """The call's arguments with `argument` set to `value`, whether the file passed it by position, keyword, or not."""
-    try:
-        signature = inspect.signature(real)
+    try:  # a generic class's alias (ex. `Agent[Context]`) takes its class's arguments
+        signature = inspect.signature(typing.get_origin(real) or real)
     except (TypeError, ValueError):  # no signature to bind to: set it by keyword
         return args, {**kwargs, argument: value}
     bound = signature.bind_partial(*args, **kwargs)
