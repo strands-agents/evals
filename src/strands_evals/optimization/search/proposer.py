@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from ...types.optimization import CandidateScores, CandidateSummary, Evidence, Observation, Patch, TrialRecord
@@ -13,10 +12,6 @@ from ..candidate import Candidate
 from ..declaration.space import ParamKind, Space
 from ..score_model.protocols import Fit
 from ..scoring.objectives import Criteria
-
-
-def _no_library_store(key: str, folder: Path) -> str:
-    raise RuntimeError("store_library needs a run: this request wasn't made by an Optimizer")
 
 
 @dataclass(frozen=True)
@@ -55,11 +50,6 @@ class ProposalRequest:
             and `proposer_usage` (any other name raises `ValueError`). `proposer_usage` (`usage=` a `Usage`, else
             `TypeError`) is a `propose` call's model spend that isn't on any patch it returns (in one event or
             several): each token is reported once, on a returned patch's `usage` or in such an event, never both.
-        store_library: `store_library(key, folder) -> value` stores a folder of skills as a version of the
-            curated `SkillLibrary` `key` (`SkillLibrary(curate=True)`) in the run's folder and returns the value
-            a patch gives `key` (`"skill_libraries/<16 hex>"`); the same library always gets the same value, so
-            the folder may be removed afterwards. Raises `KeyError` for a key that isn't a curated library, and
-            `ValueError` for a folder that can't be stored. Outside a run it raises `RuntimeError`.
     """
 
     space: Space
@@ -76,7 +66,6 @@ class ProposalRequest:
     redraw: int
     criteria: Criteria
     log: Callable[..., None]
-    store_library: Callable[[str, Path], str] = field(default=_no_library_store)
 
 
 class Proposer(ABC):

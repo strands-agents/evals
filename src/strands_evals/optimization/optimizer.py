@@ -42,7 +42,6 @@ from ..types.optimization import (
     near,
 )
 from .candidate import Candidate, changed_keys
-from .declaration.files import _LIBRARY_STORE
 from .declaration.space import Marker, Space
 from .declaration.tunable import BuildContext, TunableFactory, _FactoryArgumentError
 from .end_phase import (
@@ -213,8 +212,8 @@ class Optimizer:
             TypeError: Conflicting arguments, e.g. `factory` and `build_task` together.
             ValueError: No evaluators and no objective, case or evaluator names not unique, fewer than one
                 train or validation case, a bad `name`, a budget below the baseline plus the end phase's
-                reserve, a proposer in `search` that another optimizer has run with, or a `base_dir` inside a
-                `SkillLibrary(curate=True)`. (Split shares not summing to 1 are rejected by `Split` itself.)
+                reserve, or a proposer in `search` that another optimizer has run with. (Split shares not
+                summing to 1 are rejected by `Split` itself.)
         """
         if (factory is None) == (build_task is None):
             raise TypeError(
@@ -350,8 +349,6 @@ class Optimizer:
         self._workdir = Path.cwd().resolve()
         # Resolved now, so a later change of working directory doesn't move the runs.
         self._base_dir = (self._workdir / (base_dir if base_dir is not None else _DEFAULT_BASE_DIR)).resolve()
-        for key in self._space._libraries:  # its runs' files would become part of every version
-            self._space._check_store_outside(key, self._base_dir)
         self._run: RunDirectory | None = None  # created by run_async; set by resume
         self._resumed: ResumeState | None = None  # set by resume: what the event log already holds
         self._started = False  # set by run_async: an Optimizer runs once
@@ -392,7 +389,9 @@ class Optimizer:
                 "key": info.key,
                 "name": info.name,
                 "kind": info.kind,
-                "default": text(info.default) if info.kind == "text" else info.default,  # type: ignore[arg-type]
+                "default": text(info.default)  # type: ignore[arg-type]
+                if info.kind in ("text", "skill_library")
+                else info.default,
                 "min_value": info.min_value,
                 "max_value": info.max_value,
                 "log": info.log,
@@ -1683,7 +1682,6 @@ class Optimizer:
                 redraw=redraw,
                 criteria=self._criteria,
                 log=log,
-                store_library=self._store_library,
             )
 
         try:
@@ -1935,19 +1933,9 @@ class Optimizer:
             rerun_passes=self._rerun_passes,
         )
 
-    def _store_library(self, key: str, folder: Path) -> str:
-        """`ProposalRequest.store_library`: store `folder` as a version of the curated library `key` in this run."""
-        assert self._run is not None
-        return self._space._store_library(key, Path(folder), self._run.root / _LIBRARY_STORE)
-
     def _setup(self, config: dict[str, Any] | None = None) -> None:
         """Install trace capture, create the run directory (kept when `resume` already opened one) with `config`
-        (None: `_config()`) as its `run.json`, lock it, and keep curated skill libraries' versions in it
-        (`<run>/skill_libraries/`, the baseline's stored first).
-
-        Raises:
-            ValueError: A curated `SkillLibrary`'s directory changed since it was declared.
-        """
+        (None: `_config()`) as its `run.json`, and lock it."""
         # Before any Experiment is built, so trials' spans are recorded.
         self._traces = TraceCapture()
         if self._run is None:
@@ -1955,7 +1943,6 @@ class Optimizer:
                 self._base_dir, config if config is not None else self._config(), name=self._name
             )
         self._run.lock()
-        self._space._use_library_store(self._run.root / _LIBRARY_STORE)
         self._split_of: dict[str, SplitName] = {
             name: role for role in SPLIT_NAMES for name in getattr(self._case_split, role)
         }

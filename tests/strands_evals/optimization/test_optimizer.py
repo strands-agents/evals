@@ -6,7 +6,6 @@ import json
 import math
 import pickle
 import shutil
-import tempfile
 import threading
 import warnings
 from copy import deepcopy
@@ -3914,21 +3913,17 @@ async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path
 
 
 class Curator(Proposer):
-    """Adds one skill to the parent's library per patch, named after the iteration, stored through the request."""
+    """Adds one skill to the parent's library per patch, named after the iteration."""
 
     kinds = frozenset({"skill_library"})
 
     async def propose(self, request):
         patches = []
         for i in range(request.n):
-            folder = Path(tempfile.mkdtemp())
-            shutil.copytree(request.space.library_path("skills", request.parent.values["skills"]), folder / "lib")
+            skills = json.loads(request.parent.values["skills"])
             name = f"skill-{request.iteration}-{request.redraw}-{i}"
-            (folder / "lib" / name).mkdir()
-            (folder / "lib" / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Use when.\n---\nDo.\n")
-            value = request.store_library("skills", folder / "lib")
-            shutil.rmtree(folder)  # the stored version needs nothing outside the run
-            patches.append(Patch(updates={"skills": value}, rationale=f"add {name}"))
+            skills[name] = f"---\nname: {name}\ndescription: Use when.\n---\nDo.\n"
+            patches.append(Patch(updates={"skills": json.dumps(skills)}, rationale=f"add {name}"))
         return patches
 
     def observe(self, observation):
@@ -3966,22 +3961,21 @@ def _curating(tmp_path, **kwargs):
     )
 
 
-async def test_a_curated_library_is_searched_through_stored_versions(tmp_path):
+async def test_a_curated_library_is_searched_through_its_values(tmp_path):
     optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
     result = await optimizer.run_async()
-    store = optimizer.run_dir / "skill_libraries" / "skills"
-    # The baseline at setup, then one version per iteration, each once.
-    values = [c.values["skills"] for c in result.candidates.values()]
-    assert len(values) == 3 and sorted(p.name for p in store.iterdir()) == sorted(v.split("/")[1] for v in values)
-    assert values[0] == optimizer._space.param("skills").default
     # Each version holds one more skill than its parent, so the last scores highest and ships.
-    assert result.best.id == list(result.candidates)[-1]
+    assert len(result.candidates) == 3 and result.best.id == list(result.candidates)[-1]
+    assert sorted(json.loads(result.best.values["skills"])) == ["skill-1-0-0", "skill-2-0-0", "triage"]
     assert "skills/skill-2-0-0/SKILL.md\n" in result.best.diff() and result.best.changed == {}
     copy = optimizer.run_dir / "candidates" / result.best.id / "optimization_files"
     assert sorted(p.parent.name for p in copy.rglob("SKILL.md")) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    # run.json records the default as a hash, as for text.
+    (info,) = json.loads((optimizer.run_dir / "run.json").read_text())["space"]
+    assert info["kind"] == "skill_library" and set(info["default"]) == {"sha256", "length"}
 
 
-async def test_a_killed_curated_run_resumes_from_its_stored_versions(tmp_path):
+async def test_a_killed_curated_run_resumes_to_the_same_result(tmp_path):
     original_optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
     original = await original_optimizer.run_async()
     copy = _killed(original_optimizer.run_dir, tmp_path, lambda events: _index(events, "iteration_end"))
@@ -3995,18 +3989,6 @@ async def test_a_killed_curated_run_resumes_from_its_stored_versions(tmp_path):
     resumed = await resumed_optimizer.run_async()
     assert list(resumed.candidates) == list(original.candidates)
     assert resumed.best.id == original.best.id and resumed.best.diff() == original.best.diff()
-
-
-async def test_a_curated_librarys_directory_changed_since_declaration_stops_the_run_at_setup(tmp_path):
-    optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
-    (tmp_path / "skills" / "README.md").write_text("Changed.\n")
-    with pytest.raises(ValueError, match="changed since it was declared"):
-        await optimizer.run_async()
-
-
-def test_a_base_dir_inside_a_curated_library_fails_at_construction(tmp_path):
-    with pytest.raises(ValueError, match="inside the curated library"):
-        _curating(tmp_path, base_dir=tmp_path / "skills" / "runs")
 
 
 async def test_build_task_gets_a_workspace_for_a_curated_library_alone(tmp_path):

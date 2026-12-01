@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 import uuid
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -332,16 +331,16 @@ class SkillLibrary(_Marker):
     the directory's name, which the runtime checks against a skill's `name`.
 
     With `curate=True` the whole library is one value instead, keyed by the declared name, so a
-    proposal can also add skills and remove them. A value names one version of the library,
-    `skill_libraries/<16 hex>`, the hash of every file's relative path, bytes, and executable bit (OS
-    files such as `.DS_Store`, `__pycache__`, and `.git` left out, symlinks followed; empty folders
-    aren't part of it). The baseline is the declared directory; a run stores every version once, under
-    `<run>/skill_libraries/<declared name>/<16 hex>/`, and knows only the versions it stored, so its
-    folder holds every version it uses. Use one run at a time per factory: a run that starts forgets
-    the versions of any other run on the same factory, including one still running. Each skill is
-    a subdirectory holding a `SKILL.md` (or `skill.md`) whose frontmatter has a non-empty `name` equal
-    to its directory's name and a `description`, and no two skills share a name. The directory may hold
-    no skill yet. The factory receives the path of the version's copy, as above.
+    proposal can also add skills and remove them. The value is the library's skills as a JSON object
+    (sorted keys), each skill's folder name -> its `SKILL.md` text, e.g.
+    `{"billing": "---\\nname: billing\\n...", "triage": "---\\nname: triage\\n..."}`; the baseline holds
+    the declared directory's skills. A skill is a direct subdirectory holding a `SKILL.md` (or
+    `skill.md`); a folder nested deeper is one of its files, copied and never edited. Each text needs
+    frontmatter, parsed as the Strands skills runtime parses it, with a `description` and a `name`
+    equal to the skill's folder name. A candidate's copy is the declared directory with the value
+    applied: a skill the value leaves out loses its folder, a revised skill keeps the baseline's other
+    files (references, scripts), and a new skill is a new folder holding only its `SKILL.md`. The
+    directory may hold no skill yet. The factory receives the path of the copy, as above.
     """
 
     def __init__(
@@ -374,8 +373,8 @@ class SkillLibrary(_Marker):
                 is a symlink (its copy would write through to, or keep following, the original), a
                 tuned `SKILL.md` isn't UTF-8 or lacks the frontmatter above, or a tuned skill has the
                 same `name` as another skill (the runtime keeps only one). With `curate=True`: `curate`
-                isn't a bool, `only` is given, `path` is a single skill, a symlink leads to a folder
-                containing it, or a skill breaks the rules above (an empty directory is accepted).
+                isn't a bool, `only` is given, `path` is a single skill, a skill's folder or `SKILL.md`
+                is a symlink, or a skill breaks the rules above (an empty directory is accepted).
         """
         _check_positive_int("size_cap", size_cap)
         _check_str("edit_instructions", edit_instructions)
@@ -470,7 +469,7 @@ class SkillLibrary(_Marker):
                 )
 
     def _init_curated(self, path: str | Path, size_cap: int | None, edit_instructions: str | None) -> None:
-        """`curate=True`: the library is one value; the declared directory is its baseline version."""
+        """`curate=True`: the library is one value, its skills' text; the declared directory is the baseline."""
         self.path = Path(path).expanduser().resolve()
         if not self.path.is_dir():
             where = (
@@ -486,53 +485,89 @@ class SkillLibrary(_Marker):
         self.size_cap = size_cap
         self.edit_instructions = edit_instructions
         self._members = {}
-        try:
-            self.default = _library_value(self.path)
-        except (OSError, ValueError) as error:
-            raise TypeError(f"SkillLibrary: {error}") from error
-        problems = _library_problems(self.path, size_cap)
+        # A baseline skill's folder name -> its SKILL.md's name on disk (SKILL.md or skill.md).
+        self._skill_files: dict[str, str] = {}
+        skills: dict[str, str] = {}
+        for child in sorted(self.path.iterdir()):
+            if not child.is_dir():
+                continue
+            skill_file = _skill_file_in(child)
+            if skill_file is None:
+                continue
+            if child.is_symlink() or skill_file.is_symlink():
+                raise TypeError(
+                    f"SkillLibrary: {child if child.is_symlink() else skill_file} is a symlink; its copy would write "
+                    "through to the original, so replace it with what it links to"
+                )
+            skills[child.name] = _read_text(skill_file, "SkillLibrary")
+            self._skill_files[child.name] = skill_file.name
+        self.default = _skills_json(skills)
+        problems = self._problems(skills)
         if problems:
             raise TypeError(f"SkillLibrary: {self.path}: " + "; ".join(problems))
-        # Each version value -> a folder holding it: the declared directory for the baseline, else the store of the
-        # run that last used this marker (`_use_store`).
-        self._versions: dict[str, Path] = {self.default: self.path}
 
-    def _version(self, value: str) -> Path:
-        """The folder holding the version `value`; raises `KeyError` when the current run hasn't stored it.
-
-        The baseline falls back to the declared directory once its run's stored copy is gone (the run
-        folder was removed after the run).
-        """
+    def _parse(self, value: Any) -> dict[str, str]:
+        """The skills a value holds, folder name -> `SKILL.md` text; raises `ValueError` for anything else."""
         try:
-            folder = self._versions[value]
-        except KeyError:
-            raise KeyError(
-                f"skill library version {value!r} is not known here; a version is known only to the run that "
-                f"stored it, under <run>/{_LIBRARY_STORE}/"
-            ) from None
-        return self.path if value == self.default and not folder.is_dir() else folder
+            skills = _loads(value) if isinstance(value, str) else None
+        except ValueError:
+            skills = None
+        if not isinstance(skills, dict) or not all(isinstance(text, str) for text in skills.values()):
+            raise ValueError("expected a JSON object mapping each skill's folder name to its SKILL.md text")
+        return skills
 
-    def _use_store(self, store: Path) -> None:
-        """Know the baseline and the versions stored under `store` (this library's folder of a run's store) only.
+    def _canonical(self, value: Any) -> Any:
+        """The value as sorted, compact JSON, so equal libraries get one candidate id; anything else as is."""
+        try:
+            return _skills_json(self._parse(value))
+        except ValueError:
+            return value
 
-        Forgets every other run's versions, so a run's record holds every version it uses. Folders being
-        built (named with a leading `.`) are skipped.
+    def _problems(self, skills: dict[str, str]) -> list[str]:
+        """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none."""
+        problems: list[str] = []
+        for name, text in sorted(skills.items()):
+            if not name or name in (".", "..") or name.startswith(".") or any(c in name for c in "/\\\0"):
+                problems.append(f"{name!r} can't be a skill's folder name")
+                continue
+            if name not in self._skill_files and os.path.lexists(self.path / name):
+                problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
+                continue
+            if self.size_cap is not None and len(text) > self.size_cap:
+                problems.append(f"{name}: {len(text)} characters, over the size_cap of {self.size_cap}")
+            try:
+                text.encode("utf-8")
+                skill_name = _skill_name(text)
+            except UnicodeEncodeError:
+                problems.append(f"{name}: not valid Unicode text (contains a lone surrogate)")
+                continue
+            except ValueError as error:
+                problems.append(f"{name}: {error}")
+                continue
+            if skill_name != name:
+                problems.append(f"{name}: the frontmatter name is {skill_name!r}; it must be the skill's folder name")
+        return problems
+
+    def write(self, value: str, target: Path) -> None:
+        """Make `target`, a copy of the library, hold `value`'s skills.
+
+        A baseline skill the value leaves out loses its folder; each skill in it gets its `SKILL.md`
+        written, a new one in a new folder, and a revised one keeps the baseline's other files. A
+        `SKILL.md` that already holds its text keeps the original's bytes.
         """
-        self._versions = {self.default: self.path}
-        if store.is_dir():
-            for entry in sorted(store.iterdir()):
-                if entry.is_dir() and not entry.name.startswith("."):
-                    self._versions[f"{_LIBRARY_STORE}/{entry.name}"] = entry
+        skills = self._parse(value)
+        for name in self._skill_files:
+            if name not in skills:
+                shutil.rmtree(target / name)
+        for name, text in skills.items():
+            file = target / name / self._skill_files.get(name, "SKILL.md")
+            if file.is_file() and file.read_bytes() == text.encode("utf-8"):
+                continue
+            _write_text_atomically(file, text)
 
-    def _store(self, folder: Path, store: Path) -> str:
-        """Store `folder` as a version under `store` (`<run>/skill_libraries/<key>`) and return its value.
-
-        The same library always lands in the same folder, which is never changed afterwards. Raises
-        `ValueError` when `folder` can't be stored (a symlink loop, an unreadable file).
-        """
-        value, stored = _store_library(folder, store)
-        self._versions[value] = stored
-        return value
+    def _render(self, value: str) -> dict[str, str]:
+        """Each `SKILL.md` of `value`'s library: its path relative to the library -> its text."""
+        return {f"{name}/{self._skill_files.get(name, 'SKILL.md')}": text for name, text in self._parse(value).items()}
 
 
 class _SkillFile(_Marker):
@@ -609,120 +644,9 @@ def _skill_name(text: str) -> str:
     return Skill.from_content(text).name
 
 
-# A curated library's versions live under `<run>/<_LIBRARY_STORE>/<16 hex>/`; a value is `<_LIBRARY_STORE>/<16 hex>`.
-_LIBRARY_STORE = "skill_libraries"
-# Files and folders an OS or a tool leaves in a folder, never part of a library version.
-_JUNK = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", "__pycache__", ".git"})
-
-
-def _library_files(folder: Path) -> list[tuple[str, Path]]:
-    """Every file of a library version: (path relative to `folder`, posix; the file to read), sorted.
-
-    Symlinks are followed, and junk (`_JUNK`) left out; a dangling link, socket, or pipe holds no file.
-    Raises `ValueError` for a symlink leading to a folder that contains it, and `OSError` for a folder
-    that can't be read.
-    """
-
-    def fail(error: OSError) -> None:
-        raise error
-
-    files: list[tuple[str, Path]] = []
-    above: dict[str, frozenset[str]] = {str(folder): frozenset({os.path.realpath(folder)})}
-    for here, dirs, names in os.walk(folder, followlinks=True, onerror=fail):
-        chain = above.pop(here)
-        kept = []
-        for name in sorted(dirs):
-            if name in _JUNK:
-                continue
-            sub = os.path.join(here, name)
-            real = os.path.realpath(sub)
-            if real in chain:
-                raise ValueError(f"{sub} is a symlink to a folder containing it")
-            above[sub] = chain | {real}
-            kept.append(name)
-        dirs[:] = kept
-        for name in names:
-            file = Path(here, name)
-            if name not in _JUNK and file.is_file():
-                files.append((file.relative_to(folder).as_posix(), file))
-    return sorted(files)
-
-
-def _library_value(folder: Path) -> str:
-    """The value naming the library at `folder`: `skill_libraries/<first 16 hex of the sha256 of its files>`."""
-    digest = hashlib.sha256()
-    for relative, file in _library_files(folder):
-        executable = b"x" if file.stat().st_mode & 0o111 else b"-"  # a version copies modes, so they count
-        digest.update(relative.encode("utf-8") + b"\0" + executable)
-        digest.update(file.read_bytes() + b"\0")
-    return f"{_LIBRARY_STORE}/{digest.hexdigest()[:16]}"
-
-
-def _library_problems(folder: Path, size_cap: int | None) -> list[str]:
-    """What keeps the library at `folder` from being one a candidate can hold, one sentence per skill; [] if none.
-
-    Each subdirectory holding a `SKILL.md` (or `skill.md`) is a skill: UTF-8, within `size_cap`, with
-    frontmatter the Strands skills runtime reads, whose `name` is the directory's name (so no two
-    skills share one). Other files and folders are kept as they are.
-    """
-    problems: list[str] = []
-    for child in sorted(folder.iterdir()):
-        if child.name in _JUNK or not child.is_dir():
-            continue
-        try:
-            skill_file = _skill_file_in(child)
-        except TypeError as error:
-            problems.append(str(error))
-            continue
-        if skill_file is None:
-            continue
-        try:
-            text = skill_file.read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError):
-            problems.append(f"{child.name}: {skill_file.name} is not readable UTF-8 text")
-            continue
-        if size_cap is not None and len(text) > size_cap:
-            problems.append(f"{child.name}: {len(text)} characters, over the size_cap of {size_cap}")
-        try:
-            name = _skill_name(text)
-        except ValueError as error:
-            problems.append(f"{child.name}: {error}")
-            continue
-        if name != child.name:
-            problems.append(f"{child.name}: the frontmatter name is {name!r}; it must be the skill's folder name")
-    return problems
-
-
-def _store_library(folder: Path, store: Path) -> tuple[str, Path]:
-    """Copy the library at `folder` into `store` as one version; (its value, the stored folder).
-
-    The copy is built in a temp folder and renamed into place, so a stored version is always whole,
-    and one already stored is kept as it is. Raises `ValueError` when `folder` can't be read.
-    """
-    try:
-        files = _library_files(folder)
-        store.mkdir(parents=True, exist_ok=True)
-        building = Path(tempfile.mkdtemp(prefix=".version-", dir=store))
-        try:
-            for relative, file in files:
-                target = building / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(file, target)
-                shutil.copymode(file, target)
-            value = _library_value(building)
-            stored = store / value.split("/", 1)[1]
-            try:
-                os.rename(building, stored)
-            except OSError:
-                if not stored.is_dir():
-                    raise
-                shutil.rmtree(building, ignore_errors=True)  # stored already, by this run or a concurrent call
-        except BaseException:
-            shutil.rmtree(building, ignore_errors=True)
-            raise
-    except OSError as error:
-        raise ValueError(f"can't store the skill library at {folder}: {error}") from error
-    return value, stored
+def _skills_json(skills: dict[str, str]) -> str:
+    """A curated library's value: its skills as sorted, compact JSON (non-ASCII kept)."""
+    return json.dumps(skills, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _outer_folders(folders: Iterable[Path]) -> tuple[Path, ...]:

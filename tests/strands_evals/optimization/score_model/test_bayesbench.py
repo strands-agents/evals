@@ -560,7 +560,7 @@ def test_a_curated_skill_library_is_a_rewritten_factor_like_text(tmp_path):
     baseline = space.param("skills").default
     candidates = {
         "c0": {"skills": baseline, "k": 3},
-        "c1": {"skills": "skill_libraries/0123456789abcdef", "k": 3},
+        "c1": {"skills": "{}", "k": 3},
         "c2": {"skills": baseline, "k": 7},
     }
     observations = {cid: {"x": [0.5], "y": [0.6]} for cid in candidates}
