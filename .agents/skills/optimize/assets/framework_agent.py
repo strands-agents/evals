@@ -2,8 +2,11 @@
 written by the optimize skill; the agent file isn't changed.
 
 Each candidate runs the agent file again, with each tuned argument changed in the call that passes it, so every trial
-gets a fresh agent. The framework's OpenTelemetry instrumentor turns its traces into the spans the optimizer reads
-tokens and model calls from.
+gets a fresh agent. The optimizer reads tokens and model calls from the OpenTelemetry spans the framework emits, itself
+or through the instrumentors in INSTRUMENTORS.
+
+`python framework_agent.py "<input>"` runs the agent once on that input and prints, as JSON, what the optimizer would
+read from its spans (the skill's probe, SKILL.md step 2).
 """
 
 import inspect
@@ -16,9 +19,14 @@ from pathlib import Path
 
 from strands_evals.optimization import Float, InfrastructureError, Int, OneOf, TextValue, tunable  # noqa: F401
 
-# Edit: the agent file, and its framework: "openai-agents" or "langgraph" (SKILL.md step 1).
+# Edit: the agent file (SKILL.md step 1).
 AGENT_FILE = "/absolute/path/agent.py"
-FRAMEWORK = "openai-agents"
+# Edit: the OpenTelemetry instrumentors to turn on, as "module:Class" (SKILL.md step 1); [] when the framework emits
+# GenAI spans itself.
+INSTRUMENTORS = ["opentelemetry.instrumentation.openai_agents:OpenAIAgentsInstrumentor"]
+# Edit: anything the framework needs once before its agent runs (SKILL.md step 1); nothing when it needs nothing. For
+# the OpenAI Agents SDK, the line below keeps its tracing on for the instrumentor without exporting traces to OpenAI.
+import_module("agents").set_trace_processors([])
 # Edit: one entry per knob (SKILL.md step 2, Build): the callable the file calls, as "module:name" from the file's own
 # import (ex. `from agents import Agent` is "agents:Agent"), which of its calls (from 0, in the order the file makes
 # them), the argument the knob changes, and that argument's current value in that call.
@@ -32,31 +40,38 @@ MARKERS = {
     "temperature": Float(0.0, 1.0, default=KNOBS["temperature"][3]),
 }
 
+
+async def run(agent, prompt):
+    """Edit: run `agent` on one input and return its answer as text (SKILL.md step 1). Examples:
+
+    OpenAI Agents SDK:  return (await import_module("agents").Runner.run(agent, prompt)).final_output
+    LangGraph:          return _text((await agent.ainvoke({"messages": [("user", prompt)]}))["messages"][-1].content)
+    an async method:    return str(await agent.invoke_async(prompt))
+    a sync method:      return str(await asyncio.to_thread(agent.run, prompt))   (import asyncio)
+    """
+    return (await import_module("agents").Runner.run(agent, prompt)).final_output
+
+
 if str(Path(AGENT_FILE).parent) not in sys.path:  # so the agent file's own imports of its sibling modules work
     sys.path.insert(0, str(Path(AGENT_FILE).parent))
-
-if FRAMEWORK == "openai-agents":
-    from agents import Runner, set_trace_processors
-    from opentelemetry.instrumentation.openai_agents import OpenAIAgentsInstrumentor
-
-    set_trace_processors([])  # keeps the SDK's tracing on for the instrumentor, without its export to OpenAI
-    OpenAIAgentsInstrumentor().instrument()
-elif FRAMEWORK == "langgraph":
-    from opentelemetry.instrumentation.langchain import LangchainInstrumentor
-
-    LangchainInstrumentor().instrument()
-else:
-    raise ValueError(f"FRAMEWORK is {FRAMEWORK!r}; use 'openai-agents' or 'langgraph'")
+for _instrumentor in INSTRUMENTORS:
+    _module, _name = _instrumentor.split(":")
+    getattr(import_module(_module), _name)().instrument()
 
 _LOCK = threading.Lock()  # the callables are swapped while the file runs
 _RUN = ContextVar("framework_agent_run", default=None)  # (calls made so far per callable, changes) while it runs
-# Errors from model clients that a re-run can fix (throttling, outages), by class name (LiteLLM's, OpenAI's)
+# Errors from model clients that a re-run can fix (throttling, outages, lost connections), by class name: the names
+# OpenAI's, Anthropic's, LiteLLM's, and Google's clients and httpx use
 _TRANSIENT = {
     "RateLimitError",
     "APIConnectionError",
     "APITimeoutError",
     "InternalServerError",
     "ServiceUnavailableError",
+    "ResourceExhausted",
+    "ServiceUnavailable",
+    "ConnectError",
+    "ConnectTimeout",
 }
 
 
@@ -64,10 +79,10 @@ def _swapped(target, real):
     """`real` while the file isn't running; while it is, `real` with each knob's argument changed on its call."""
 
     def call(*args, **kwargs):
-        run = _RUN.get()
-        if run is None:
+        run_state = _RUN.get()
+        if run_state is None:
             return real(*args, **kwargs)
-        counts, changes = run
+        counts, changes = run_state
         index = counts.get(target, 0)
         counts[target] = index + 1
         for name, (of, at, argument, _) in KNOBS.items():
@@ -126,17 +141,77 @@ def _text(content):
 
 async def rollout(agent_factory, case):
     """Run one case with a fresh agent and return its answer; a model service's transient failure is re-run."""
-    agent = agent_factory()
     try:
-        if FRAMEWORK == "openai-agents":
-            output = (await Runner.run(agent, case.input)).final_output
-        else:
-            output = _text((await agent.ainvoke({"messages": [("user", case.input)]}))["messages"][-1].content)
+        output = await run(agent_factory(), case.input)
     except Exception as err:
         if any(cls.__name__ in _TRANSIENT for cls in type(err).__mro__):
             raise InfrastructureError(f"{type(err).__name__}: {err}") from err
         raise
     return {"output": str(output)}
+
+
+def _probe(prompt):
+    """Run the file's agent once on `prompt`; what the optimizer would read from its spans."""
+    import asyncio
+
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from strands_evals.mappers import StrandsInMemorySessionMapper
+    from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+    report = {}
+    try:
+        with trace.get_tracer("framework_agent_probe").start_as_current_span("probe"):
+            report["answer"] = str(asyncio.run(run(_build({}), prompt)))[:300]
+    except Exception as err:
+        report["error"] = f"{type(err).__name__}: {err}"
+    spans = [span for span in exporter.get_finished_spans() if span.name != "probe"]
+    chats = [span for span in spans if (span.attributes or {}).get("gen_ai.operation.name") == "chat"]
+    usage = [span for span in chats if "gen_ai.usage.output_tokens" in (span.attributes or {})]
+    report |= {
+        "spans": len(spans),
+        "chat_spans": len(chats),  # model calls, as the optimizer counts them
+        "chat_spans_with_usage": len(usage),  # the ones it reads tokens from
+        "output_tokens": sum(int(span.attributes["gen_ai.usage.output_tokens"]) for span in usage),
+        "models": sorted(
+            {
+                str(span.attributes["gen_ai.request.model"])
+                for span in chats
+                if "gen_ai.request.model" in span.attributes
+            }
+        ),
+        "operations": sorted({str((span.attributes or {}).get("gen_ai.operation.name")) for span in spans}),
+    }
+    first = next((span for span in spans if "gen_ai.operation.name" in (span.attributes or {})), None)
+    mapped = (
+        []
+        if first is None
+        else [
+            s for t in StrandsInMemorySessionMapper().map_to_session([first, *spans], "probe").traces for s in t.spans
+        ]
+    )
+    report["trajectory"] = {  # what trajectory-reading evaluators and the proposer would see
+        "model_calls_with_messages": sum(isinstance(s, InferenceSpan) and bool(s.messages) for s in mapped),
+        "agent_response": next(
+            (s.agent_response for s in mapped if isinstance(s, AgentInvocationSpan) and s.agent_response), ""
+        ),
+        "tool_calls": sum(isinstance(s, ToolExecutionSpan) for s in mapped),
+        "tool_results": sum(isinstance(s, ToolExecutionSpan) and bool(s.tool_result.content) for s in mapped),
+    }
+    return report
+
+
+if __name__ == "__main__":
+    import json
+
+    sys.stdout.write(json.dumps(_probe(sys.argv[1]), indent=2) + "\n")
 
 
 # Edit: append the hooks of SKILL.md step 7 here for 0 steps or a cautious pick.
