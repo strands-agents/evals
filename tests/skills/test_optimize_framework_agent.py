@@ -86,7 +86,7 @@ def _copy(folder, name, agent_code, knobs, markers, run="str(await agent.invoke_
     agent_file = folder / f"agent_{uuid.uuid4().hex[:8]}.py"
     agent_file.write_text(agent_code.replace("FW", name))
     source = ASSET.read_text()
-    source = source.replace('AGENT_FILE = "/absolute/path/agent.py"', f'AGENT_FILE = "{agent_file}"')
+    source = source.replace('AGENT_FILE = "/absolute/path/agent.py"', f"AGENT_FILE = {str(agent_file)!r}")
     source = re.sub(r"^INSTRUMENTORS = \[.*\]$", "INSTRUMENTORS = []", source, flags=re.M)
     source = source.replace('import_module("agents").set_trace_processors([])\n', "")
     source = re.sub(r"^KNOBS = \{.*?^\}", f"KNOBS = {knobs.replace('FW', name)}", source, flags=re.M | re.S)
