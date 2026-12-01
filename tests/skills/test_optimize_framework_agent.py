@@ -169,6 +169,22 @@ def test_a_generic_alias_a_subclass_and_isinstance_work_while_the_class_is_swapp
     assert module.create_agent.bind({"instructions": "Quote the code."})().instructions == "Quote the code."
 
 
+def test_only_the_agent_files_own_calls_are_counted(framework):
+    # A module the agent file imports builds an agent too, but runs only on the first build (then it's cached), so its
+    # call must not take an index: the knob lands on the file's own call on every build.
+    folder, name = framework
+    helper = f"helper_{uuid.uuid4().hex[:8]}"
+    (folder / f"{helper}.py").write_text(f'from {name} import Agent\ntriage = Agent("triage", "Route.")\n')
+    agent_code = f'import {helper}\nfrom FW import Agent\nagent = Agent("support", "Be brief.")\n'
+    module = _load(_copy(folder, name, agent_code, INSTRUCTIONS, INSTRUCTIONS_MARKER))
+
+    first = module.create_agent.bind({"instructions": "First."})()
+    second = module.create_agent.bind({"instructions": "Second."})()
+
+    assert (first.instructions, second.instructions) == ("First.", "Second.")
+    assert importlib.import_module(helper).triage.instructions == "Route."
+
+
 def test_the_real_callables_are_back_after_each_build(framework):
     folder, name = framework
     module = _load(

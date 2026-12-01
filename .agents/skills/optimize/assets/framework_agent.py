@@ -10,6 +10,7 @@ read from its spans (the skill's probe, SKILL.md step 2).
 """
 
 import inspect
+import os
 import runpy
 import sys
 import threading
@@ -60,6 +61,7 @@ for _instrumentor in INSTRUMENTORS:
     getattr(import_module(_module), _name)().instrument()
 
 _LOCK = threading.Lock()  # the callables are swapped while the file runs
+_AGENT_PATH = os.path.realpath(AGENT_FILE)
 _RUN = ContextVar("framework_agent_run", default=None)  # (calls made so far per callable, changes) while it runs
 # Errors from model clients that a re-run can fix (throttling, outages, lost connections), by class name: the names
 # OpenAI's, Anthropic's, LiteLLM's, and Google's clients and httpx use
@@ -79,6 +81,9 @@ _TRANSIENT = {
 class _Swapped:
     """Stands in for `real` while the file runs: a call to it is `real` with each knob's argument changed on that call.
 
+    Only calls the agent file makes itself are counted and changed: a module it imports runs only on the first build
+    (then it's cached), so counting its calls would shift the indexes between builds.
+
     Otherwise it acts as `real`: a generic class's alias (ex. `Agent[Context](...)`, a call counted the same), a base
     class (`class MyAgent(Agent)` subclasses the real class; MyAgent's own calls aren't counted), `isinstance`, and its
     attributes.
@@ -89,7 +94,7 @@ class _Swapped:
 
     def __call__(self, *args, **kwargs):
         run_state = _RUN.get()
-        if run_state is not None:
+        if run_state is not None and os.path.realpath(sys._getframe(1).f_code.co_filename) == _AGENT_PATH:
             counts, changes = run_state
             index = counts.get(self._target, 0)
             counts[self._target] = index + 1
@@ -189,7 +194,8 @@ def _probe(prompt):
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from strands_evals.optimization.execution.traces import _session  # the trajectory a run builds from its spans
+    # The usage and trajectory a run reads from its spans
+    from strands_evals.optimization.execution.traces import _session, _usage
     from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
 
     exporter = InMemorySpanExporter()
@@ -205,24 +211,14 @@ def _probe(prompt):
     spans = [span for span in exporter.get_finished_spans() if span.name != "probe"]
     chats = [span for span in spans if (span.attributes or {}).get("gen_ai.operation.name") == "chat"]
     token_keys = ("gen_ai.usage.total_tokens", "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens")
-    usage = [span for span in chats if any(key in (span.attributes or {}) for key in token_keys)]
+    usage = _usage(spans, 0.0)
     report |= {
         "spans": len(spans),
-        "chat_spans": len(chats),  # model calls, as the optimizer counts them
-        "chat_spans_with_usage": len(usage),  # the ones it reads tokens from (total, else input plus output)
-        "tokens": sum(
-            int(span.attributes.get("gen_ai.usage.total_tokens") or 0)
-            or int(span.attributes.get("gen_ai.usage.input_tokens") or 0)
-            + int(span.attributes.get("gen_ai.usage.output_tokens") or 0)
-            for span in usage
-        ),
-        "models": sorted(
-            {
-                str(span.attributes["gen_ai.request.model"])
-                for span in chats
-                if "gen_ai.request.model" in span.attributes
-            }
-        ),
+        "chat_spans": usage.model_calls,  # model calls, as the optimizer counts them
+        # the ones it reads tokens from (a call without them counts as 0 tokens)
+        "chat_spans_with_usage": sum(any(key in (span.attributes or {}) for key in token_keys) for span in chats),
+        "tokens": usage.tokens,
+        "models": usage.models,
         "operations": sorted({str((span.attributes or {}).get("gen_ai.operation.name")) for span in spans}),
     }
     session = _session("probe", spans, None)
