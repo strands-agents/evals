@@ -334,6 +334,29 @@ def test_should_keep_a_tool_call_without_a_result_when_the_run_stopped_mid_call(
     assert _conversation(_spans(session, InferenceSpan)[-1]) == [["Run it"], ["shell"]]
 
 
+def test_should_drop_the_tool_calls_placeholder_when_an_agent_turn_has_no_text():
+    trajectory = _trajectory(
+        {"source": "user", "message": "Answer the question in a file"},
+        {
+            "source": "agent",
+            "message": "(tool calls)",
+            "tool_calls": [{"tool_call_id": "c1", "function_name": "write", "arguments": {"path": "answer.txt"}}],
+            "observation": {"results": [{"source_call_id": "c1", "content": "Wrote 1 line"}]},
+        },
+        {"source": "agent", "message": "(tool calls)"},
+    )
+
+    session = _map(trajectory)
+
+    assert _root_agent(session).agent_response == ""
+    assert _conversation(_spans(session, InferenceSpan)[-1]) == [
+        ["Answer the question in a file"],
+        ["write"],
+        ["Wrote 1 line"],
+        [],
+    ]
+
+
 def test_should_leave_the_tool_result_empty_when_a_call_without_an_id_meets_a_result_without_one():
     trajectory = _trajectory(
         {"source": "user", "message": "Run it"},

@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 _SCHEMA_VERSION_PREFIX = "ATIF-v1."
 _ROOT_TRAJECTORY_KEY = "root"
 _CONTEXT_RESET_BOUNDARIES = frozenset({"replace", "truncate"})
+_NO_TEXT_PLACEHOLDER = "(tool calls)"
 
 _Message = UserMessage | AssistantMessage
 _Trajectory = Mapping[str, Any]
@@ -97,7 +98,7 @@ class _TraceAssembler:
             user_prompt=_first_message_text(steps, _Source.USER),
             agent_response=_last_message_text(steps, _Source.AGENT),
             available_tools=_tool_configs(agent.config),
-            system_prompt="\n\n".join(_text(step.data.get("message")) for step in steps[:first_turn]) or None,
+            system_prompt="\n\n".join(_step_text(step.data) for step in steps[:first_turn]) or None,
             metadata={"agent_name": agent.config["name"]} if agent.config.get("name") else {},
         )
         return [agent_span, *turn_spans, *unreferenced]
@@ -112,7 +113,7 @@ class _TraceAssembler:
                 spans += self._agent_step_spans(agent, step, list(conversation))
                 conversation += _observation_messages(step.data)
             elif source == _Source.USER:
-                conversation.append(_user_message(_text(step.data.get("message"))))
+                conversation.append(_user_message(_step_text(step.data)))
             elif source == _Source.SYSTEM:
                 conversation = _apply_system_step(conversation, step.data)
         return spans
@@ -218,12 +219,17 @@ def _text(value: Any) -> str:
     return ""
 
 
+def _step_text(step: Mapping[str, Any]) -> str:
+    text = _text(step.get("message"))
+    return "" if step.get("source") == _Source.AGENT and text == _NO_TEXT_PLACEHOLDER else text
+
+
 def _first_message_text(steps: Sequence[_Step], source: _Source) -> str:
-    return next((_text(step.data.get("message")) for step in steps if step.data.get("source") == source), "")
+    return next((_step_text(step.data) for step in steps if step.data.get("source") == source), "")
 
 
 def _last_message_text(steps: Sequence[_Step], source: _Source) -> str:
-    texts = (_text(step.data.get("message")) for step in reversed(steps) if step.data.get("source") == source)
+    texts = (_step_text(step.data) for step in reversed(steps) if step.data.get("source") == source)
     return next((text for text in texts if text), "")
 
 
@@ -245,7 +251,7 @@ def _user_message(text: str) -> UserMessage:
 
 
 def _assistant_message(step: Mapping[str, Any]) -> AssistantMessage:
-    text = _text(step.get("message"))
+    text = _step_text(step)
     parts: list[TextContent | ToolCallContent] = [TextContent(text=text)] if text else []
     calls = [ToolCallContent(**_tool_call_fields(call)) for call in step.get("tool_calls") or []]
     return AssistantMessage(content=[*parts, *calls])
@@ -265,7 +271,7 @@ def _observation_messages(step: Mapping[str, Any]) -> list[_Message]:
 def _apply_system_step(conversation: list[_Message], step: Mapping[str, Any]) -> list[_Message]:
     management = (step.get("extra") or {}).get("context_management")
     if not management:
-        message = _text(step.get("message"))
+        message = _step_text(step)
         return [*conversation, _user_message(message)] if message else conversation
     kept = [] if management.get("boundary") in _CONTEXT_RESET_BOUNDARIES else conversation
     summary = "\n".join(text for text in (_text(result.get("content")) for result in _results(step)) if text)
