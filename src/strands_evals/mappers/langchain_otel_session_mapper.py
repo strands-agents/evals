@@ -297,8 +297,8 @@ class LangChainOtelSessionMapper(SessionMapper):
     def _messages_from_gen_ai_attributes(self, attrs: dict) -> list[UserMessage | AssistantMessage]:
         """The conversation in gen_ai.input.messages / gen_ai.output.messages (instrumentation 0.55 and later).
 
-        Each message is {"role", "parts"}: text parts, tool_call parts (arguments already a dict, or left out), and,
-        for role "tool", tool_call_response parts with the response as a string.
+        Each message is {"role", "parts"}: text parts, tool_call parts, and, for role "tool", tool_call_response parts
+        with the response as a string.
         """
         messages: list[UserMessage | AssistantMessage] = []
         for key in ("gen_ai.input.messages", "gen_ai.output.messages"):
@@ -313,15 +313,19 @@ class LangChainOtelSessionMapper(SessionMapper):
                     if part.get("type") == "text" and part.get("content")
                 ]
                 if message.get("role") == "assistant":
-                    calls = [
-                        ToolCallContent(
-                            name=part.get("name", ""),
-                            arguments=part.get("arguments") or {},
-                            tool_call_id=part.get("id"),
+                    calls = []
+                    for part in parts:
+                        if part.get("type") != "tool_call":
+                            continue
+                        # Traceloop parses a JSON string but keeps one it can't parse as is, and leaves out none
+                        arguments = part.get("arguments")
+                        if arguments is None:
+                            arguments = {}
+                        elif not isinstance(arguments, dict):
+                            arguments = {"input": arguments}
+                        calls.append(
+                            ToolCallContent(name=part.get("name", ""), arguments=arguments, tool_call_id=part.get("id"))
                         )
-                        for part in parts
-                        if part.get("type") == "tool_call"
-                    ]
                     if texts or calls:
                         messages.append(AssistantMessage(content=[*texts, *calls]))
                 else:  # the user's messages, and tool results

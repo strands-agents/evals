@@ -2,10 +2,14 @@
 
 import json
 
+import pytest
+
 from strands_evals.mappers import LangChainOtelSessionMapper
 from strands_evals.types.trace import (
     AgentInvocationSpan,
+    AssistantMessage,
     InferenceSpan,
+    ToolCallContent,
     ToolConfig,
     ToolExecutionSpan,
 )
@@ -379,3 +383,28 @@ def test_tool_definitions_in_the_current_convention_reach_the_agent():
     assert agent.available_tools == [
         ToolConfig(name="lookup", description="Look up an order.", parameters=definitions[0]["parameters"])
     ]
+
+
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [({"id": "4"}, {"id": "4"}), ("not json", {"input": "not json"}), (["a"], {"input": ["a"]}), (None, {})],
+)
+def test_tool_call_arguments_that_arent_an_object_keep_the_model_call(arguments, expected):
+    # Traceloop parses JSON-string arguments but keeps a string it can't parse; it leaves the key out when None
+    call = {"type": "tool_call", "id": "t1", "name": "lookup"}
+    if arguments is not None:
+        call["arguments"] = arguments
+    span = make_span(
+        attributes={
+            "gen_ai.operation.name": "chat",
+            "gen_ai.input.messages": json.dumps([{"role": "user", "parts": [{"type": "text", "content": "Hi"}]}]),
+            "gen_ai.output.messages": json.dumps([{"role": "assistant", "parts": [call]}]),
+        }
+    )
+
+    session = LangChainOtelSessionMapper().map_to_session([span], "session-1")
+
+    (inference,) = [s for s in session.traces[0].spans if isinstance(s, InferenceSpan)]
+    assert inference.messages[-1] == AssistantMessage(
+        content=[ToolCallContent(name="lookup", arguments=expected, tool_call_id="t1")]
+    )
