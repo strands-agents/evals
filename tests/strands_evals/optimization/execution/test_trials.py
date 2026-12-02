@@ -159,7 +159,8 @@ async def test_should_keep_the_usage_a_task_reports_when_its_agent_runs_outside_
 
     records, _ = await runner.run("cand", remote, ["a"], runs=1, allowance=0)
 
-    assert records[0].usage == reported
+    assert records[0].usage.model_copy(update={"seconds": reported.seconds}) == reported
+    assert records[0].usage.seconds < reported.seconds
     assert records[0].evaluations["Fixed"].score == 0.8
 
 

@@ -39,7 +39,8 @@ class Usage(BaseModel):
     (sub-agents), judge spans excluded; every other agent in the attempt (a simulated user) is in
     `benchmark_usage`. On the `build_task` path, or when the factory built something other than a strands
     `Agent` or multi-agent system, every span in the attempt counts. A task whose dict has `usage` (a
-    `Usage`, for an agent that runs outside the process) gives the trial's usage instead of the spans.
+    `Usage`, for an agent that runs outside the process) gives the trial's usage instead of the spans,
+    except `seconds`, which stays the measured duration.
     The same type holds `judge_usage`, `benchmark_usage`, `Patch.usage`, and the run's cost by role and
     phase (`OptimizationResult.cost`).
 

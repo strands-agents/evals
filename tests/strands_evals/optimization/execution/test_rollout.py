@@ -454,7 +454,7 @@ REPORTED_USAGE = Usage(
 )
 
 
-async def test_should_record_the_returned_usage_when_a_task_reports_one(traces):
+async def test_should_record_the_returned_counts_when_a_task_reports_usage(traces):
     log = TrialLog()
 
     async def remote(case):
@@ -462,8 +462,21 @@ async def test_should_record_the_returned_usage_when_a_task_reports_one(traces):
 
     out = await _run(instrument(remote, log, traces), _case(), traces)
 
-    assert log.records()["case-1"].usage == REPORTED_USAGE
+    usage = log.records()["case-1"].usage
+    assert usage.model_copy(update={"seconds": REPORTED_USAGE.seconds}) == REPORTED_USAGE
     assert out["output"] == "done remotely"
+
+
+async def test_should_keep_the_measured_seconds_when_a_task_reports_usage(traces):
+    log = TrialLog()
+
+    async def remote(case):
+        await asyncio.sleep(0.05)
+        return {"output": "done remotely", "usage": REPORTED_USAGE}
+
+    await _run(instrument(remote, log, traces), _case(), traces)
+
+    assert 0.05 <= log.records()["case-1"].usage.seconds < REPORTED_USAGE.seconds
 
 
 async def test_should_record_the_returned_usage_instead_of_the_span_sum_when_the_task_also_runs_an_agent(traces):
@@ -476,7 +489,8 @@ async def test_should_record_the_returned_usage_instead_of_the_span_sum_when_the
 
     await _run(instrument(mixed, log, traces), _case(), traces)
 
-    assert log.records()["case-1"].usage == REPORTED_USAGE
+    usage = log.records()["case-1"].usage
+    assert usage.model_copy(update={"seconds": REPORTED_USAGE.seconds}) == REPORTED_USAGE
 
 
 async def test_should_stop_the_run_when_a_task_returns_usage_that_is_not_a_usage(traces):

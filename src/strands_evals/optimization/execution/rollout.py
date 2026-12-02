@@ -56,8 +56,8 @@ class TrialLogEntry:
         attempts: Every attempt, the last one included.
         trace_id: The trial's trace (its `execute_case` span), which groups its agent and judge spans;
             hex, as in a `Session` (`format(trace_id, "032x")`).
-        usage: The last attempt's usage: the `Usage` its task returned as `usage`, else
-            `TraceCapture.usage`, read when the attempt ended.
+        usage: The last attempt's usage: the `Usage` its task returned as `usage` with the measured
+            `seconds`, else `TraceCapture.usage`, read when the attempt ended.
         benchmark_usage: The last attempt's other agents' usage (`TraceCapture.benchmark_usage`), read
             when the attempt ended.
         previous_attempts: `(usage, benchmark_usage, status, error_type, error)` for each attempt
@@ -325,7 +325,12 @@ def instrument(task: TaskFn, log: TrialLog, traces: TraceCapture) -> TaskFn:
             mapping_error: Exception | None = None
             try:
                 try:
-                    usage = reported_usage if reported_usage is not None else traces.usage(trace_id, attempt_span_id)
+                    measured = traces.usage(trace_id, attempt_span_id)
+                    usage = (
+                        measured
+                        if reported_usage is None
+                        else reported_usage.model_copy(update={"seconds": measured.seconds})
+                    )
                     benchmark_usage = traces.benchmark_usage(trace_id, attempt_span_id)
                     if status is TrialStatus.COMPLETED:
                         try:
