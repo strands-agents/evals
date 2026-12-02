@@ -1,12 +1,15 @@
 """A temporary tunable factory over AGENT_FILE, written by the optimize skill; the agent file isn't changed."""
 
+import asyncio
 import copy
+import os
 import runpy
 import shutil
 import sys
 import tempfile
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -24,6 +27,7 @@ if str(Path(AGENT_FILE).parent) not in sys.path:  # so the agent file's own impo
     sys.path.insert(0, str(Path(AGENT_FILE).parent))
 _REAL = strands_harness.agent.create_harness
 _LOCK = threading.Lock()  # create_harness is swapped while the file runs
+_AGENT_PATH = os.path.realpath(AGENT_FILE)
 _RUN = ContextVar("tunable_agent_run", default=None)  # (agents built so far, changes) while the file runs
 _UNSET = {  # what the harness uses for a list argument the call leaves out
     "skills": True,
@@ -94,9 +98,11 @@ def _fresh(kwargs, folder):
 
 
 def _create_harness(**kwargs):
-    """create_harness while the file runs; the real one for any other call (ex. a subagent's child agent)."""
+    """create_harness for the calls the agent file makes itself while it runs; the real one for any other call (ex. a
+    subagent's child agent, or a module the file imports: it runs only on the first build, then it's cached, so
+    counting its calls would shift CALL between builds)."""
     run = _RUN.get()
-    if run is None:
+    if run is None or os.path.realpath(sys._getframe(1).f_code.co_filename) != _AGENT_PATH:
         return _REAL(**kwargs)
     built, changes = run
     if len(built) == CALL:
@@ -114,7 +120,21 @@ def _create_harness(**kwargs):
 
 
 def _build(changes):
-    """Run the agent file again with `changes` on its agent's create_harness call; return its `agent`."""
+    """Run the agent file again with `changes` on its agent's create_harness call; return its `agent`.
+
+    In a running event loop (a trial's rollout, the optimizer's check that a candidate builds) the file runs in a
+    thread of its own, so a file that calls `asyncio.run` itself (ex. to load an MCP client's tools) still works.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _run_file(changes)
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(_run_file, changes).result()
+
+
+def _run_file(changes):
+    """`_build`'s work, in the thread that runs the file."""
     built = []
     with _LOCK:
         token = _RUN.set((built, changes))
