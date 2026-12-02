@@ -45,6 +45,7 @@ from .constants import (
     LLM_TYPE_CHAT,
     SCOPE_LANGCHAIN_OTEL,
 )
+from .generic_gen_ai_session_mapper import GenericGenAISessionMapper
 from .session_mapper import SessionMapper
 from .utils import safe_json_parse
 
@@ -175,11 +176,11 @@ class LangChainOtelSessionMapper(SessionMapper):
         """Check if span is an LLM inference span.
 
         Detection:
-        1. Live instrumentation: llm.request.type == "chat"
+        1. Live instrumentation: llm.request.type == "chat", or gen_ai.operation.name == "chat" in newer versions
         2. ADOT body: role == "unknown" with raw string content (direct LLM I/O)
         """
         attrs = span.get("attributes", {})
-        if attrs.get(ATTR_LLM_REQUEST_TYPE) == LLM_TYPE_CHAT:
+        if LLM_TYPE_CHAT in (attrs.get(ATTR_LLM_REQUEST_TYPE), attrs.get("gen_ai.operation.name")):
             return True
 
         # ADOT fallback: records with role="unknown" and raw string content are LLM calls
@@ -286,6 +287,9 @@ class LangChainOtelSessionMapper(SessionMapper):
             if assistant_msg:
                 messages.append(assistant_msg)
 
+        if not messages:
+            # Newer instrumentation writes the whole conversation in gen_ai.input.messages / gen_ai.output.messages
+            messages = GenericGenAISessionMapper()._convert_message_list_from_event(attrs)
         if not messages:
             return None
 

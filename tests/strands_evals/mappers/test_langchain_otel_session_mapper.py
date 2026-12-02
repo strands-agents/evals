@@ -320,3 +320,32 @@ class TestSessionBuilding:
         assert "InferenceSpan" in span_types
         assert "ToolExecutionSpan" in span_types
         assert "AgentInvocationSpan" in span_types
+
+
+def test_a_model_call_in_the_current_convention_maps_its_whole_conversation():
+    # Newer instrumentation sets gen_ai.operation.name instead of llm.request.type, and writes the messages to
+    # gen_ai.input.messages / gen_ai.output.messages instead of gen_ai.prompt.* / gen_ai.completion.*
+    conversation = [
+        {"role": "user", "parts": [{"type": "text", "content": "Where is my order?"}]},
+        {"role": "assistant", "parts": [{"type": "tool_call", "id": "t1", "name": "lookup", "arguments": {"id": "4"}}]},
+        {"role": "tool", "parts": [{"type": "tool_call_response", "id": "t1", "response": "in transit"}]},
+    ]
+    answer = [{"role": "assistant", "parts": [{"type": "text", "content": "It is in transit."}]}]
+    span = make_span(
+        attributes={
+            "gen_ai.operation.name": "chat",
+            "gen_ai.input.messages": json.dumps(conversation),
+            "gen_ai.output.messages": json.dumps(answer),
+        }
+    )
+
+    session = LangChainOtelSessionMapper().map_to_session([span], "session-1")
+
+    (call,) = [s for s in session.traces[0].spans if isinstance(s, InferenceSpan)]
+    assert [(m.role.value, [type(c).__name__ for c in m.content]) for m in call.messages] == [
+        ("user", ["TextContent"]),
+        ("assistant", ["ToolCallContent"]),
+        ("user", ["ToolResultContent"]),
+        ("assistant", ["TextContent"]),
+    ]
+    assert call.messages[1].content[0].arguments == {"id": "4"}
