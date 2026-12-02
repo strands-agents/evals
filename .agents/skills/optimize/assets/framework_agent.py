@@ -47,7 +47,7 @@ async def run(agent, prompt):
     """Edit: run `agent` on one input and return its answer as text (SKILL.md step 1). Examples:
 
     OpenAI Agents SDK:  return (await import_module("agents").Runner.run(agent, prompt)).final_output
-    LangGraph:          return (await agent.ainvoke({"messages": [("user", prompt)]}))["messages"][-1].text
+    LangGraph:          return _text((await agent.ainvoke({"messages": [("user", prompt)]}))["messages"][-1].content)
     an async method:    return str(await agent.invoke_async(prompt))
     a sync method:      return str(await asyncio.to_thread(agent.run, prompt))
     """
@@ -207,6 +207,13 @@ if MARKERS:  # none when only `rollout` is used, with the user's own tunable fac
     @tunable(**MARKERS)
     def create_agent(**values):
         return _build({name: values[name] for name in KNOBS if values[name] != KNOBS[name][3]})
+
+
+def _text(content):
+    """A message's text: LangChain content is a string or a list of blocks (read the same on every langchain-core)."""
+    if isinstance(content, str):
+        return content
+    return "".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in content or [])
 
 
 async def rollout(agent_factory, case):

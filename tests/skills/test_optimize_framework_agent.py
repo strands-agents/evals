@@ -355,6 +355,18 @@ def test_what_trials_print_goes_to_stderr_and_stdout_keeps_only_the_summary(fram
     assert run.stderr.count("streamed answer") == 3
 
 
+def test_a_langchain_messages_text_is_read_from_its_content(framework):
+    # LangChain content is a string or a list of blocks; `.text` is a method before langchain-core 1.0, so `run`'s
+    # LangGraph example reads `.content` through `_text`.
+    module = _load(
+        _copy(*framework, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER)
+    )
+
+    assert module._text("Paris") == "Paris"
+    assert module._text([{"type": "text", "text": "Par"}, {"type": "tool_use", "id": "1"}, {"text": "is"}]) == "Paris"
+    assert module._text([]) == module._text(None) == ""
+
+
 def test_the_probe_reports_what_the_optimizer_reads(framework):
     copy = _copy(
         *framework, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER
