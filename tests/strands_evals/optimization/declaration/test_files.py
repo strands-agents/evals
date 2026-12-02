@@ -1312,7 +1312,7 @@ def test_an_empty_directory_is_a_library_with_no_skill(tmp_path):
 def test_a_skill_nested_deeper_is_one_of_its_folders_files(library):
     (library / "triage" / "nested").mkdir()
     (library / "triage" / "nested" / "SKILL.md").write_text("no frontmatter, never read\n")
-    assert set(json.loads(SkillLibrary(library, curate=True).default)) == {"billing", "triage"}
+    assert set(json.loads(_curated(library).param("skills").default)) == {"billing", "triage"}
 
 
 @pytest.mark.parametrize(
@@ -1379,7 +1379,7 @@ def test_a_proposed_library_is_checked_like_the_baseline(library, skills, match)
 
 @pytest.mark.parametrize("value", [3, "not json", "[]", '{"triage": 3}'])
 def test_a_value_that_isnt_an_object_of_texts_is_invalid(library, value):
-    with pytest.raises(ValueError, match="expected a"):
+    with pytest.raises(ValueError, match="expected (str|a JSON object)"):
         _curated(library).validate({"skills": value})
 
 
@@ -1491,3 +1491,18 @@ def test_names_one_folder_on_a_case_insensitive_file_system_are_rejected(library
 def test_a_name_some_file_system_refuses_is_rejected(library, name):
     with pytest.raises(ValueError, match="can't be a skill's folder name on every file system"):
         _with(_curated(library), **{name: skill_text(name, "d")})
+
+
+def test_checking_a_value_never_reads_the_disk(tmp_path, library):
+    space = _curated(library)
+    value = _with(space, refunds=skill_text("refunds", "d")).values
+    (library / "refunds").mkdir()  # a folder of that name appears after declaration
+    space.validate(value)  # still valid: the check reads the declaration only
+    (library / "notes").rename(library / "notes-moved")
+    with pytest.raises(ValueError, match="notes: .* already exists and isn't a skill"):
+        _with(space, notes=skill_text("notes", "d"))  # still taken: it was there at declaration
+
+
+def test_a_new_skill_cant_take_an_existing_entrys_name_in_another_case(library):
+    with pytest.raises(ValueError, match="Notes: .* already exists and isn't a skill"):
+        _with(_curated(library), Notes=skill_text("Notes", "d"))

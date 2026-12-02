@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..types.optimization import Value, Values
-from .declaration.space import Space
+from .declaration.space import TEXT_LIKE_KINDS, Space
 
 # A key a candidate doesn't have; None is a valid value, so absence needs its own marker.
 _ABSENT: Any = object()
@@ -153,25 +153,18 @@ def diff(space: Space, base: Candidate, other: Candidate, *, root: Path) -> str:
     """
     before_files, after_files = space._render_files(base.values), space._render_files(other.values)
     root = root.resolve()
-
-    def labels(path: Path) -> tuple[str, str]:
-        if path.is_relative_to(root):
-            relative = path.relative_to(root).as_posix()
-            return f"a/{relative}", f"b/{relative}"
-        return path.as_posix(), path.as_posix()
-
     hunks: list[str] = []
     for path in dict.fromkeys([*before_files, *after_files]):
-        hunks.extend(_unified(before_files.get(path, ""), after_files.get(path, ""), *labels(path)))
-    before_library, after_library = space._render_libraries(base.values), space._render_libraries(other.values)
-    for path in sorted({*before_library, *after_library}):
-        before, after = before_library.get(path), after_library.get(path)
-        if before == after:
-            continue
-        from_label, to_label = labels(path)
+        before, after = before_files.get(path), after_files.get(path)
+        if path.is_relative_to(root):
+            relative = path.relative_to(root).as_posix()
+            from_label, to_label = f"a/{relative}", f"b/{relative}"
+        else:
+            from_label = to_label = path.as_posix()
+        # A file on one side only is a curated library's skill that the other side lacks.
         from_label = "/dev/null" if before is None else from_label
         to_label = "/dev/null" if after is None else to_label
-        hunks.extend(_unified(before or "", after or "", from_label, to_label))  # a SKILL.md is never empty
+        hunks.extend(_unified(before or "", after or "", from_label, to_label))
     for info in space.params():
         if info.kind != "text" or info.source is not None:
             continue
@@ -197,7 +190,7 @@ def changed_values(space: Space, base: Candidate, other: Candidate) -> dict[str,
     """
     changed: dict[str, dict[str, Value]] = {}
     for info in space.params():
-        if info.kind in ("text", "skill_library"):
+        if info.kind in TEXT_LIKE_KINDS:
             continue
         before, after = base.values.get(info.key, _ABSENT), other.values.get(info.key, _ABSENT)
         if _same(before, after):

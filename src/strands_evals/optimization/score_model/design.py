@@ -27,7 +27,7 @@ import numpy as np
 
 from ...types.optimization import Value, Values
 from ..bayesbench import Encoder, FactorSpace
-from ..declaration.space import Space
+from ..declaration.space import TEXT_LIKE_KINDS, Space
 from .protocols import Fit
 
 # A level is keyed internally by its option's type and value, so options that print alike (`1` and `"1"`) and an
@@ -133,7 +133,7 @@ class _Design:
             # A one-option choice (a bare component()) can never change, so it isn't a factor.
             if (
                 key in in_texts
-                or info.kind in ("text", "skill_library")
+                or info.kind in TEXT_LIKE_KINDS
                 or (info.kind == "choice" and len(info.options or ()) < 2)
             ):
                 continue

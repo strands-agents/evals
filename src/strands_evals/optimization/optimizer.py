@@ -42,7 +42,7 @@ from ..types.optimization import (
     near,
 )
 from .candidate import Candidate, changed_keys
-from .declaration.space import Marker, Space
+from .declaration.space import TEXT_LIKE_KINDS, Marker, Space
 from .declaration.tunable import BuildContext, TunableFactory, _FactoryArgumentError
 from .end_phase import (
     PARETO_MIN_FINALISTS,
@@ -390,7 +390,7 @@ class Optimizer:
                 "name": info.name,
                 "kind": info.kind,
                 "default": text(info.default)  # type: ignore[arg-type]
-                if info.kind in ("text", "skill_library")
+                if info.kind in TEXT_LIKE_KINDS
                 else info.default,
                 "min_value": info.min_value,
                 "max_value": info.max_value,
@@ -1258,9 +1258,9 @@ class Optimizer:
         return FitData(
             space=self._space,
             text_blocks={
-                _block_name(block): [k for k in keys if self._space.param(k).kind in ("text", "skill_library")]
+                _block_name(block): [k for k in keys if self._space.param(k).kind in TEXT_LIKE_KINDS]
                 for block, keys in self._blocks
-                if any(self._space.param(k).kind in ("text", "skill_library") for k in keys)
+                if any(self._space.param(k).kind in TEXT_LIKE_KINDS for k in keys)
             },
             candidates={c: self._candidates[c].values for c in ids},
             cases=list(getattr(self._case_split, split)),
@@ -2015,7 +2015,7 @@ class Optimizer:
 
         def copy() -> Path | None:
             nonlocal copied
-            if not (space._files or space._libraries):
+            if not space._files:
                 return None
             if not copied:
                 with lock:  # one copy per candidate, however many trials read it first

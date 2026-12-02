@@ -28,6 +28,11 @@ from .markers import (
     _Marker,
 )
 
+# Names Windows reserves for devices, whatever the extension (`con.md` too).
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+
 
 class FileText(_Marker):
     """Text whose source of truth is a file; the baseline is the file's content.
@@ -377,26 +382,29 @@ class SkillLibrary(_Marker):
         if not isinstance(curate, bool):
             raise TypeError(f"SkillLibrary curate must be a bool, got {curate!r}")
         self.curate = curate
+        self._curated: _CuratedLibrary | None = None  # the whole library's value, with curate=True
         if curate:
             if only is not None:
                 raise TypeError(
                     "SkillLibrary: only= picks skills to tune one by one; curate=True tunes the whole library"
                 )
-            self._init_curated(path, size_cap, edit_instructions)
+            self.path = _existing_directory(path)
+            if _skill_file_in(self.path) is not None:
+                raise TypeError(
+                    f"SkillLibrary: {self.path} is a single skill; curate=True needs the directory that holds the "
+                    "skills"
+                )
+            self.size_cap = size_cap
+            self.edit_instructions = edit_instructions
+            self._members: dict[str, _SkillFile] = {}
+            self._curated = _CuratedLibrary(self.path, size_cap, edit_instructions)
             return
         if only is not None and not (isinstance(only, (list, tuple)) and all(isinstance(name, str) for name in only)):
             raise TypeError(f"SkillLibrary only must be a list or tuple of skill names, got {only!r}")
         if only is not None and not only:
             raise TypeError("SkillLibrary only names no skill; pass None to tune every skill")
         selected = None if only is None else set(only)
-        self.path = Path(path).expanduser().resolve()
-        if not self.path.is_dir():
-            where = (
-                ""
-                if Path(path).is_absolute()
-                else f" (looked for {self.path}, from the working directory {Path.cwd()})"
-            )
-            raise FileNotFoundError(f"SkillLibrary: {path} is not a directory{where}")
+        self.path = _existing_directory(path)
         self.size_cap = size_cap
         self.edit_instructions = edit_instructions
         root_file = _skill_file_in(self.path)
@@ -462,31 +470,27 @@ class SkillLibrary(_Marker):
                     "the runtime keeps only one, so give each a unique name"
                 )
 
-    def _init_curated(self, path: str | Path, size_cap: int | None, edit_instructions: str | None) -> None:
-        """`curate=True`: the library is one value, its skills' text; the declared directory is the baseline."""
-        self.path = Path(path).expanduser().resolve()
-        if not self.path.is_dir():
-            where = (
-                ""
-                if Path(path).is_absolute()
-                else f" (looked for {self.path}, from the working directory {Path.cwd()})"
-            )
-            raise FileNotFoundError(f"SkillLibrary: {path} is not a directory{where}")
-        if _skill_file_in(self.path) is not None:
-            raise TypeError(
-                f"SkillLibrary: {self.path} is a single skill; curate=True needs the directory that holds the skills"
-            )
+
+class _CuratedLibrary(_Marker):
+    """A `SkillLibrary(curate=True)`'s whole library as one value: its skills as JSON, folder name -> `SKILL.md`.
+
+    `Space` treats it as a file marker on the library's directory (`write`, `_canonical`, `_format_problem`),
+    plus `_files_of` for the diff, since the value spans several files.
+    """
+
+    def __init__(self, path: Path, size_cap: int | None, edit_instructions: str | None):
+        self.path = path  # the library's directory, which the candidate's copy holds
+        self.copied = path
         self.size_cap = size_cap
         self.edit_instructions = edit_instructions
-        self._members = {}
         # A baseline skill's folder name -> its SKILL.md's name on disk (SKILL.md or skill.md).
         self._skill_files: dict[str, str] = {}
         skills: dict[str, str] = {}
-        for child in sorted(self.path.iterdir()):
-            if not child.is_dir():
-                continue
-            skill_file = _skill_file_in(child)
+        others: set[str] = set()
+        for child in sorted(path.iterdir()):
+            skill_file = _skill_file_in(child) if child.is_dir() else None
             if skill_file is None:
+                others.add(_folded(child.name))
                 continue
             if child.is_symlink() or skill_file.is_symlink():
                 raise TypeError(
@@ -496,10 +500,13 @@ class SkillLibrary(_Marker):
             skills[child.name] = _read_text(skill_file, "SkillLibrary")
             self._skill_files[child.name] = skill_file.name
         self._baseline_skills = skills
+        # Every other entry's name, case and Unicode form ignored: a new skill can't take one, and checking
+        # a value never reads the disk.
+        self._other_entries = frozenset(others)
         self.default = _skills_json(skills)
         problems = self._problems(skills)
         if problems:
-            raise TypeError(f"SkillLibrary: {self.path}: " + "; ".join(problems))
+            raise TypeError(f"SkillLibrary: {path}: " + "; ".join(problems))
 
     def _parse(self, value: Any) -> dict[str, str]:
         """The skills a value holds, folder name -> `SKILL.md` text; raises `ValueError` for anything else."""
@@ -518,30 +525,31 @@ class SkillLibrary(_Marker):
         except ValueError:
             return value
 
+    def _format_problem(self, value: str) -> str | None:
+        """Every problem with the value's skills in one line, or None."""
+        try:
+            skills = self._parse(value)
+        except ValueError as error:
+            return str(error)
+        return "; ".join(self._problems(skills)) or None
+
     def _problems(self, skills: dict[str, str]) -> list[str]:
         """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none.
 
-        A folder name must work on every common file system: no path characters or characters Windows
-        refuses, no Windows device name (`con`, `nul`, ...), and no two names that differ only in case or
-        Unicode form (one folder on macOS and Windows) unless the baseline already has both.
+        Reads only the declaration, never the disk, so a value is valid or not for good.
         """
         problems: list[str] = []
         folded: dict[str, str] = {}  # a name, case and Unicode form ignored -> the first name with it
         for name, text in sorted(skills.items()):
-            if (
-                not name
-                or name.startswith(".")
-                or name.endswith((".", " "))
-                or any(c in '/\\<>:"|?*' or ord(c) < 32 for c in name)
-                or name.split(".")[0].upper() in _WINDOWS_DEVICES
-            ):
-                problems.append(f"{name!r} can't be a skill's folder name on every file system")
+            name_problem = _folder_name_problem(name)
+            if name_problem is not None:
+                problems.append(name_problem)
                 continue
-            same = folded.setdefault(unicodedata.normalize("NFC", name).casefold(), name)
+            same = folded.setdefault(_folded(name), name)
             if same != name and not (same in self._skill_files and name in self._skill_files):
                 problems.append(f"{name}: one folder with {same!r} on a case-insensitive file system")
                 continue
-            if name not in self._skill_files and os.path.lexists(self.path / name):
+            if name not in self._skill_files and _folded(name) in self._other_entries:
                 problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
                 continue
             cap = self._cap(name)
@@ -567,7 +575,7 @@ class SkillLibrary(_Marker):
         return max(10000, 3 * len(self._baseline_skills.get(name, "")))
 
     def write(self, value: str, target: Path) -> None:
-        """Make `target`, a copy of the library, hold `value`'s skills, and no other.
+        """Make `target`, the library's folder in a candidate's copy, hold `value`'s skills, and no other.
 
         Every skill folder of `target` the value leaves out is removed, one added to the directory after
         declaration included (a symlinked one is unlinked); each skill in the value gets its `SKILL.md`
@@ -576,7 +584,7 @@ class SkillLibrary(_Marker):
         already holds its text keeps the original's bytes.
         """
         skills = self._parse(value)
-        for child in sorted(target.iterdir()) if target.is_dir() else []:
+        for child in sorted(target.iterdir()):
             if child.name in skills or not child.is_dir() or _skill_file_in(child) is None:
                 continue
             if child.is_symlink():
@@ -591,7 +599,7 @@ class SkillLibrary(_Marker):
                 continue
             _write_text_atomically(file, text)
 
-    def _render(self, value: str) -> dict[str, str]:
+    def _files_of(self, value: str) -> dict[str, str]:
         """Each `SKILL.md` of `value`'s library: its path relative to the library -> its text."""
         return {f"{name}/{self._skill_files.get(name, 'SKILL.md')}": text for name, text in self._parse(value).items()}
 
@@ -670,10 +678,26 @@ def _skill_name(text: str) -> str:
     return Skill.from_content(text).name
 
 
-# Names Windows reserves for devices, whatever the extension (`con.md` too).
-_WINDOWS_DEVICES = frozenset(
-    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
-)
+def _folded(name: str) -> str:
+    """`name` with case and Unicode form ignored: names one folder on macOS and Windows fold alike."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _folder_name_problem(name: str) -> str | None:
+    """Why `name` can't be a skill's folder on every common file system, or None.
+
+    No hidden folder, no path or control characters or ones Windows refuses, no trailing dot or space,
+    and no Windows device name (`con`, `nul`, ...).
+    """
+    if (
+        not name
+        or name.startswith(".")
+        or name.endswith((".", " "))
+        or any(c in '/\\<>:"|?*' or ord(c) < 32 for c in name)
+        or name.split(".")[0].upper() in _WINDOWS_DEVICES
+    ):
+        return f"{name!r} can't be a skill's folder name on every file system"
+    return None
 
 
 def _skills_json(skills: dict[str, str]) -> str:
@@ -723,6 +747,15 @@ def _ignore_containing(destinations: tuple[Path, ...]) -> Any:
         return skipped
 
     return ignore
+
+
+def _existing_directory(path: str | Path) -> Path:
+    """`path` as an absolute, resolved path; raises `FileNotFoundError` unless it is a directory."""
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_dir():
+        where = "" if Path(path).is_absolute() else f" (looked for {resolved}, from the working directory {Path.cwd()})"
+        raise FileNotFoundError(f"SkillLibrary: {path} is not a directory{where}")
+    return resolved
 
 
 def _existing_file(path: str | Path, marker: str) -> Path:

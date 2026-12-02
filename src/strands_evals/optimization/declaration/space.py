@@ -22,6 +22,7 @@ from .files import (
     FileText,
     JsonField,
     SkillLibrary,
+    _CuratedLibrary,
     _folder_in_copy,
     _ignore_containing,
     _location_in_copy,
@@ -48,6 +49,10 @@ Marker: TypeAlias = (
 )
 
 ParamKind = Literal["int", "float", "one_of", "choice", "text", "skill_library"]
+# Kinds whose value is text a proposer rewrites: the score model's "rewritten" factor, the diff, run.json's hashes.
+TEXT_LIKE_KINDS: frozenset[ParamKind] = frozenset({"text", "skill_library"})
+# A file-backed key's marker: one file's text, or a curated library's directory.
+_FileMarker: TypeAlias = FileText | JsonField | _SkillFile | _CuratedLibrary
 
 
 @dataclass(frozen=True)
@@ -73,8 +78,11 @@ class ParamInfo:
     `component()` takes no nested markers. Text keys can't sit under a `choice()`, so theirs is
     always None.
 
-    `min_value` / `max_value` are the inclusive bounds of an `Int` / `Float`. Fields after `default`
-    default to None (`log` to False), so each kind sets only its own.
+    `min_value` / `max_value` are the inclusive bounds of an `Int` / `Float`. `size_cap` is a text
+    value's limit in characters; for a curated `SkillLibrary` (kind `"skill_library"`) it is only the
+    explicit one, applied to each `SKILL.md`, since each skill's default limit depends on its own
+    baseline (`max(10000, 3 * len(baseline))`). Fields after `default` default to None (`log` to False),
+    so each kind sets only its own.
     """
 
     key: str
@@ -116,8 +124,7 @@ class Space:
             raise TypeError("nothing to optimize: declare at least one marker")
         self._markers: dict[str, Marker] = {}
         self._params: dict[str, ParamInfo] = {}
-        self._files: dict[str, FileText | JsonField | _SkillFile] = {}  # file-backed key -> its marker
-        self._libraries: dict[str, SkillLibrary] = {}  # a curated library's key -> its marker
+        self._files: dict[str, _FileMarker] = {}  # file-backed key -> its marker
         for name, marker in markers.items():
             if not isinstance(name, str) or not name or "." in name or "/" in name:
                 raise TypeError(f"declared name {name!r} must be a non-empty string without '.' or '/'")
@@ -126,11 +133,11 @@ class Space:
             if not isinstance(marker, Marker):
                 raise TypeError(f"{name}: {type(marker).__name__} is not a marker")
             self._markers[name] = marker
-            files: dict[str, FileText | JsonField | _SkillFile]
-            if isinstance(marker, SkillLibrary):
+            files: dict[str, _FileMarker]
+            if isinstance(marker, SkillLibrary) and marker._curated is not None:
+                files = {name: marker._curated}
+            elif isinstance(marker, SkillLibrary):
                 files = {f"{name}/{relative}": member for relative, member in marker._members.items()}
-                if marker.curate:
-                    self._libraries[name] = marker
             else:
                 files = {name: marker} if isinstance(marker, (FileText, JsonField)) else {}
             for info in _flatten(name, marker):
@@ -141,12 +148,18 @@ class Space:
                 if problem is not None:
                     raise TypeError(f"invalid default: {problem}")
                 self._params[info.key] = info
-        for key, library in self._libraries.items():
-            inside = [k for k, m in self._files.items() if m.path.is_relative_to(library.path)]
-            inside += [
+        for key, library in self._files.items():
+            if not isinstance(library, _CuratedLibrary):
+                continue
+            inside = [
                 k
-                for k, other in self._libraries.items()
-                if k != key and (other.path.is_relative_to(library.path) or library.path.is_relative_to(other.path))
+                for k, m in self._files.items()
+                if k != key
+                and (
+                    m.path.is_relative_to(library.path)
+                    or isinstance(m, _CuratedLibrary)
+                    and library.path.is_relative_to(m.path)
+                )
             ]
             if inside:
                 raise TypeError(
@@ -156,13 +169,11 @@ class Space:
         # Folders a candidate's copy holds (a SkillLibrary's whole directory); fixed by the declaration,
         # so every copy has one layout.
         self._copy_folders = _outer_folders(
-            [
-                *(m.copied if isinstance(m, _SkillFile) else m.path.parent for m in self._files.values()),
-                *(library.path for library in self._libraries.values()),
-            ]
+            m.copied if isinstance(m, (_SkillFile, _CuratedLibrary)) else m.path.parent for m in self._files.values()
         )
-        self._copies_files = bool(self._libraries) or any(
-            isinstance(m, _SkillFile) or (isinstance(m, FileText) and m.as_path) for m in self._files.values()
+        self._copies_files = any(
+            isinstance(m, (_SkillFile, _CuratedLibrary)) or (isinstance(m, FileText) and m.as_path)
+            for m in self._files.values()
         )
 
     def params(self) -> list[ParamInfo]:
@@ -225,8 +236,6 @@ class Space:
                 value = values[key]
                 if key in self._files:
                     value = self._files[key]._canonical(value)
-                elif key in self._libraries:
-                    value = self._libraries[key]._canonical(value)
             else:
                 filled = fill(key) if fill is not None else None
                 value = info.default if filled is None else filled[0]
@@ -339,10 +348,6 @@ class Space:
             _make_folders_writable(building)  # a read-only source folder would block the writes below
             for folder in self._copy_folders:
                 _relink(building, folder, self._copy_folders)
-            for library_key, library in self._libraries.items():
-                library.write(
-                    cast(str, values[library_key]), building / _location_in_copy(self._copy_folders, library.path)
-                )
             for info in self._params.values():
                 if info.key not in self._files or not self.is_active(info.key, values):
                     continue
@@ -367,7 +372,7 @@ class Space:
 
     def _copy_key(self, values: Values) -> str:
         """sha256 of the canonical JSON of the active file-backed values: what a copy holds."""
-        held = {k: values[k] for k in [*self._files, *self._libraries] if k in values and self.is_active(k, values)}
+        held = {k: values[k] for k in self._files if k in values and self.is_active(k, values)}
         canonical = json.dumps(held, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -401,7 +406,8 @@ class Space:
         """Each file-backed file's whole text under `values`, in memory, in declaration order.
 
         Every key on a file is rendered, changed or not, so two candidates' texts of one JSON file are
-        formatted alike and differ only where their values do.
+        formatted alike and differ only where their values do. A curated `SkillLibrary` gives each of its
+        value's `SKILL.md` files, so a skill one candidate has and the other lacks is a file on one side only.
         """
         texts: dict[Path, str] = {}
         for info in self._params.values():
@@ -409,18 +415,13 @@ class Space:
                 continue
             marker, value = self._files[info.key], values[info.key]
             path = cast(FileSource, info.source).path
+            if isinstance(marker, _CuratedLibrary):
+                texts.update({path / relative: text for relative, text in marker._files_of(str(value)).items()})
+                continue
             text = texts.get(path, marker._original())
             texts[path] = (
                 marker._render(value, text) if isinstance(marker, JsonField) else marker._render(str(value), text)
             )
-        return texts
-
-    def _render_libraries(self, values: Values) -> dict[Path, str]:
-        """Each curated library's `SKILL.md` files under `values`: path in the declared directory -> text."""
-        texts: dict[Path, str] = {}
-        for key, library in self._libraries.items():
-            for relative, text in library._render(cast(str, values[key])).items():
-                texts[library.path / relative] = text
         return texts
 
     def _problem(self, info: ParamInfo, value: Any) -> str | None:
@@ -429,13 +430,6 @@ class Space:
         A file-backed value is checked as `complete` stores it, so a value that passes here also
         passes once completed (e.g. compact JSON that the stored 2-space indent puts over `size_cap`).
         """
-        if info.kind == "skill_library":
-            library = self._libraries[info.key]
-            try:
-                problems = library._problems(library._parse(library._canonical(value)))
-            except ValueError as error:
-                problems = [str(error)]
-            return f"{info.key}: {'; '.join(problems)}" if problems else None
         if info.key in self._files:
             value = self._files[info.key]._canonical(value)
         problem = _check_value(info, value)
@@ -491,13 +485,13 @@ def _flatten(name: str, marker: Marker) -> list[ParamInfo]:
         if marker._typed is not None:
             return [_number(name, name, marker._typed, None, source)]
         return [_text(name, name, cast(str, marker.default), marker.size_cap, marker.edit_instructions, source)]
-    if isinstance(marker, SkillLibrary) and marker.curate:
+    if isinstance(marker, SkillLibrary) and marker._curated is not None:
         return [
             ParamInfo(
                 name,
                 name,
                 "skill_library",
-                marker.default,
+                marker._curated.default,
                 size_cap=marker.size_cap,
                 edit_instructions=marker.edit_instructions,
                 source=FileSource(marker.path, None, True),
@@ -560,14 +554,16 @@ def _text(
 
 def _check_no_overlap(
     key: str,
-    marker: FileText | JsonField | _SkillFile,
-    declared: Mapping[str, FileText | JsonField | _SkillFile],
+    marker: _FileMarker,
+    declared: Mapping[str, _FileMarker],
 ) -> None:
     """Raise `TypeError` if `marker` edits text another declared file marker edits too."""
     # Every marker's path is already resolved (FileText and JsonField resolve theirs, and a skill's file and
     # folder are never symlinks), but a case-insensitive file system keeps the casing it was given, so paths
     # that differ are compared as files too.
     for other_key, other in declared.items():
+        if isinstance(marker, _CuratedLibrary) or isinstance(other, _CuratedLibrary):
+            continue  # a curated library's directory is checked by `Space.__init__`, after every marker
         if other.path != marker.path and not os.path.samefile(other.path, marker.path):
             continue
         if isinstance(marker, JsonField) and isinstance(other, JsonField):
@@ -597,7 +593,7 @@ def _check_value(info: ParamInfo, value: Any) -> str | None:
         return None
     if not isinstance(value, str):
         return f"{key}: expected str, got {type(value).__name__}"
-    if info.size_cap is not None and len(value) > info.size_cap:
+    if info.size_cap is not None and info.kind == "text" and len(value) > info.size_cap:  # a library caps each skill
         return f"{key}: {len(value)} characters, over the size_cap of {info.size_cap}"
     try:
         value.encode("utf-8")
