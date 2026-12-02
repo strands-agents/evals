@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import unicodedata
 import uuid
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -301,7 +302,7 @@ class JsonField(_Marker):
 
 
 class SkillLibrary(_Marker):
-    """A directory of skills; each skill's `SKILL.md` text is editable.
+    """A directory of skills, tuned one `SKILL.md` at a time or, with `curate=True`, as a whole.
 
     The first argument is the path of the folder the agent loads its skills from, the same path
     passed to `AgentSkills`; the declared name (`skills=` below) is the factory's parameter:
@@ -314,34 +315,26 @@ class SkillLibrary(_Marker):
         def create_agent(skills: Path) -> Agent:
             return Agent(plugins=[AgentSkills(skills=skills)])  # the candidate's copy of skills/
 
-    The skills are found as the Strands skills runtime finds them: the directory itself when it holds
-    a `SKILL.md` (or `skill.md`), else each subdirectory that does. Each `SKILL.md` is one text value,
-    keyed `<declared name>/<path relative to the library>`, e.g. `skills/triage/SKILL.md`. Other files
-    (references, scripts) are copied with the library but not edited; a `FileText` or `JsonField` may
-    declare one of them.
+    Skills follow the open Agent Skills format (agentskills.io), so any agent that loads skill folders
+    can use the copy: each skill is a folder holding a `SKILL.md` (or `skill.md`) that opens with YAML
+    frontmatter (between `---` lines) holding a non-empty `name` and `description`, parsed as the
+    Strands skills runtime parses it. Other files (references, scripts) are copied with the library
+    but never edited. The factory receives the path of this directory in the candidate's copy (the
+    original directory in the plain call); the copy keeps the directory's name, which the runtime
+    checks against a skill's `name`.
 
-    To tune only some skills of a library, name them: `SkillLibrary("skills", only=("triage",))`
-    tunes `skills/triage/SKILL.md` and copies the other skills as they are, never edited, so the
-    factory loads the library from the same path as without `only`.
+    By default each `SKILL.md` is one text value, keyed `<declared name>/<path relative to the
+    library>`, e.g. `skills/triage/SKILL.md`. The skills are the directory itself when it holds a
+    `SKILL.md`, else each subdirectory that does, and a proposed text must keep the baseline's `name`,
+    so the skill keeps its identity. To tune only some skills, name them:
+    `SkillLibrary("skills", only=("triage",))` tunes `skills/triage/SKILL.md` and copies the others
+    unedited. A `FileText` or `JsonField` may declare one of the other files.
 
-    A `SKILL.md` must open with a YAML frontmatter block (between `---` lines) holding a non-empty
-    `name` and `description`, parsed as the Strands skills runtime parses it, and a proposed text
-    must keep the baseline's `name`, so the skill keeps its identity. The factory receives the path of
-    this directory in the candidate's copy (the original directory in the plain call); the copy keeps
-    the directory's name, which the runtime checks against a skill's `name`.
-
-    With `curate=True` the whole library is one value instead, keyed by the declared name, so a
-    proposal can also add skills and remove them. The value is the library's skills as a JSON object
-    (sorted keys), each skill's folder name -> its `SKILL.md` text, e.g.
-    `{"billing": "---\\nname: billing\\n...", "triage": "---\\nname: triage\\n..."}`; the baseline holds
-    the declared directory's skills. A skill is a direct subdirectory holding a `SKILL.md` (or
-    `skill.md`); a folder nested deeper is one of its files, copied and never edited. Each text needs
-    frontmatter, parsed as the Strands skills runtime parses it, with a `description` and a `name`
-    equal to the skill's folder name, and at most `size_cap` characters (by default `max(10000, 3 *
-    len(baseline))` per skill, 10000 for a new one). A candidate's copy is the declared directory with the value
-    applied: a skill the value leaves out loses its folder, a revised skill keeps the baseline's other
-    files (references, scripts), and a new skill is a new folder holding only its `SKILL.md`. The
-    directory may hold no skill yet. The factory receives the path of the copy, as above.
+    With `curate=True` the whole library is one value instead, so a proposal can also add and remove
+    skills: a JSON object mapping each skill's folder name to its `SKILL.md` text. The skills are the
+    subdirectories holding a `SKILL.md`, each `name` must equal its folder's name, and each text is
+    capped by `size_cap` (default `max(10000, 3 * len(baseline))`). The copy applies the value: a skill
+    left out is removed, a revised skill keeps its other files, and a new skill holds only its `SKILL.md`.
     """
 
     def __init__(
@@ -526,11 +519,27 @@ class SkillLibrary(_Marker):
             return value
 
     def _problems(self, skills: dict[str, str]) -> list[str]:
-        """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none."""
+        """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none.
+
+        A folder name must work on every common file system: no path characters or characters Windows
+        refuses, no Windows device name (`con`, `nul`, ...), and no two names that differ only in case or
+        Unicode form (one folder on macOS and Windows) unless the baseline already has both.
+        """
         problems: list[str] = []
+        folded: dict[str, str] = {}  # a name, case and Unicode form ignored -> the first name with it
         for name, text in sorted(skills.items()):
-            if not name or name in (".", "..") or name.startswith(".") or any(c in name for c in "/\\\0"):
-                problems.append(f"{name!r} can't be a skill's folder name")
+            if (
+                not name
+                or name.startswith(".")
+                or name.endswith((".", " "))
+                or any(c in '/\\<>:"|?*' or ord(c) < 32 for c in name)
+                or name.split(".")[0].upper() in _WINDOWS_DEVICES
+            ):
+                problems.append(f"{name!r} can't be a skill's folder name on every file system")
+                continue
+            same = folded.setdefault(unicodedata.normalize("NFC", name).casefold(), name)
+            if same != name and not (same in self._skill_files and name in self._skill_files):
+                problems.append(f"{name}: one folder with {same!r} on a case-insensitive file system")
                 continue
             if name not in self._skill_files and os.path.lexists(self.path / name):
                 problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
@@ -558,17 +567,25 @@ class SkillLibrary(_Marker):
         return max(10000, 3 * len(self._baseline_skills.get(name, "")))
 
     def write(self, value: str, target: Path) -> None:
-        """Make `target`, a copy of the library, hold `value`'s skills.
+        """Make `target`, a copy of the library, hold `value`'s skills, and no other.
 
-        A baseline skill the value leaves out loses its folder; each skill in it gets its `SKILL.md`
-        written, a new one in a new folder, and a revised one keeps the baseline's other files. A
-        `SKILL.md` that already holds its text keeps the original's bytes.
+        Every skill folder of `target` the value leaves out is removed, one added to the directory after
+        declaration included (a symlinked one is unlinked); each skill in the value gets its `SKILL.md`
+        written, a new one in a new folder, a revised one keeping its other files. A folder that became a
+        symlink after declaration is replaced, so nothing is written through it. A `SKILL.md` that
+        already holds its text keeps the original's bytes.
         """
         skills = self._parse(value)
-        for name in self._skill_files:
-            if name not in skills:
-                shutil.rmtree(target / name)
+        for child in sorted(target.iterdir()) if target.is_dir() else []:
+            if child.name in skills or not child.is_dir() or _skill_file_in(child) is None:
+                continue
+            if child.is_symlink():
+                child.unlink()
+            else:
+                shutil.rmtree(child)
         for name, text in skills.items():
+            if (target / name).is_symlink():
+                (target / name).unlink()
             file = target / name / self._skill_files.get(name, "SKILL.md")
             if file.is_file() and file.read_bytes() == text.encode("utf-8"):
                 continue
@@ -651,6 +668,12 @@ def _skill_name(text: str) -> str:
     no `name` or `description`.
     """
     return Skill.from_content(text).name
+
+
+# Names Windows reserves for devices, whatever the extension (`con.md` too).
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
 
 
 def _skills_json(skills: dict[str, str]) -> str:

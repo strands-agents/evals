@@ -2,6 +2,7 @@ import asyncio
 import gc
 import json
 import os
+import shutil
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1449,3 +1450,44 @@ def test_an_explicit_size_cap_applies_to_every_curated_skill(library):
     space = _curated(library, size_cap=200)
     with pytest.raises(ValueError, match="over the size_cap of 200"):
         _with(space, refunds=skill_text("refunds", "d", "x" * 200))
+
+
+def test_a_baseline_skill_removed_on_disk_after_declaration_doesnt_break_the_copy(tmp_path, library):
+    space = _curated(library)
+    shutil.rmtree(library / "billing")
+    copy = _in_copy(space, _with(space, billing=None).values, tmp_path / "copy", library)
+    assert sorted(p.name for p in copy.iterdir()) == ["README.md", "notes", "triage"]
+
+
+def test_a_skill_added_on_disk_after_declaration_is_in_no_copy(tmp_path, library):
+    space = _curated(library)
+    _write_skill(library, "late")
+    _write_skill(tmp_path / "shared", "linked")
+    (library / "linked").symlink_to(tmp_path / "shared" / "linked", target_is_directory=True)
+    copy = _in_copy(space, Candidate.baseline(space).values, tmp_path / "copy", library)
+    assert sorted(p.name for p in copy.iterdir()) == ["README.md", "billing", "notes", "triage"]
+    assert (tmp_path / "shared" / "linked" / "SKILL.md").exists()  # unlinked in the copy, never removed
+
+
+def test_a_skill_folder_turned_into_a_symlink_after_declaration_is_never_written_through(tmp_path, library):
+    space = _curated(library)
+    outside = tmp_path / "outside"
+    shutil.move(library / "triage", outside)
+    (library / "triage").symlink_to(outside, target_is_directory=True)
+    revised = skill_text("triage", "Sort incoming tickets.", "New.\n")
+    copy = _in_copy(space, _with(space, triage=revised).values, tmp_path / "copy", library)
+    assert (copy / "triage" / "SKILL.md").read_text() == revised and not (copy / "triage").is_symlink()
+    assert (outside / "SKILL.md").read_text() == skill_text("triage", "Sort incoming tickets.")
+
+
+@pytest.mark.parametrize(("first", "second"), [("Refunds", "refunds"), ("caf\u00e9", "cafe\u0301")])
+def test_names_one_folder_on_a_case_insensitive_file_system_are_rejected(library, first, second):
+    space = _curated(library)
+    with pytest.raises(ValueError, match="one folder with .* on a case-insensitive file system"):
+        _with(space, **{first: skill_text(first, "d"), second: skill_text(second, "d")})
+
+
+@pytest.mark.parametrize("name", ["con", "NUL", "com1", "lpt9.md", "trailing.", "trailing ", "a:b", "tab\there"])
+def test_a_name_some_file_system_refuses_is_rejected(library, name):
+    with pytest.raises(ValueError, match="can't be a skill's folder name on every file system"):
+        _with(_curated(library), **{name: skill_text(name, "d")})
