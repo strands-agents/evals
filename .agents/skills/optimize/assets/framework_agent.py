@@ -1,11 +1,7 @@
-"""A temporary tunable factory and rollout over AGENT_FILE, written by the optimize skill.
+"""A temporary tunable factory and rollout over AGENT_FILE, written by the optimize skill; the agent file isn't changed.
 
-AGENT_FILE builds its agent with another framework than strands-harness; the file isn't changed. Each candidate runs the agent file again, with each tuned argument changed in the call that passes it, so every trial
-gets a fresh agent. The optimizer reads tokens and model calls from the OpenTelemetry spans the framework emits, itself
-or through the instrumentors in INSTRUMENTORS.
-
-`python framework_agent.py "<input>"` runs the agent once on that input and prints, as JSON, what the optimizer would
-read from its spans (the skill's probe, SKILL.md step 2).
+AGENT_FILE builds its agent with a call other than strands-harness's `create_harness` (a plain Strands `Agent` too).
+`python framework_agent.py "<input>"` runs it once and prints what the optimizer would read from its spans (the probe).
 """
 
 import asyncio
@@ -32,24 +28,16 @@ from strands_evals.optimization import Float, InfrastructureError, Int, OneOf, T
 from strands_evals.optimization.execution.traces import _session, _usage
 from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
 
-# Edit: the agent file (SKILL.md step 1).
+# Edit: the agent file, its instrumentors, its setup, and its knobs (SKILL.md steps 1 and 2). The OpenAI Agents SDK's
+# values are the example.
 AGENT_FILE = "/absolute/path/agent.py"
-# Edit: the OpenTelemetry instrumentors to turn on, as "module:Class" (SKILL.md step 1); [] when the framework emits
-# GenAI spans itself.
-INSTRUMENTORS = ["opentelemetry.instrumentation.openai_agents:OpenAIAgentsInstrumentor"]
-# Edit: anything the framework needs once before its agent runs (SKILL.md step 1); nothing when it needs nothing. For
-# the OpenAI Agents SDK, the line below keeps its tracing on for the instrumentor without exporting traces to OpenAI.
-import_module("agents").set_trace_processors([])
-# Edit: one entry per knob (SKILL.md step 2, Build): the callable the file calls, as "module:name" from the file's own
-# import (ex. `from agents import Agent` is "agents:Agent"), which of its calls (from 0, in the order Python makes them:
-# a call inside another call's arguments comes first), the argument the knob changes, and that argument's current value
-# in that call. Every build checks that call still passes that value, so a wrong entry stops the probe.
-KNOBS = {
+INSTRUMENTORS = ["opentelemetry.instrumentation.openai_agents:OpenAIAgentsInstrumentor"]  # [] when none is needed
+import_module("agents").set_trace_processors([])  # setup the framework needs once; remove when it needs none
+KNOBS = {  # knob: (callable as the file imports it, which of its calls from 0, argument, its current value)
     "instructions": ("agents:Agent", 0, "instructions", "You answer questions."),
     "max_tokens": ("agents:ModelSettings", 0, "max_tokens", 1024),
 }
-# Edit: one marker per knob of KNOBS, by the same name (SKILL.md step 2, Build).
-MARKERS = {
+MARKERS = {  # one per knob of KNOBS, by name
     "instructions": TextValue(default=KNOBS["instructions"][3]),
     "max_tokens": Int(256, 4096, default=KNOBS["max_tokens"][3]),
 }
@@ -229,13 +217,37 @@ def _text(content):
 
 async def rollout(agent_factory, case):
     """Run one case with a fresh agent and return its answer; a model service's transient failure is re-run."""
+    _printing_to_stderr(+1)
     try:
         output = await run(agent_factory(), case.input)
     except Exception as err:
         if _transient(err):
             raise InfrastructureError(f"{type(err).__name__}: {err}") from err
         raise
+    finally:
+        _printing_to_stderr(-1)
     return {"output": str(output)}
+
+
+_PRINTING = {"trials": 0, "stdout": None}  # trials running, and the stdout put aside while any is
+_PRINTING_LOCK = threading.Lock()
+
+
+def _printing_to_stderr(change):
+    """Send what the process prints to stderr while any trial runs, so stdout holds only the optimizer's summary.
+
+    A framework may print each answer (ex. a Strands `Agent`'s default callback handler) or log to stdout (ex.
+    LiteLLM). The descriptor itself is moved, so a logging handler holding stdout is covered too.
+    """
+    with _PRINTING_LOCK:
+        sys.stdout.flush()
+        _PRINTING["trials"] += change
+        if change > 0 and _PRINTING["trials"] == 1:
+            _PRINTING["stdout"] = os.dup(1)
+            os.dup2(2, 1)
+        elif change < 0 and _PRINTING["trials"] == 0:
+            os.dup2(_PRINTING["stdout"], 1)
+            os.close(_PRINTING["stdout"])
 
 
 def _transient(err):

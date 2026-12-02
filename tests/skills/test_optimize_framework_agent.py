@@ -106,8 +106,8 @@ def _copy(folder, name, agent_code, knobs, markers, run="str(await agent.invoke_
     agent_file.write_text(agent_code.replace("FW", name))
     source = ASSET.read_text()
     source = source.replace('AGENT_FILE = "/absolute/path/agent.py"', f"AGENT_FILE = {str(agent_file)!r}")
-    source = re.sub(r"^INSTRUMENTORS = \[.*\]$", "INSTRUMENTORS = []", source, flags=re.M)
-    source = source.replace('import_module("agents").set_trace_processors([])\n', "")
+    source = re.sub(r"^INSTRUMENTORS = \[.*$", "INSTRUMENTORS = []", source, flags=re.M)
+    source = re.sub(r'^import_module\("agents"\)\.set_trace_processors\(\[\]\).*\n', "", source, flags=re.M)
     source = re.sub(r"^KNOBS = \{.*?^\}", f"KNOBS = {knobs.replace('FW', name)}", source, flags=re.M | re.S)
     source = re.sub(r"^MARKERS = \{.*?^\}", f"MARKERS = {markers}", source, flags=re.M | re.S)
     source = source.replace(
@@ -325,6 +325,34 @@ def test_a_tuned_class_works_in_a_union_and_as_a_pydantic_field(framework):
     module = _load(_copy(*framework, agent_code, knobs, '{"temperature": Float(0.0, 1.0, default=0.5)}'))
 
     assert module.create_agent.bind({"temperature": 0.9})().temperature == 0.9
+
+
+def test_what_trials_print_goes_to_stderr_and_stdout_keeps_only_the_summary(framework):
+    # A framework may print each answer while trials run (ex. a Strands Agent's default callback handler); the summary
+    # the optimizer prints on stdout afterwards must come alone.
+    copy = _copy(
+        *framework,
+        'from FW import Agent\nagent = Agent("s", "Be brief.")\n',
+        INSTRUCTIONS,
+        INSTRUCTIONS_MARKER,
+        run='print("streamed answer", flush=True) or str(await agent.invoke_async(prompt))',
+    )
+    script = (
+        "import asyncio, importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('fa', {str(copy)!r})\n"
+        "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+        "from strands_evals import Case\n"
+        "async def main():\n"
+        "    cases = [Case(name=str(i), input='hi') for i in range(3)]\n"
+        "    await asyncio.gather(*(module.rollout(module.create_agent, case) for case in cases))\n"
+        "asyncio.run(main())\n"
+        "print('SUMMARY')\n"
+    )
+
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+
+    assert run.stdout == "SUMMARY\n"
+    assert run.stderr.count("streamed answer") == 3
 
 
 def test_the_probe_reports_what_the_optimizer_reads(framework):
