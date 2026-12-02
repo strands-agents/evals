@@ -563,10 +563,10 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
 
     Spans of an instrumentation scope with a mapper of its own (`_MAPPED_SCOPES`: LangChain, the OpenAI Agents SDK,
     ADK, OpenInference) are mapped by it, one scope at a time and each with its own first session id, so a trial
-    mixing frameworks keeps every agent, all in the order they finished. A scope whose spans can't be converted, or
-    whose mapper raises, is logged and its spans left out. The other spans go through `StrandsInMemorySessionMapper`,
-    its convention read from the first span with `gen_ai.operation.name`, since a span the rollout opened itself may
-    finish first.
+    mixing frameworks keeps every agent. A mapper's spans keep the order it gives them; merged from several, the
+    spans are put in the order they finished. A scope whose spans can't be converted, or whose mapper raises, is
+    logged and its spans left out. The other spans go through `StrandsInMemorySessionMapper`, its convention read
+    from the first span with `gen_ai.operation.name`, since a span the rollout opened itself may finish first.
 
     With `candidate` (from `_candidate_spans`), each span's `metadata[CANDIDATE_SPAN_KEY]` says whether it is in it.
     """
@@ -584,6 +584,7 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
         strands_span = next((span for span in others if "gen_ai.operation.name" in (span.attributes or {})), others[0])
         mapper._convention_version = mapper._detect_convention_version(strands_span)
         trace = mapper._convert_trace(trace_id, others, session_id)
+    sources = 1 if trace.spans else 0  # how many mappers' spans the trace holds
     for scope, group in by_scope.items():
         try:
             dicts = readable_spans_to_dicts(group)
@@ -596,8 +597,10 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
                 err,
             )
             continue
-        trace.spans.extend(mapped_span for mapped_trace in scoped.traces for mapped_span in mapped_trace.spans)
-    if by_scope:  # back in the order the spans finished, which each mapper keeps within its own spans
+        mapped_spans = [mapped_span for mapped_trace in scoped.traces for mapped_span in mapped_trace.spans]
+        sources += bool(mapped_spans)
+        trace.spans.extend(mapped_spans)
+    if sources > 1:  # merged: one order for all, the order the spans finished, as the Strands path's
         trace.spans.sort(key=lambda mapped_span: _to_aware_utc(mapped_span.span_info.end_time))
     if candidate is not None:
         for span_ in trace.spans:

@@ -11,8 +11,8 @@ from strands import Agent
 from strands.telemetry.tracer import get_tracer as strands_tracer
 from strands.types.exceptions import ModelThrottledException
 
+from strands_evals.mappers import LangChainOtelSessionMapper, detect_otel_mapper
 from strands_evals.mappers import constants as mapper_constants
-from strands_evals.mappers import detect_otel_mapper
 from strands_evals.mappers.generic_gen_ai_session_mapper import GenericGenAISessionMapper
 from strands_evals.mappers.strands_in_memory_session_mapper import StrandsInMemorySessionMapper
 from strands_evals.optimization.execution.traces import (
@@ -393,6 +393,25 @@ async def test_spans_of_every_framework_keep_the_order_they_finished(traces, tra
     ends = [span.span_info.end_time for span in spans]
     assert ends == sorted(ends)
     assert isinstance(spans[0], InferenceSpan) and spans[0].messages[0].content[0].text == "Where is my order?"
+
+
+def test_one_frameworks_spans_keep_the_order_its_mapper_gives_them(traces, tracer, monkeypatch):
+    class StartOrder:  # a mapper that, like ADK's, gives its spans in the order they started
+        def map_to_session(self, data, session_id):
+            session = LangChainOtelSessionMapper().map_to_session(data, session_id)
+            session.traces[0].spans.reverse()
+            return session
+
+    monkeypatch.setattr("strands_evals.optimization.execution.traces.detect_otel_mapper", lambda spans: StartOrder())
+    with _trial(tracer, traces) as trace_id:
+        with _attempt(tracer) as attempt:
+            _langchain_chat()
+            _langchain_chat()
+
+    spans = traces.session(trace_id, _ids(attempt)[1]).traces[0].spans
+
+    ends = [span.span_info.end_time for span in spans]
+    assert ends == sorted(ends, reverse=True)  # not re-sorted: there was nothing to merge
 
 
 def test_no_agent_spans_means_no_session(traces, tracer):
