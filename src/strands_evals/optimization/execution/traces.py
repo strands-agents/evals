@@ -27,7 +27,7 @@ from ...mappers.strands_in_memory_session_mapper import StrandsInMemorySessionMa
 from ...mappers.utils import detect_otel_mapper, get_scope_name, readable_spans_to_dicts
 from ...telemetry.config import StrandsEvalsTelemetry
 from ...types.optimization import CANDIDATE_SPAN_KEY, Usage
-from ...types.trace import Session, Trace
+from ...types.trace import Session, Trace, _to_aware_utc
 
 logger = logging.getLogger(__name__)
 
@@ -563,7 +563,8 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
 
     Spans of an instrumentation scope with a mapper of its own (`_MAPPED_SCOPES`: LangChain, the OpenAI Agents SDK,
     ADK, OpenInference) are mapped by it, one scope at a time and each with its own first session id, so a trial
-    mixing frameworks keeps every agent. A mapper that raises is logged and its spans left out. The other spans go
+    mixing frameworks keeps every agent, all in the order they finished. A mapper that raises is logged and its spans
+    left out. The other spans go
     through `StrandsInMemorySessionMapper`, its convention read from the first span with `gen_ai.operation.name`,
     since a span the rollout opened itself may finish first.
 
@@ -584,8 +585,8 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
         mapper._convention_version = mapper._detect_convention_version(strands_span)
         trace = mapper._convert_trace(trace_id, others, session_id)
     for scope, group in by_scope.items():
-        dicts = readable_spans_to_dicts(group)
         try:
+            dicts = readable_spans_to_dicts(group)
             scoped = detect_otel_mapper(dicts).map_to_session(dicts, _session_id(group) or session_id)
         except Exception as err:  # a mapper's own bug must not leave the trial unmeasured
             logger.warning(
@@ -596,6 +597,8 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
             )
             continue
         trace.spans.extend(mapped_span for mapped_trace in scoped.traces for mapped_span in mapped_trace.spans)
+    if by_scope:  # back in the order the spans finished, which each mapper keeps within its own spans
+        trace.spans.sort(key=lambda mapped_span: _to_aware_utc(mapped_span.span_info.end_time))
     if candidate is not None:
         for span_ in trace.spans:
             span_.metadata = {**(span_.metadata or {}), CANDIDATE_SPAN_KEY: span_.span_info.span_id in candidate}

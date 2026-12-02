@@ -45,7 +45,7 @@ from .constants import (
     LLM_TYPE_CHAT,
     SCOPE_LANGCHAIN_OTEL,
 )
-from .generic_gen_ai_session_mapper import GenericGenAISessionMapper
+from .generic_gen_ai_session_mapper import gen_ai_messages
 from .session_mapper import SessionMapper
 from .utils import safe_json_parse
 
@@ -289,7 +289,7 @@ class LangChainOtelSessionMapper(SessionMapper):
 
         if not messages:
             # Newer instrumentation writes the whole conversation in gen_ai.input.messages / gen_ai.output.messages
-            messages = GenericGenAISessionMapper()._convert_message_list_from_event(attrs)
+            messages = gen_ai_messages(attrs)
         if not messages:
             return None
 

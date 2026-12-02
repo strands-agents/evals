@@ -11,8 +11,13 @@ from strands import Agent
 from strands.telemetry.tracer import get_tracer as strands_tracer
 from strands.types.exceptions import ModelThrottledException
 
+from strands_evals.mappers import constants as mapper_constants
+from strands_evals.mappers import detect_otel_mapper
+from strands_evals.mappers.generic_gen_ai_session_mapper import GenericGenAISessionMapper
+from strands_evals.mappers.strands_in_memory_session_mapper import StrandsInMemorySessionMapper
 from strands_evals.optimization.execution.traces import (
     _FILTERS,
+    _MAPPED_SCOPES,
     ATTEMPT_SPAN,
     FACTORY_AGENT,
     FACTORY_TAGGED,
@@ -361,6 +366,33 @@ async def test_a_mapper_that_fails_leaves_out_only_its_own_spans(traces, tracer,
 
     assert [span.user_prompt for span in spans if isinstance(span, AgentInvocationSpan)] == ["hi"]
     assert "scope=<opentelemetry.instrumentation.langchain>, error=<unreadable>" in caplog.text
+
+
+def test_every_scope_with_a_framework_mapper_is_mapped_by_it():
+    # A scope `detect_otel_mapper` gives a framework's own mapper must be in `_MAPPED_SCOPES`
+    scopes = {value for name, value in vars(mapper_constants).items() if name.startswith("SCOPE_")}
+    scopes |= set(mapper_constants.SCOPES_OPENINFERENCE_FAMILY)
+    shared = (StrandsInMemorySessionMapper, GenericGenAISessionMapper)  # the mappers that aren't any framework's own
+    own_mapper = {
+        scope
+        for scope in scopes
+        if type(detect_otel_mapper([{"scope": {"name": scope}, "attributes": {}}])) not in shared
+    }
+
+    assert own_mapper == _MAPPED_SCOPES
+
+
+async def test_spans_of_every_framework_keep_the_order_they_finished(traces, tracer):
+    with _trial(tracer, traces) as trace_id:
+        with _attempt(tracer) as attempt:
+            _langchain_chat()
+            await Agent(model=ScriptedModel(["hello there"]), callback_handler=None).invoke_async("hi")
+
+    spans = traces.session(trace_id, _ids(attempt)[1]).traces[0].spans
+
+    ends = [span.span_info.end_time for span in spans]
+    assert ends == sorted(ends)
+    assert isinstance(spans[0], InferenceSpan) and spans[0].messages[0].content[0].text == "Where is my order?"
 
 
 def test_no_agent_spans_means_no_session(traces, tracer):
