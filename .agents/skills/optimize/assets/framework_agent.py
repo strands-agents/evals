@@ -1,7 +1,6 @@
-"""A temporary tunable factory and rollout over AGENT_FILE, an agent built with another framework than strands-harness,
-written by the optimize skill; the agent file isn't changed.
+"""A temporary tunable factory and rollout over AGENT_FILE, written by the optimize skill.
 
-Each candidate runs the agent file again, with each tuned argument changed in the call that passes it, so every trial
+AGENT_FILE builds its agent with another framework than strands-harness; the file isn't changed. Each candidate runs the agent file again, with each tuned argument changed in the call that passes it, so every trial
 gets a fresh agent. The optimizer reads tokens and model calls from the OpenTelemetry spans the framework emits, itself
 or through the instrumentors in INSTRUMENTORS.
 
@@ -138,8 +137,11 @@ _UNKNOWN = object()  # an argument the call doesn't pass and whose default isn't
 
 
 def _with(real, args, kwargs, knob, value):
-    """The call's arguments with the knob's argument set to `value` (unchanged for `_KEEP`), whether the file passed it
-    by position, keyword, or not; raises when the call passes another value than KNOBS says it does."""
+    """The call's arguments with the knob's argument set to `value`, or unchanged for `_KEEP`.
+
+    The argument may be passed by position, by keyword, or not at all. Raises when the call passes another value than
+    KNOBS says it does.
+    """
     _, at, argument, current = KNOBS[knob]
     try:  # a generic class's alias (ex. `Agent[Context]`) takes its class's arguments
         signature = inspect.signature(typing.get_origin(real) or real)

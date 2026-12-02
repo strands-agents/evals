@@ -98,9 +98,11 @@ def _fresh(kwargs, folder):
 
 
 def _create_harness(**kwargs):
-    """create_harness for the calls the agent file makes itself while it runs; the real one for any other call (ex. a
-    subagent's child agent, or a module the file imports: it runs only on the first build, then it's cached, so
-    counting its calls would shift CALL between builds)."""
+    """create_harness with the candidate's changes, for the calls the agent file makes itself while it runs.
+
+    Any other call goes to the real one: a subagent's child agent, or a module the file imports (it runs only on the
+    first build, then it's cached, so counting its calls would shift CALL between builds).
+    """
     run = _RUN.get()
     if run is None or os.path.realpath(sys._getframe(1).f_code.co_filename) != _AGENT_PATH:
         return _REAL(**kwargs)
