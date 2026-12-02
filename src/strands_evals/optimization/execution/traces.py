@@ -562,9 +562,10 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
     found (else the trace id) names the session.
 
     Spans of an instrumentation scope with a mapper of its own (`_MAPPED_SCOPES`: LangChain, the OpenAI Agents SDK,
-    ADK, OpenInference) are mapped by it, one scope at a time and each with its own first session id, so a trial
-    mixing frameworks keeps every agent. A mapper's spans keep the order it gives them; merged from several, the
-    spans are put in the order they finished. A scope whose spans can't be converted, or whose mapper raises, is
+    ADK, OpenInference) are mapped by it, one scope at a time and once per session id they carry, so a trial mixing
+    frameworks, or agents with different session ids, keeps what each mapper keeps (LangChain's keeps only the root
+    agent's invocation in each trace). A mapper's spans keep the order it gives them; merged from several, the spans
+    are put in the order they finished. A scope whose spans can't be converted, or whose mapper raises, is
     logged and its spans left out. The other spans go through `StrandsInMemorySessionMapper`, its convention read
     from the first span with `gen_ai.operation.name`, since a span the rollout opened itself may finish first.
 
@@ -572,7 +573,7 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
     """
     if not spans:
         return None
-    session_id = _session_id(spans) or trace_id
+    session_id = next(iter(_session_ids(spans)), trace_id)
     by_scope: dict[str, list[ReadableSpan]] = {}
     others: list[ReadableSpan] = []
     for span in spans:
@@ -588,7 +589,20 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
     for scope, group in by_scope.items():
         try:
             dicts = readable_spans_to_dicts(group)
-            scoped = detect_otel_mapper(dicts).map_to_session(dicts, _session_id(group) or session_id)
+            scope_mapper = detect_otel_mapper(dicts)
+            # A mapper keeps only the spans of the session id it is given, so each id the spans carry is mapped
+            # once; a span without an id comes back under every id of its trace, and is kept once.
+            seen: set[str | None] = set()
+            for scope_session_id in _session_ids(group) or [session_id]:
+                mapped_spans = [
+                    mapped_span
+                    for mapped_trace in scope_mapper.map_to_session(dicts, scope_session_id).traces
+                    for mapped_span in mapped_trace.spans
+                    if mapped_span.span_info.span_id not in seen
+                ]
+                seen.update(mapped_span.span_info.span_id for mapped_span in mapped_spans)
+                sources += bool(mapped_spans)
+                trace.spans.extend(mapped_spans)
         except Exception as err:  # a mapper's own bug must not leave the trial unmeasured
             logger.warning(
                 "trace_id=<%s>, scope=<%s>, error=<%s> | these spans are left out of the trajectory",
@@ -596,10 +610,6 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
                 scope,
                 err,
             )
-            continue
-        mapped_spans = [mapped_span for mapped_trace in scoped.traces for mapped_span in mapped_trace.spans]
-        sources += bool(mapped_spans)
-        trace.spans.extend(mapped_spans)
     if sources > 1:  # merged: one order for all, the order the spans finished, as the Strands path's
         trace.spans.sort(key=lambda mapped_span: _to_aware_utc(mapped_span.span_info.end_time))
     if candidate is not None:
@@ -608,14 +618,15 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
     return Session(traces=[trace], session_id=session_id) if trace.spans else None
 
 
-def _session_id(spans: Sequence[ReadableSpan]) -> str | None:
-    """The first `gen_ai.conversation.id` (else `session.id`) the spans carry."""
+def _session_ids(spans: Sequence[ReadableSpan]) -> list[str]:
+    """Each `gen_ai.conversation.id` (else `session.id`) the spans carry, once, in the order the spans come."""
+    found: dict[str, None] = {}
     for span in spans:
         attributes = span.attributes or {}
-        found = attributes.get("gen_ai.conversation.id", attributes.get("session.id"))
-        if found is not None:
-            return str(found)
-    return None
+        value = attributes.get("gen_ai.conversation.id", attributes.get("session.id"))
+        if value is not None:
+            found[str(value)] = None
+    return list(found)
 
 
 def _exception_type(span: ReadableSpan) -> str:

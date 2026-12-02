@@ -244,7 +244,7 @@ class GenericGenAISessionMapper(SessionMapper):
                 elif event_name == "gen_ai.client.inference.operation.details":
                     # Current OTel GenAI convention: single event with input/output messages
                     # https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-events.md
-                    details_messages = gen_ai_messages(event_attrs)
+                    details_messages = self._convert_message_list_from_event(event_attrs)
                     messages.extend(details_messages)
 
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as e:
@@ -259,7 +259,7 @@ class GenericGenAISessionMapper(SessionMapper):
         # (PydanticAI, AutoGen, and other native gen_ai semconv frameworks)
         if not messages:
             attrs = span.get("attributes", {})
-            messages = gen_ai_messages(attrs)
+            messages = self._convert_message_list_from_event(attrs)
 
         return InferenceSpan(span_info=span_info, messages=messages, metadata={})
 
@@ -307,7 +307,7 @@ class GenericGenAISessionMapper(SessionMapper):
                 elif event_name == "gen_ai.client.inference.operation.details":
                     # Current OTel GenAI convention: unified event with input/output messages.
                     # Extract tool arguments from input and tool result from output.
-                    messages = gen_ai_messages(event_attrs)
+                    messages = self._convert_message_list_from_event(event_attrs)
                     for msg in messages:
                         if msg.role.value == "user":
                             for c in msg.content:
@@ -377,7 +377,7 @@ class GenericGenAISessionMapper(SessionMapper):
                 elif event_name == "gen_ai.client.inference.operation.details":
                     # Current OTel GenAI convention: unified event with input/output messages.
                     # Extract user prompt from input messages and agent response from output.
-                    messages = gen_ai_messages(event_attrs)
+                    messages = self._convert_message_list_from_event(event_attrs)
                     for msg in messages:
                         if msg.role.value == "user" and not user_prompt:
                             for c in msg.content:
@@ -485,6 +485,140 @@ class GenericGenAISessionMapper(SessionMapper):
                     )
         return configs
 
+    def _convert_message_list_from_event(self, event_attrs: dict) -> list[UserMessage | AssistantMessage]:
+        """Parse operation.details event attrs and return typed messages via _convert_message_list."""
+        messages: list[UserMessage | AssistantMessage] = []
+        for key in ("gen_ai.input.messages", "gen_ai.output.messages"):
+            raw = event_attrs.get(key, "")
+            if not raw:
+                continue
+            try:
+                msg_list = json.loads(raw) if isinstance(raw, str) else raw
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(msg_list, list):
+                messages.extend(self._convert_message_list(msg_list))
+        return messages
+
+    def _convert_message_list(self, msg_list: list[dict]) -> list[UserMessage | AssistantMessage]:
+        """Convert a list of role-tagged message dicts to typed UserMessage/AssistantMessage.
+
+        Shared logic for both span-attribute messages (gen_ai.input.messages /
+        gen_ai.output.messages) and operation.details event payloads.
+
+        Supports:
+        - role "user": text parts and tool_call_response parts
+        - role "tool": OTel GenAI convention tool results (parts-based or flat)
+        - role "assistant": text parts, tool_call parts, or flat content string
+        """
+        messages: list[UserMessage | AssistantMessage] = []
+
+        for msg in msg_list:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role", "")
+            parts = msg.get("parts", [])
+
+            if role == "user":
+                user_content: list[TextContent | ToolResultContent] = []
+                for part in parts:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text" and part.get("content"):
+                        user_content.append(TextContent(text=part["content"]))
+                    elif part.get("type") == "tool_call_response":
+                        _r = part.get("response", part.get("result", ""))
+                        if isinstance(_r, list):
+                            _r = join_tool_result_content(_r)
+                        elif isinstance(_r, dict):
+                            _r = json.dumps(_r)
+                        user_content.append(
+                            ToolResultContent(
+                                content=str(_r) if _r else "",
+                                error=None,
+                                tool_call_id=part.get("id"),
+                            )
+                        )
+                if user_content:
+                    messages.append(UserMessage(content=user_content))
+
+            elif role == "tool":
+                # OTel GenAI convention: role "tool" carries tool results.
+                # Two formats:
+                #   1. parts: [{"type": "tool_call_response", "id": "...", "response": "..."}]
+                #   2. flat: {"role": "tool", "id": "...", "response": "..."}
+                if parts:
+                    for part in parts:
+                        if isinstance(part, dict) and part.get("type") == "tool_call_response":
+                            tc_id = part.get("id") or part.get("tool_call_id")
+                            resp = part.get("response", part.get("result", ""))
+                            if isinstance(resp, dict):
+                                resp = json.dumps(resp)
+                            elif isinstance(resp, list):
+                                resp = join_tool_result_content(resp)
+                            messages.append(
+                                UserMessage(
+                                    content=[
+                                        ToolResultContent(
+                                            content=str(resp) if resp else "",
+                                            error=None,
+                                            tool_call_id=tc_id,
+                                        )
+                                    ]
+                                )
+                            )
+                else:
+                    tool_call_id = msg.get("id") or msg.get("tool_call_id")
+                    response = msg.get("response", msg.get("content", ""))
+                    if isinstance(response, dict):
+                        response = json.dumps(response)
+                    elif isinstance(response, list):
+                        response = join_tool_result_content(response)
+                    messages.append(
+                        UserMessage(
+                            content=[
+                                ToolResultContent(
+                                    content=str(response) if response else "",
+                                    error=None,
+                                    tool_call_id=tool_call_id,
+                                )
+                            ]
+                        )
+                    )
+
+            elif role == "assistant":
+                assistant_content: list[TextContent | ToolCallContent] = []
+                for part in parts:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text" and part.get("content"):
+                        assistant_content.append(TextContent(text=part["content"]))
+                    elif part.get("type") == "tool_call":
+                        arguments = part.get("arguments")
+                        if isinstance(arguments, str):  # some instrumentors write the arguments as a JSON string
+                            try:
+                                arguments = json.loads(arguments)
+                            except json.JSONDecodeError:
+                                pass  # not JSON: kept as the text below
+                        if arguments is None:
+                            arguments = {}
+                        elif not isinstance(arguments, dict):
+                            arguments = {"input": arguments}
+                        assistant_content.append(
+                            ToolCallContent(
+                                name=part.get("name", ""),
+                                arguments=arguments,
+                                tool_call_id=part.get("id"),
+                            )
+                        )
+                # Also handle flat content string (no parts)
+                if not assistant_content and msg.get("content"):
+                    assistant_content.append(TextContent(text=str(msg["content"])))
+                if assistant_content:
+                    messages.append(AssistantMessage(content=assistant_content))
+
+        return messages
+
     @staticmethod
     def _process_assistant_content(content_list: list[dict]) -> list[TextContent | ToolCallContent]:
         """Process assistant message content blocks."""
@@ -521,140 +655,3 @@ class GenericGenAISessionMapper(SessionMapper):
                     )
                 )
         return result
-
-
-def gen_ai_messages(attributes: dict) -> list[UserMessage | AssistantMessage]:
-    """The typed messages in `gen_ai.input.messages` / `gen_ai.output.messages` of a span's or an operation.details
-    event's attributes (the current OTel GenAI convention)."""
-    messages: list[UserMessage | AssistantMessage] = []
-    for key in ("gen_ai.input.messages", "gen_ai.output.messages"):
-        raw = attributes.get(key, "")
-        if not raw:
-            continue
-        try:
-            msg_list = json.loads(raw) if isinstance(raw, str) else raw
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(msg_list, list):
-            messages.extend(convert_message_list(msg_list))
-    return messages
-
-
-def convert_message_list(msg_list: list[dict]) -> list[UserMessage | AssistantMessage]:
-    """Convert a list of role-tagged message dicts to typed UserMessage/AssistantMessage.
-
-    Shared logic for both span-attribute messages (gen_ai.input.messages /
-    gen_ai.output.messages) and operation.details event payloads.
-
-    Supports:
-    - role "user": text parts and tool_call_response parts
-    - role "tool": OTel GenAI convention tool results (parts-based or flat)
-    - role "assistant": text parts, tool_call parts, or flat content string
-    """
-    messages: list[UserMessage | AssistantMessage] = []
-
-    for msg in msg_list:
-        if not isinstance(msg, dict):
-            continue
-        role = msg.get("role", "")
-        parts = msg.get("parts", [])
-
-        if role == "user":
-            user_content: list[TextContent | ToolResultContent] = []
-            for part in parts:
-                if not isinstance(part, dict):
-                    continue
-                if part.get("type") == "text" and part.get("content"):
-                    user_content.append(TextContent(text=part["content"]))
-                elif part.get("type") == "tool_call_response":
-                    _r = part.get("response", part.get("result", ""))
-                    if isinstance(_r, list):
-                        _r = join_tool_result_content(_r)
-                    elif isinstance(_r, dict):
-                        _r = json.dumps(_r)
-                    user_content.append(
-                        ToolResultContent(
-                            content=str(_r) if _r else "",
-                            error=None,
-                            tool_call_id=part.get("id"),
-                        )
-                    )
-            if user_content:
-                messages.append(UserMessage(content=user_content))
-
-        elif role == "tool":
-            # OTel GenAI convention: role "tool" carries tool results.
-            # Two formats:
-            #   1. parts: [{"type": "tool_call_response", "id": "...", "response": "..."}]
-            #   2. flat: {"role": "tool", "id": "...", "response": "..."}
-            if parts:
-                for part in parts:
-                    if isinstance(part, dict) and part.get("type") == "tool_call_response":
-                        tc_id = part.get("id") or part.get("tool_call_id")
-                        resp = part.get("response", part.get("result", ""))
-                        if isinstance(resp, dict):
-                            resp = json.dumps(resp)
-                        elif isinstance(resp, list):
-                            resp = join_tool_result_content(resp)
-                        messages.append(
-                            UserMessage(
-                                content=[
-                                    ToolResultContent(
-                                        content=str(resp) if resp else "",
-                                        error=None,
-                                        tool_call_id=tc_id,
-                                    )
-                                ]
-                            )
-                        )
-            else:
-                tool_call_id = msg.get("id") or msg.get("tool_call_id")
-                response = msg.get("response", msg.get("content", ""))
-                if isinstance(response, dict):
-                    response = json.dumps(response)
-                elif isinstance(response, list):
-                    response = join_tool_result_content(response)
-                messages.append(
-                    UserMessage(
-                        content=[
-                            ToolResultContent(
-                                content=str(response) if response else "",
-                                error=None,
-                                tool_call_id=tool_call_id,
-                            )
-                        ]
-                    )
-                )
-
-        elif role == "assistant":
-            assistant_content: list[TextContent | ToolCallContent] = []
-            for part in parts:
-                if not isinstance(part, dict):
-                    continue
-                if part.get("type") == "text" and part.get("content"):
-                    assistant_content.append(TextContent(text=part["content"]))
-                elif part.get("type") == "tool_call":
-                    arguments = part.get("arguments")
-                    if isinstance(arguments, str):  # some instrumentors write the arguments as a JSON string
-                        try:
-                            arguments = json.loads(arguments)
-                        except json.JSONDecodeError:
-                            pass  # not JSON: kept as the text below
-                    if arguments is None:
-                        arguments = {}
-                    elif not isinstance(arguments, dict):
-                        arguments = {"input": arguments}
-                    assistant_content.append(
-                        ToolCallContent(
-                            name=part.get("name", ""),
-                            arguments=arguments,
-                            tool_call_id=part.get("id"),
-                        )
-                    )
-            # Also handle flat content string (no parts)
-            if not assistant_content and msg.get("content"):
-                assistant_content.append(TextContent(text=str(msg["content"])))
-            if assistant_content:
-                messages.append(AssistantMessage(content=assistant_content))
-
-    return messages

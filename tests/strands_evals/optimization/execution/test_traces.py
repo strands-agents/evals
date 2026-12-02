@@ -414,6 +414,28 @@ def test_one_frameworks_spans_keep_the_order_its_mapper_gives_them(traces, trace
     assert ends == sorted(ends, reverse=True)  # not re-sorted: there was nothing to merge
 
 
+def test_agents_with_different_session_ids_are_all_kept(traces, tracer):
+    # The OpenAI Agents SDK's mapper keeps only the spans of the session id it's given; each id must be mapped
+    openai_tracer = trace_api.get_tracer("opentelemetry.instrumentation.openai_agents")
+    with _trial(tracer, traces) as trace_id:
+        with _attempt(tracer) as attempt:
+            for conversation in ("triage", "billing"):
+                question = [{"role": "user", "parts": [{"type": "text", "content": f"to {conversation}"}]}]
+                _chat(
+                    openai_tracer,
+                    **{
+                        "gen_ai.conversation.id": conversation,
+                        "gen_ai.input.messages": json.dumps(question),
+                        "gen_ai.output.messages": json.dumps(LANGCHAIN_OUTPUT),
+                    },
+                )
+
+    spans = traces.session(trace_id, _ids(attempt)[1]).traces[0].spans
+
+    calls = [span.messages[0].content[0].text for span in spans if isinstance(span, InferenceSpan)]
+    assert calls == ["to triage", "to billing"]
+
+
 def test_no_agent_spans_means_no_session(traces, tracer):
     with _trial(tracer, traces) as trace_id:
         with _attempt(tracer) as attempt:

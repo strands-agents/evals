@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from strands_evals.mappers import GenericGenAISessionMapper, detect_otel_mapper
-from strands_evals.mappers.generic_gen_ai_session_mapper import convert_message_list
 from strands_evals.types.trace import (
     AgentInvocationSpan,
     AssistantMessage,
@@ -1606,7 +1605,7 @@ class TestUnconvertedSpanReparenting:
     ],
 )
 def test_tool_call_arguments_written_as_a_string_are_read(arguments, expected):
-    messages = convert_message_list(
+    messages = GenericGenAISessionMapper()._convert_message_list(
         [{"role": "assistant", "parts": [{"type": "tool_call", "id": "t1", "name": "lookup", "arguments": arguments}]}]
     )
 
