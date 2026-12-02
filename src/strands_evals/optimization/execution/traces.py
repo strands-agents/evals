@@ -565,9 +565,10 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
     ADK, OpenInference) are mapped by it, one scope at a time and once per session id they carry, so a trial mixing
     frameworks, or agents with different session ids, keeps what each mapper keeps (LangChain's keeps only the root
     agent's invocation in each trace). A mapper's spans keep the order it gives them; merged from several, the spans
-    are put in the order they finished. A scope whose spans can't be converted, or whose mapper raises, is
-    logged and its spans left out. The other spans go through `StrandsInMemorySessionMapper`, its convention read
-    from the first span with `gen_ai.operation.name`, since a span the rollout opened itself may finish first.
+    are put in the order they finished. A scope whose spans can't be converted is logged and its spans left out; a
+    mapper that raises on one session id loses only that id's spans. The other spans go through
+    `StrandsInMemorySessionMapper`, its convention read from the first span with `gen_ai.operation.name`, since a
+    span the rollout opened itself may finish first.
 
     With `candidate` (from `_candidate_spans`), each span's `metadata[CANDIDATE_SPAN_KEY]` says whether it is in it.
     """
@@ -585,31 +586,43 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
         strands_span = next((span for span in others if "gen_ai.operation.name" in (span.attributes or {})), others[0])
         mapper._convention_version = mapper._detect_convention_version(strands_span)
         trace = mapper._convert_trace(trace_id, others, session_id)
-    sources = 1 if trace.spans else 0  # how many mappers' spans the trace holds
+    sources = 1 if trace.spans else 0  # how many mappings the trace's spans came from: the Strands one, each id's
     for scope, group in by_scope.items():
         try:
             dicts = readable_spans_to_dicts(group)
             scope_mapper = detect_otel_mapper(dicts)
-            # A mapper keeps only the spans of the session id it is given, so each id the spans carry is mapped
-            # once; a span without an id comes back under every id of its trace, and is kept once.
-            seen: set[str | None] = set()
-            for scope_session_id in _session_ids(group) or [session_id]:
+        except Exception as err:  # a mapper's own bug must not leave the trial unmeasured
+            logger.warning(
+                "trace_id=<%s>, scope=<%s>, error=<%s> | this scope's spans are left out of the trajectory",
+                trace_id,
+                scope,
+                err,
+            )
+            continue
+        # A mapper keeps only the spans of the session id it is given, so each id the spans carry is mapped once; a
+        # span without an id comes back under every id of its trace, and is kept once.
+        seen: set[str | None] = set()
+        for scope_session_id in _session_ids(group) or [session_id]:
+            try:
                 mapped_spans = [
                     mapped_span
                     for mapped_trace in scope_mapper.map_to_session(dicts, scope_session_id).traces
                     for mapped_span in mapped_trace.spans
                     if mapped_span.span_info.span_id not in seen
                 ]
-                seen.update(mapped_span.span_info.span_id for mapped_span in mapped_spans)
-                sources += bool(mapped_spans)
-                trace.spans.extend(mapped_spans)
-        except Exception as err:  # a mapper's own bug must not leave the trial unmeasured
-            logger.warning(
-                "trace_id=<%s>, scope=<%s>, error=<%s> | these spans are left out of the trajectory",
-                trace_id,
-                scope,
-                err,
-            )
+            except Exception as err:  # as above; the scope's other session ids are still mapped
+                logger.warning(
+                    "trace_id=<%s>, scope=<%s>, session_id=<%s>, error=<%s> | the spans of this session id are left "
+                    "out of the trajectory",
+                    trace_id,
+                    scope,
+                    scope_session_id,
+                    err,
+                )
+                continue
+            seen.update(mapped_span.span_info.span_id for mapped_span in mapped_spans)
+            sources += bool(mapped_spans)
+            trace.spans.extend(mapped_spans)
     if sources > 1:  # merged: one order for all, the order the spans finished, as the Strands path's
         trace.spans.sort(key=lambda mapped_span: _to_aware_utc(mapped_span.span_info.end_time))
     if candidate is not None:

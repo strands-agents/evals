@@ -365,7 +365,8 @@ async def test_a_mapper_that_fails_leaves_out_only_its_own_spans(traces, tracer,
         spans = traces.session(trace_id, _ids(attempt)[1]).traces[0].spans
 
     assert [span.user_prompt for span in spans if isinstance(span, AgentInvocationSpan)] == ["hi"]
-    assert "scope=<opentelemetry.instrumentation.langchain>, error=<unreadable>" in caplog.text
+    assert "scope=<opentelemetry.instrumentation.langchain>, session_id=" in caplog.text
+    assert "error=<unreadable>" in caplog.text
 
 
 def test_every_scope_with_a_framework_mapper_is_mapped_by_it():
@@ -434,6 +435,40 @@ def test_agents_with_different_session_ids_are_all_kept(traces, tracer):
 
     calls = [span.messages[0].content[0].text for span in spans if isinstance(span, InferenceSpan)]
     assert calls == ["to triage", "to billing"]
+
+
+def test_a_mapper_that_fails_on_one_session_id_loses_only_that_ids_spans(traces, tracer, monkeypatch, caplog):
+    real = detect_otel_mapper
+
+    class FailsOnBilling:
+        def __init__(self, spans):
+            self._mapper = real(spans)
+
+        def map_to_session(self, data, session_id):
+            if session_id == "billing":
+                raise ValueError("unreadable")
+            return self._mapper.map_to_session(data, session_id)
+
+    monkeypatch.setattr("strands_evals.optimization.execution.traces.detect_otel_mapper", FailsOnBilling)
+    openai_tracer = trace_api.get_tracer("opentelemetry.instrumentation.openai_agents")
+    with _trial(tracer, traces) as trace_id:
+        with _attempt(tracer) as attempt:
+            for conversation in ("triage", "billing"):
+                question = [{"role": "user", "parts": [{"type": "text", "content": f"to {conversation}"}]}]
+                _chat(
+                    openai_tracer,
+                    **{
+                        "gen_ai.conversation.id": conversation,
+                        "gen_ai.input.messages": json.dumps(question),
+                        "gen_ai.output.messages": json.dumps(LANGCHAIN_OUTPUT),
+                    },
+                )
+
+    with caplog.at_level(logging.WARNING):
+        spans = traces.session(trace_id, _ids(attempt)[1]).traces[0].spans
+
+    assert [span.messages[0].content[0].text for span in spans if isinstance(span, InferenceSpan)] == ["to triage"]
+    assert "session_id=<billing>, error=<unreadable>" in caplog.text
 
 
 def test_no_agent_spans_means_no_session(traces, tracer):

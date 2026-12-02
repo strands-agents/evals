@@ -46,7 +46,7 @@ from .constants import (
     SCOPE_LANGCHAIN_OTEL,
 )
 from .session_mapper import SessionMapper
-from .utils import join_tool_result_content, safe_json_parse
+from .utils import safe_json_parse
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +175,7 @@ class LangChainOtelSessionMapper(SessionMapper):
         """Check if span is an LLM inference span.
 
         Detection:
-        1. Live instrumentation: llm.request.type == "chat", or gen_ai.operation.name == "chat" in newer versions
+        1. Live instrumentation: llm.request.type == "chat", or gen_ai.operation.name == "chat" from 0.55 on
         2. ADOT body: role == "unknown" with raw string content (direct LLM I/O)
         """
         attrs = span.get("attributes", {})
@@ -287,7 +287,7 @@ class LangChainOtelSessionMapper(SessionMapper):
                 messages.append(assistant_msg)
 
         if not messages:
-            # Newer instrumentation writes the whole conversation in gen_ai.input.messages / gen_ai.output.messages
+            # Instrumentation 0.55 and later writes the conversation in gen_ai.input.messages / gen_ai.output.messages
             messages = self._messages_from_gen_ai_attributes(attrs)
         if not messages:
             return None
@@ -295,134 +295,43 @@ class LangChainOtelSessionMapper(SessionMapper):
         return InferenceSpan(span_info=span_info, messages=messages, metadata={})
 
     def _messages_from_gen_ai_attributes(self, attrs: dict) -> list[UserMessage | AssistantMessage]:
-        """The typed messages in gen_ai.input.messages / gen_ai.output.messages (newer instrumentation)."""
-        messages: list[UserMessage | AssistantMessage] = []
-        for key in ("gen_ai.input.messages", "gen_ai.output.messages"):
-            raw = attrs.get(key, "")
-            if not raw:
-                continue
-            try:
-                msg_list = json.loads(raw) if isinstance(raw, str) else raw
-            except (json.JSONDecodeError, TypeError):
-                continue
-            if isinstance(msg_list, list):
-                messages.extend(self._convert_gen_ai_message_list(msg_list))
-        return messages
+        """The conversation in gen_ai.input.messages / gen_ai.output.messages (instrumentation 0.55 and later).
 
-    def _convert_gen_ai_message_list(self, msg_list: list[dict]) -> list[UserMessage | AssistantMessage]:
-        """Convert a list of role-tagged message dicts to typed UserMessage/AssistantMessage.
-
-        Supports:
-        - role "user": text parts and tool_call_response parts
-        - role "tool": OTel GenAI convention tool results (parts-based or flat)
-        - role "assistant": text parts, tool_call parts, or flat content string
+        Each message is {"role", "parts"}: text parts, tool_call parts (arguments already a dict, or left out), and,
+        for role "tool", tool_call_response parts with the response as a string.
         """
         messages: list[UserMessage | AssistantMessage] = []
-
-        for msg in msg_list:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role", "")
-            parts = msg.get("parts", [])
-
-            if role == "user":
-                user_content: list[TextContent | ToolResultContent] = []
-                for part in parts:
-                    if not isinstance(part, dict):
-                        continue
-                    if part.get("type") == "text" and part.get("content"):
-                        user_content.append(TextContent(text=part["content"]))
-                    elif part.get("type") == "tool_call_response":
-                        _r = part.get("response", part.get("result", ""))
-                        if isinstance(_r, list):
-                            _r = join_tool_result_content(_r)
-                        elif isinstance(_r, dict):
-                            _r = json.dumps(_r)
-                        user_content.append(
-                            ToolResultContent(
-                                content=str(_r) if _r else "",
-                                error=None,
-                                tool_call_id=part.get("id"),
-                            )
+        for key in ("gen_ai.input.messages", "gen_ai.output.messages"):
+            message_list = safe_json_parse(attrs.get(key))
+            for message in message_list if isinstance(message_list, list) else []:
+                if not isinstance(message, dict):
+                    continue
+                parts = [part for part in message.get("parts", []) if isinstance(part, dict)]
+                texts = [
+                    TextContent(text=part["content"])
+                    for part in parts
+                    if part.get("type") == "text" and part.get("content")
+                ]
+                if message.get("role") == "assistant":
+                    calls = [
+                        ToolCallContent(
+                            name=part.get("name", ""),
+                            arguments=part.get("arguments") or {},
+                            tool_call_id=part.get("id"),
                         )
-                if user_content:
-                    messages.append(UserMessage(content=user_content))
-
-            elif role == "tool":
-                # OTel GenAI convention: role "tool" carries tool results.
-                # Two formats:
-                #   1. parts: [{"type": "tool_call_response", "id": "...", "response": "..."}]
-                #   2. flat: {"role": "tool", "id": "...", "response": "..."}
-                if parts:
-                    for part in parts:
-                        if isinstance(part, dict) and part.get("type") == "tool_call_response":
-                            tc_id = part.get("id") or part.get("tool_call_id")
-                            resp = part.get("response", part.get("result", ""))
-                            if isinstance(resp, dict):
-                                resp = json.dumps(resp)
-                            elif isinstance(resp, list):
-                                resp = join_tool_result_content(resp)
-                            messages.append(
-                                UserMessage(
-                                    content=[
-                                        ToolResultContent(
-                                            content=str(resp) if resp else "",
-                                            error=None,
-                                            tool_call_id=tc_id,
-                                        )
-                                    ]
-                                )
-                            )
-                else:
-                    tool_call_id = msg.get("id") or msg.get("tool_call_id")
-                    response = msg.get("response", msg.get("content", ""))
-                    if isinstance(response, dict):
-                        response = json.dumps(response)
-                    elif isinstance(response, list):
-                        response = join_tool_result_content(response)
-                    messages.append(
-                        UserMessage(
-                            content=[
-                                ToolResultContent(
-                                    content=str(response) if response else "",
-                                    error=None,
-                                    tool_call_id=tool_call_id,
-                                )
-                            ]
-                        )
-                    )
-
-            elif role == "assistant":
-                assistant_content: list[TextContent | ToolCallContent] = []
-                for part in parts:
-                    if not isinstance(part, dict):
-                        continue
-                    if part.get("type") == "text" and part.get("content"):
-                        assistant_content.append(TextContent(text=part["content"]))
-                    elif part.get("type") == "tool_call":
-                        arguments = part.get("arguments")
-                        if isinstance(arguments, str):  # some instrumentors write the arguments as a JSON string
-                            try:
-                                arguments = json.loads(arguments)
-                            except json.JSONDecodeError:
-                                pass  # not JSON: kept as the text below
-                        if arguments is None:
-                            arguments = {}
-                        elif not isinstance(arguments, dict):
-                            arguments = {"input": arguments}
-                        assistant_content.append(
-                            ToolCallContent(
-                                name=part.get("name", ""),
-                                arguments=arguments,
-                                tool_call_id=part.get("id"),
-                            )
-                        )
-                # Also handle flat content string (no parts)
-                if not assistant_content and msg.get("content"):
-                    assistant_content.append(TextContent(text=str(msg["content"])))
-                if assistant_content:
-                    messages.append(AssistantMessage(content=assistant_content))
-
+                        for part in parts
+                        if part.get("type") == "tool_call"
+                    ]
+                    if texts or calls:
+                        messages.append(AssistantMessage(content=[*texts, *calls]))
+                else:  # the user's messages, and tool results
+                    results = [
+                        ToolResultContent(content=str(part.get("response", "")), tool_call_id=part.get("id"))
+                        for part in parts
+                        if part.get("type") == "tool_call_response"
+                    ]
+                    if texts or results:
+                        messages.append(UserMessage(content=[*texts, *results]))
         return messages
 
     def _convert_tool_execution_span(self, span: dict, session_id: str) -> ToolExecutionSpan | None:
@@ -703,8 +612,19 @@ class LangChainOtelSessionMapper(SessionMapper):
         return messages
 
     def _extract_tools_from_attributes(self, attrs: dict) -> dict[str, ToolConfig]:
-        """Extract tool definitions from llm.request.functions.* attributes."""
+        """Extract tool definitions from llm.request.functions.* or gen_ai.tool.definitions attributes.
+
+        Instrumentation 0.55 and later writes one gen_ai.tool.definitions attribute instead of llm.request.functions.*.
+        """
         tools: dict[str, ToolConfig] = {}
+        definitions = safe_json_parse(attrs.get("gen_ai.tool.definitions"))
+        for definition in definitions if isinstance(definitions, list) else []:
+            if isinstance(definition, dict) and definition.get("name"):
+                tools[definition["name"]] = ToolConfig(
+                    name=definition["name"],
+                    description=definition.get("description"),
+                    parameters=definition.get("parameters"),
+                )
 
         # Find all function indices
         indices = set()

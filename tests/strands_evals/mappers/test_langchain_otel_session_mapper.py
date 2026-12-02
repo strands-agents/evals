@@ -6,6 +6,7 @@ from strands_evals.mappers import LangChainOtelSessionMapper
 from strands_evals.types.trace import (
     AgentInvocationSpan,
     InferenceSpan,
+    ToolConfig,
     ToolExecutionSpan,
 )
 
@@ -349,3 +350,32 @@ def test_a_model_call_in_the_current_convention_maps_its_whole_conversation():
         ("assistant", ["TextContent"]),
     ]
     assert call.messages[1].content[0].arguments == {"id": "4"}
+
+
+def test_tool_definitions_in_the_current_convention_reach_the_agent():
+    # Instrumentation 0.55 and later writes one gen_ai.tool.definitions attribute instead of llm.request.functions.*
+    definitions = [
+        {
+            "name": "lookup",
+            "description": "Look up an order.",
+            "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+        }
+    ]
+    chat = make_span(
+        span_id="chat-1",
+        attributes={
+            "gen_ai.operation.name": "chat",
+            "gen_ai.tool.definitions": json.dumps(definitions),
+            "gen_ai.input.messages": json.dumps([{"role": "user", "parts": [{"type": "text", "content": "Hi"}]}]),
+            "gen_ai.output.messages": json.dumps(
+                [{"role": "assistant", "parts": [{"type": "text", "content": "Hello"}]}]
+            ),
+        },
+    )
+
+    session = LangChainOtelSessionMapper().map_to_session([chat, make_workflow_span(span_id="agent-1")], "session-1")
+
+    (agent,) = [s for s in session.traces[0].spans if isinstance(s, AgentInvocationSpan)]
+    assert agent.available_tools == [
+        ToolConfig(name="lookup", description="Look up an order.", parameters=definitions[0]["parameters"])
+    ]
