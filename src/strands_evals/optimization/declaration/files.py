@@ -309,8 +309,8 @@ class JsonField(_Marker):
 class SkillLibrary(_Marker):
     """A directory of skills, tuned one `SKILL.md` at a time or, with `curate=True`, as a whole.
 
-    The first argument is the path of the folder the agent loads its skills from, the same path
-    passed to `AgentSkills`; the declared name (`skills=` below) is the factory's parameter:
+    The path is the folder the agent loads its skills from; the declared name is the factory's
+    parameter, which receives the candidate's copy of that folder (the original in the plain call):
 
         skills/                    # SkillLibrary("skills")
           triage/SKILL.md          # key skills/triage/SKILL.md
@@ -318,28 +318,18 @@ class SkillLibrary(_Marker):
 
         @tunable(skills=SkillLibrary("skills"))
         def create_agent(skills: Path) -> Agent:
-            return Agent(plugins=[AgentSkills(skills=skills)])  # the candidate's copy of skills/
+            return Agent(plugins=[AgentSkills(skills=skills)])
 
-    Skills follow the open Agent Skills format (agentskills.io), so any agent that loads skill folders
-    can use the copy: each skill is a folder holding a `SKILL.md` (or `skill.md`) that opens with YAML
-    frontmatter (between `---` lines) holding a non-empty `name` and `description`, parsed as the
-    Strands skills runtime parses it. Other files (references, scripts) are copied with the library
-    but never edited. The factory receives the path of this directory in the candidate's copy (the
-    original directory in the plain call); the copy keeps the directory's name, which the runtime
-    checks against a skill's `name`.
+    A skill is a folder holding a `SKILL.md` (or `skill.md`) in the Agent Skills format
+    (agentskills.io): YAML frontmatter with a `name` and `description`, read as the Strands runtime
+    reads it. Its other files are copied, never edited; a `FileText` or `JsonField` may declare one.
 
-    By default each `SKILL.md` is one text value, keyed `<declared name>/<path relative to the
-    library>`, e.g. `skills/triage/SKILL.md`. The skills are the directory itself when it holds a
-    `SKILL.md`, else each subdirectory that does, and a proposed text must keep the baseline's `name`,
-    so the skill keeps its identity. To tune only some skills, name them:
-    `SkillLibrary("skills", only=("triage",))` tunes `skills/triage/SKILL.md` and copies the others
-    unedited. A `FileText` or `JsonField` may declare one of the other files.
-
-    With `curate=True` the whole library is one value instead, so a proposal can also add and remove
-    skills: a JSON object mapping each skill's folder name to its `SKILL.md` text. The skills are the
-    subdirectories holding a `SKILL.md`, each `name` must equal its folder's name, and each text is
-    capped by `size_cap` (default `max(10000, 3 * len(baseline))`). The copy applies the value: a skill
-    left out is removed, a revised skill keeps its other files, and a new skill holds only its `SKILL.md`.
+    By default each `SKILL.md` is one text value keyed by its path, e.g. `skills/triage/SKILL.md`,
+    and a proposal must keep its `name`. With `curate=True` the library is one value, a JSON object
+    of folder name -> `SKILL.md` text, so a proposal can also add and remove skills: a revised skill
+    keeps its other files, a new one holds only its `SKILL.md`, and a skill is renamed by moving its
+    text to the new name (the runtime requires `name` to equal the folder's), which drops its other
+    files.
     """
 
     def __init__(
