@@ -47,9 +47,9 @@ async def run(agent, prompt):
     """Edit: run `agent` on one input and return its answer as text (SKILL.md step 1). Examples:
 
     OpenAI Agents SDK:  return (await import_module("agents").Runner.run(agent, prompt)).final_output
-    LangGraph:          return _text((await agent.ainvoke({"messages": [("user", prompt)]}))["messages"][-1].content)
+    LangGraph:          return (await agent.ainvoke({"messages": [("user", prompt)]}))["messages"][-1].text
     an async method:    return str(await agent.invoke_async(prompt))
-    a sync method:      return str(await asyncio.to_thread(agent.run, prompt))   (import asyncio)
+    a sync method:      return str(await asyncio.to_thread(agent.run, prompt))
     """
     return (await import_module("agents").Runner.run(agent, prompt)).final_output
 
@@ -76,9 +76,9 @@ class _Swapped:
     Only calls the agent file makes itself are counted and changed: a module it imports runs only on the first build
     (then it's cached), so counting its calls would shift the indexes between builds.
 
-    Otherwise it acts as `real`: a generic class's alias (ex. `Agent[Context](...)`, a call counted the same), a base
-    class (`class MyAgent(Agent)` subclasses the real class; MyAgent's own calls aren't counted), `isinstance`, and its
-    attributes.
+    Otherwise it acts as `real`, which a plain function at the class's name wouldn't: a generic class's alias (ex.
+    `Agent[Context](...)`, a call counted the same), a base class (`class MyAgent(Agent)` subclasses the real class;
+    MyAgent's own calls aren't counted), a union (`Agent | None`), a pydantic field, `isinstance`, and its attributes.
     """
 
     def __init__(self, target, real):
@@ -140,8 +140,9 @@ def _with(real, args, kwargs, knob, value):
         found = kwargs.get(argument, _UNKNOWN)
     else:
         parameter = signature.parameters.get(argument)
+        named = parameter is not None and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
         var_keyword = next((p.name for p in signature.parameters.values() if p.kind is p.VAR_KEYWORD), None)
-        if parameter is not None and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+        if named:
             default = _UNKNOWN if parameter.default is parameter.empty else parameter.default
             found = bound.arguments.get(argument, default)
         elif var_keyword is not None:  # it goes in **kwargs (ex. `init_chat_model(model, **kwargs)`)
@@ -158,7 +159,7 @@ def _with(real, args, kwargs, knob, value):
         return args, kwargs
     if signature is None:
         return args, {**kwargs, argument: value}
-    if parameter is not None and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+    if named:
         bound.arguments[argument] = value
     else:
         bound.arguments[var_keyword] = {**bound.arguments.get(var_keyword, {}), argument: value}
@@ -208,13 +209,6 @@ if MARKERS:  # none when only `rollout` is used, with the user's own tunable fac
         return _build({name: values[name] for name in KNOBS if values[name] != KNOBS[name][3]})
 
 
-def _text(content):
-    """A message's text: LangChain content is a string or a list of blocks."""
-    if isinstance(content, str):
-        return content
-    return "".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in content or [])
-
-
 async def rollout(agent_factory, case):
     """Run one case with a fresh agent and return its answer; a model service's transient failure is re-run."""
     _printing_to_stderr(+1)
@@ -252,12 +246,14 @@ def _printing_to_stderr(change):
 
 def _transient(err):
     """Whether a model client's error is one a re-run can fix (`_TRANSIENT_STATUS`, `_TRANSIENT_NAMES`)."""
-    for status in (getattr(err, "status_code", None), getattr(getattr(err, "response", None), "status_code", None)):
-        if isinstance(status, int) and not isinstance(status, bool):
-            return status in _TRANSIENT_STATUS or status >= 500
-    code = getattr(err, "code", None)  # Google's clients: the HTTP status
-    if isinstance(code, int) and not isinstance(code, bool) and 400 <= code < 600:
-        return code in _TRANSIENT_STATUS or code >= 500
+    # The HTTP status: `status_code` on the error or its response, or `code` (Google's clients)
+    candidates = (getattr(err, "status_code", None), getattr(getattr(err, "response", None), "status_code", None))
+    status = next((s for s in candidates if isinstance(s, int) and not isinstance(s, bool)), None)
+    if status is None:
+        code = getattr(err, "code", None)
+        status = code if isinstance(code, int) and not isinstance(code, bool) and 400 <= code < 600 else None
+    if status is not None:
+        return status in _TRANSIENT_STATUS or status >= 500
     return any(cls.__name__ in _TRANSIENT_NAMES for cls in type(err).__mro__)
 
 
@@ -300,15 +296,11 @@ def _probe(prompt):
 
 
 if __name__ == "__main__":
-    # Whatever the agent prints (ex. a model client's log lines) goes to stderr, so stdout holds only the report.
-    sys.stdout.flush()
-    stdout = os.dup(1)
-    os.dup2(2, 1)
+    _printing_to_stderr(+1)  # the agent's own prints go to stderr, so stdout holds only the report
     try:
         report = _probe(sys.argv[1])
     finally:
-        sys.stdout.flush()
-        os.dup2(stdout, 1)
+        _printing_to_stderr(-1)
     sys.stdout.write(json.dumps(report, indent=2) + "\n")
 
 
