@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from strands_evals.extractors.trace_extractor import TraceExtractor
-from strands_evals.mappers import AtifSessionMapper
+from strands_evals.mappers import ATIFSessionMapper
 from strands_evals.types.trace import (
     AgentInvocationSpan,
     AssistantMessage,
@@ -36,7 +36,7 @@ def session(trajectory):
 
 
 def _map(trajectory):
-    return AtifSessionMapper().map_to_session(trajectory, SESSION_ID)
+    return ATIFSessionMapper().map_to_session(trajectory, SESSION_ID)
 
 
 def _trajectory(*steps):
@@ -212,6 +212,36 @@ def test_should_keep_copied_steps_as_context_only_when_is_copied_context_is_set(
         ["New answer"],
     ]
     assert _spans(session, ToolExecutionSpan) == []
+
+
+def test_should_take_the_prompt_and_response_from_the_new_turn_when_a_continuation_starts_with_copied_history():
+    trajectory = _trajectory(
+        {"source": "user", "message": "Old request", "is_copied_context": True},
+        {"source": "agent", "message": "Old answer", "is_copied_context": True},
+        {"source": "user", "message": "New request"},
+        {
+            "source": "agent",
+            "message": "",
+            "tool_calls": [{"tool_call_id": "c1", "function_name": "shell", "arguments": {}}],
+            "observation": {"results": [{"source_call_id": "c1", "content": "done"}]},
+        },
+    )
+
+    root = _root_agent(_map(trajectory))
+
+    assert (root.user_prompt, root.agent_response) == ("New request", "")
+
+
+def test_should_take_the_copied_prompt_when_the_new_turn_has_no_user_message():
+    trajectory = _trajectory(
+        {"source": "user", "message": "Original task", "is_copied_context": True},
+        {"source": "agent", "message": "Partial answer", "is_copied_context": True},
+        {"source": "agent", "message": "Final answer"},
+    )
+
+    root = _root_agent(_map(trajectory))
+
+    assert (root.user_prompt, root.agent_response) == ("Original task", "Final answer")
 
 
 def test_should_skip_the_inference_span_when_a_step_makes_no_model_call():
@@ -415,4 +445,4 @@ def test_should_give_all_spans_one_time_when_no_step_has_a_timestamp(trajectory)
 @pytest.mark.parametrize("data", [{}, {"schema_version": "ATIF-v2.0"}, {"schema_version": 1.7}, [], "ATIF-v1.7"])
 def test_should_reject_the_input_when_it_is_not_an_atif_v1_trajectory(data):
     with pytest.raises(ValueError, match="ATIF v1"):
-        AtifSessionMapper().map_to_session(data, SESSION_ID)
+        ATIFSessionMapper().map_to_session(data, SESSION_ID)

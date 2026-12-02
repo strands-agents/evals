@@ -1,6 +1,13 @@
+"""
+ATIFSessionMapper - Maps ATIF v1 trajectory documents to Session format.
+
+ATIF (Agent Trajectory Interchange Format) is the trajectory format that Harbor writes for each
+trial, as `agent/trajectory.json`. This mapper reads one parsed ATIF v1.x document.
+"""
+
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -56,126 +63,193 @@ class _Agent:
     resolvable_subagents: Mapping[str, _Trajectory]
 
 
-class AtifSessionMapper(SessionMapper):
+@dataclass(frozen=True)
+class _Record:
+    span_id: str
+    parent_span_id: str | None
+    start: datetime
+    end: datetime
+    agent: _Agent
+
+
+@dataclass(frozen=True)
+class _AgentRecord(_Record):
+    steps: Sequence[_Step]
+    first_turn: int
+
+
+@dataclass(frozen=True)
+class _ModelCallRecord(_Record):
+    step: Mapping[str, Any]
+    messages: list[_Message]
+
+
+@dataclass(frozen=True)
+class _ToolCallRecord(_Record):
+    call: Mapping[str, Any]
+    result: Mapping[str, Any]
+
+
+class ATIFSessionMapper(SessionMapper):
+    """Maps one ATIF v1.x trajectory to a Session with one trace.
+
+    The trajectory and each embedded subagent trajectory become an `AgentInvocationSpan`. Each agent
+    step that calls a model becomes an `InferenceSpan` with the conversation up to and including that
+    step. Each tool call becomes a `ToolExecutionSpan` with the result that has the same
+    `source_call_id`. A subagent goes below the tool span whose result refers to it, else below its
+    parent agent span. Steps copied from an earlier trajectory (`is_copied_context`) stay in the
+    conversation but get no spans, and a system step whose `context_management.boundary` is `replace`
+    or `truncate` starts the conversation again.
+    """
+
     def map_to_session(self, data: Any, session_id: str) -> Session:
+        """Map an ATIF v1.x trajectory to Session format.
+
+        Args:
+            data: One parsed ATIF document, a dict whose `schema_version` starts with `ATIF-v1.`.
+            session_id: Session identifier for the Session, its trace, and its spans.
+
+        Returns:
+            Session object with one trace, ready for evaluation.
+
+        Raises:
+            ValueError: `data` is not an ATIF v1 trajectory.
+        """
         trajectory = _v1_trajectory(data)
         trace_id = str(trajectory.get("trajectory_id") or trajectory.get("session_id") or session_id)
-        assembler = _TraceAssembler(session_id=session_id, trace_id=trace_id, parse_time=self.parse_timestamp)
-        spans = assembler.agent_spans(trajectory, None, datetime.now(timezone.utc), {})
-        return Session(session_id=session_id, traces=[Trace(trace_id=trace_id, session_id=session_id, spans=spans)])
+        records = self._agent_records(trajectory, None, datetime.now(timezone.utc), {}, set())
+        return Session(session_id=session_id, traces=[self._build_trace(trace_id, records, session_id)])
 
+    def _build_trace(self, trace_id: str, records: Sequence[_Record], session_id: str) -> Trace:
+        converted_spans: list[SpanUnion] = []
+        for record in records:
+            if isinstance(record, _ModelCallRecord):
+                converted_spans.append(self._convert_inference_span(record, trace_id, session_id))
+            elif isinstance(record, _ToolCallRecord):
+                converted_spans.append(self._convert_tool_execution_span(record, trace_id, session_id))
+            elif isinstance(record, _AgentRecord):
+                converted_spans.append(self._convert_agent_invocation_span(record, trace_id, session_id))
+        return Trace(spans=converted_spans, trace_id=trace_id, session_id=session_id)
 
-@dataclass
-class _TraceAssembler:
-    session_id: str
-    trace_id: str
-    parse_time: Callable[[Any], datetime]
-    mapped: set[str] = field(default_factory=set)
-
-    def agent_spans(
+    def _agent_records(
         self,
         trajectory: _Trajectory,
         parent_span_id: str | None,
         default_time: datetime,
         inherited_subagents: Mapping[str, _Trajectory],
-    ) -> list[SpanUnion]:
+        mapped: set[str],
+    ) -> list[_Record]:
         span_id = str(trajectory.get("trajectory_id") or _ROOT_TRAJECTORY_KEY)
-        self.mapped.add(span_id)
-        subagents = _embedded_subagents(trajectory)
+        mapped.add(span_id)
+        subagents = {
+            str(subagent["trajectory_id"]): subagent
+            for subagent in trajectory.get("subagent_trajectories") or []
+            if subagent.get("trajectory_id")
+        }
         agent = _Agent(
             span_id=span_id,
             config=trajectory.get("agent") or {},
             subagents=subagents,
             resolvable_subagents={**inherited_subagents, **subagents},
         )
-        steps = _steps(trajectory, span_id, default_time, self.parse_time)
+        steps = _steps(trajectory, span_id, default_time, self.parse_timestamp)
         first_turn = next((i for i, step in enumerate(steps) if step.data.get("source") != _Source.SYSTEM), len(steps))
-        turn_spans = self._turn_spans(agent, steps[first_turn:])
         start, end = (steps[0].time, steps[-1].time) if steps else (default_time, default_time)
-        unreferenced = self._unreferenced_subagent_spans(agent, end)
-        agent_span = AgentInvocationSpan(
-            span_info=self._span_info(span_id, parent_span_id, start, end),
-            user_prompt=_first_message_text(steps, _Source.USER),
-            agent_response=_last_message_text(steps, _Source.AGENT),
-            available_tools=_tool_configs(agent.config),
-            system_prompt="\n\n".join(_step_text(step.data) for step in steps[:first_turn]) or None,
-            metadata={"agent_name": agent.config["name"]} if agent.config.get("name") else {},
-        )
-        return [agent_span, *turn_spans, *unreferenced]
+        records: list[_Record] = [_AgentRecord(span_id, parent_span_id, start, end, agent, steps, first_turn)]
+        records += self._turn_records(agent, steps[first_turn:], mapped)
+        for trajectory_id, subagent in subagents.items():
+            if trajectory_id not in mapped:
+                records += self._agent_records(subagent, span_id, end, agent.resolvable_subagents, mapped)
+        return records
 
-    def _turn_spans(self, agent: _Agent, steps: Sequence[_Step]) -> list[SpanUnion]:
-        spans: list[SpanUnion] = []
+    def _turn_records(self, agent: _Agent, steps: Sequence[_Step], mapped: set[str]) -> list[_Record]:
+        records: list[_Record] = []
         conversation: list[_Message] = []
         for step in steps:
             source = step.data.get("source")
             if source == _Source.AGENT:
                 conversation.append(_assistant_message(step.data))
-                spans += self._agent_step_spans(agent, step, list(conversation))
+                records += self._agent_step_records(agent, step, list(conversation), mapped)
                 conversation += _observation_messages(step.data)
             elif source == _Source.USER:
                 conversation.append(_user_message(_step_text(step.data)))
             elif source == _Source.SYSTEM:
                 conversation = _apply_system_step(conversation, step.data)
-        return spans
+        return records
 
-    def _agent_step_spans(self, agent: _Agent, step: _Step, messages: list[_Message]) -> list[SpanUnion]:
+    def _agent_step_records(
+        self, agent: _Agent, step: _Step, messages: list[_Message], mapped: set[str]
+    ) -> list[_Record]:
         if step.data.get("is_copied_context"):
             return []
-        spans: list[SpanUnion] = []
+        records: list[_Record] = []
         if step.data.get("llm_call_count") != 0:
-            spans.append(
-                InferenceSpan(
-                    span_info=self._span_info(step.span_id, agent.span_id, step.time, step.time),
-                    messages=messages,
-                    metadata=_inference_metadata(step.data, agent.config),
-                )
+            records.append(
+                _ModelCallRecord(step.span_id, agent.span_id, step.time, step.time, agent, step.data, messages)
             )
-        return spans + self._tool_spans(agent, step)
-
-    def _tool_spans(self, agent: _Agent, step: _Step) -> list[SpanUnion]:
         results = {result["source_call_id"]: result for result in _results(step.data) if result.get("source_call_id")}
-        spans: list[SpanUnion] = []
         for index, call in enumerate(step.data.get("tool_calls") or []):
-            span_id = f"{step.span_id}/call-{index}"
             result = results.get(call.get("tool_call_id")) or {}
-            spans.append(
-                ToolExecutionSpan(
-                    span_info=self._span_info(span_id, agent.span_id, step.time, step.time),
-                    tool_call=ToolCall(**_tool_call_fields(call)),
-                    tool_result=ToolResult(content=_text(result.get("content")), tool_call_id=call.get("tool_call_id")),
-                    agent_span_id=agent.span_id,
-                )
+            tool = _ToolCallRecord(
+                f"{step.span_id}/call-{index}", agent.span_id, step.time, step.time, agent, call, result
             )
-            spans += self._referenced_subagent_spans(agent, result, span_id, step.time)
-        return spans
+            records.append(tool)
+            records += self._subagent_records(tool, mapped)
+        return records
 
-    def _referenced_subagent_spans(
-        self, agent: _Agent, result: Mapping[str, Any], parent_span_id: str, time: datetime
-    ) -> list[SpanUnion]:
-        spans: list[SpanUnion] = []
-        for reference in result.get("subagent_trajectory_ref") or []:
-            subagent = agent.resolvable_subagents.get(reference.get("trajectory_id"))
+    def _subagent_records(self, tool: _ToolCallRecord, mapped: set[str]) -> list[_Record]:
+        records: list[_Record] = []
+        for reference in tool.result.get("subagent_trajectory_ref") or []:
+            subagent = tool.agent.resolvable_subagents.get(reference.get("trajectory_id"))
             if subagent is None:
                 logger.debug("reference=<%s> | skipped a subagent trajectory that is not embedded", reference)
-            elif reference["trajectory_id"] not in self.mapped:
-                spans += self.agent_spans(subagent, parent_span_id, time, agent.resolvable_subagents)
-        return spans
+            elif reference["trajectory_id"] not in mapped:
+                records += self._agent_records(
+                    subagent, tool.span_id, tool.start, tool.agent.resolvable_subagents, mapped
+                )
+        return records
 
-    def _unreferenced_subagent_spans(self, agent: _Agent, time: datetime) -> list[SpanUnion]:
-        spans: list[SpanUnion] = []
-        for trajectory_id, subagent in agent.subagents.items():
-            if trajectory_id not in self.mapped:
-                spans += self.agent_spans(subagent, agent.span_id, time, agent.resolvable_subagents)
-        return spans
+    def _convert_agent_invocation_span(
+        self, record: _AgentRecord, trace_id: str, session_id: str
+    ) -> AgentInvocationSpan:
+        native = [step for step in record.steps if not step.data.get("is_copied_context")]
+        prompt_steps = native if any(step.data.get("source") == _Source.USER for step in native) else record.steps
+        config = record.agent.config
+        return AgentInvocationSpan(
+            span_info=self._create_span_info(record, trace_id, session_id),
+            user_prompt=_first_message_text(prompt_steps, _Source.USER),
+            agent_response=_last_message_text(native, _Source.AGENT),
+            available_tools=_tool_configs(config),
+            system_prompt="\n\n".join(_step_text(step.data) for step in record.steps[: record.first_turn]) or None,
+            metadata={"agent_name": config["name"]} if config.get("name") else {},
+        )
 
-    def _span_info(self, span_id: str, parent_span_id: str | None, start: datetime, end: datetime) -> SpanInfo:
+    def _convert_inference_span(self, record: _ModelCallRecord, trace_id: str, session_id: str) -> InferenceSpan:
+        return InferenceSpan(
+            span_info=self._create_span_info(record, trace_id, session_id),
+            messages=record.messages,
+            metadata=_inference_metadata(record.step, record.agent.config),
+        )
+
+    def _convert_tool_execution_span(
+        self, record: _ToolCallRecord, trace_id: str, session_id: str
+    ) -> ToolExecutionSpan:
+        call_id = record.call.get("tool_call_id")
+        return ToolExecutionSpan(
+            span_info=self._create_span_info(record, trace_id, session_id),
+            tool_call=ToolCall(**_tool_call_fields(record.call)),
+            tool_result=ToolResult(content=_text(record.result.get("content")), tool_call_id=call_id),
+            agent_span_id=record.agent.span_id,
+        )
+
+    def _create_span_info(self, record: _Record, trace_id: str, session_id: str) -> SpanInfo:
         return SpanInfo(
-            trace_id=self.trace_id,
-            span_id=span_id,
-            session_id=self.session_id,
-            parent_span_id=parent_span_id,
-            start_time=start,
-            end_time=end,
+            trace_id=trace_id,
+            span_id=record.span_id,
+            session_id=session_id,
+            parent_span_id=record.parent_span_id,
+            start_time=record.start,
+            end_time=record.end,
         )
 
 
@@ -197,14 +271,6 @@ def _steps(
         time = parse_time(data["timestamp"]) if data.get("timestamp") else time
         steps.append(_Step(data=data, span_id=f"{span_id}/step-{position}", time=time))
     return steps
-
-
-def _embedded_subagents(trajectory: _Trajectory) -> dict[str, _Trajectory]:
-    return {
-        str(subagent["trajectory_id"]): subagent
-        for subagent in trajectory.get("subagent_trajectories") or []
-        if subagent.get("trajectory_id")
-    }
 
 
 def _text(value: Any) -> str:
