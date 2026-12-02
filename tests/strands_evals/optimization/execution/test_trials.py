@@ -19,7 +19,7 @@ from strands.types.exceptions import ModelThrottledException
 
 from strands_evals import Case
 from strands_evals.evaluators import Evaluator
-from strands_evals.optimization import Budget, InfrastructureError, TextValue, tunable
+from strands_evals.optimization import Budget, InfrastructureError, TextValue, Usage, tunable
 from strands_evals.optimization.declaration.tunable import _FactoryArgumentError
 from strands_evals.optimization.execution.rollout import default_rollout, make_task
 from strands_evals.optimization.execution.traces import TraceCapture
@@ -138,6 +138,29 @@ async def _plain(case):
 
 
 # scoring end to end
+
+
+async def test_should_keep_the_usage_a_task_reports_when_its_agent_runs_outside_the_process(traces):
+    reported = Usage(
+        tokens=900,
+        input_tokens=800,
+        output_tokens=100,
+        cache_read_tokens=600,
+        cache_write_tokens=50,
+        model_calls=3,
+        seconds=40.0,
+        models=["remote-model"],
+    )
+
+    async def remote(case):
+        return {"output": f"answer to {case.name}", "usage": reported}
+
+    runner = _runner(traces, MemoryCache(), _cases("a"), [Fixed(score=0.8)])
+
+    records, _ = await runner.run("cand", remote, ["a"], runs=1, allowance=0)
+
+    assert records[0].usage == reported
+    assert records[0].evaluations["Fixed"].score == 0.8
 
 
 async def test_a_candidate_scores_every_case_and_run(traces):
