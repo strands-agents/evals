@@ -563,10 +563,10 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
 
     Spans of an instrumentation scope with a mapper of its own (`_MAPPED_SCOPES`: LangChain, the OpenAI Agents SDK,
     ADK, OpenInference) are mapped by it, one scope at a time and each with its own first session id, so a trial
-    mixing frameworks keeps every agent, all in the order they finished. A mapper that raises is logged and its spans
-    left out. The other spans go
-    through `StrandsInMemorySessionMapper`, its convention read from the first span with `gen_ai.operation.name`,
-    since a span the rollout opened itself may finish first.
+    mixing frameworks keeps every agent, all in the order they finished. A scope whose spans can't be converted, or
+    whose mapper raises, is logged and its spans left out. The other spans go through `StrandsInMemorySessionMapper`,
+    its convention read from the first span with `gen_ai.operation.name`, since a span the rollout opened itself may
+    finish first.
 
     With `candidate` (from `_candidate_spans`), each span's `metadata[CANDIDATE_SPAN_KEY]` says whether it is in it.
     """
