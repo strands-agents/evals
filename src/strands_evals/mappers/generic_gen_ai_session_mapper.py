@@ -594,16 +594,20 @@ class GenericGenAISessionMapper(SessionMapper):
                     if part.get("type") == "text" and part.get("content"):
                         assistant_content.append(TextContent(text=part["content"]))
                     elif part.get("type") == "tool_call":
-                        arguments = part.get("arguments", {})
+                        arguments = part.get("arguments")
                         if isinstance(arguments, str):  # some instrumentors write the arguments as a JSON string
                             try:
                                 arguments = json.loads(arguments)
                             except json.JSONDecodeError:
-                                arguments = {"input": arguments}
+                                pass  # not JSON: kept as the text below
+                        if arguments is None:
+                            arguments = {}
+                        elif not isinstance(arguments, dict):
+                            arguments = {"input": arguments}
                         assistant_content.append(
                             ToolCallContent(
                                 name=part.get("name", ""),
-                                arguments=arguments if isinstance(arguments, dict) else {"input": arguments},
+                                arguments=arguments,
                                 tool_call_id=part.get("id"),
                             )
                         )

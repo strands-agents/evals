@@ -1593,7 +1593,14 @@ class TestUnconvertedSpanReparenting:
 
 @pytest.mark.parametrize(
     "arguments, expected",
-    [('{"order_id": "4001"}', {"order_id": "4001"}), ("not json", {"input": "not json"}), ('["a"]', {"input": ["a"]})],
+    [
+        ('{"order_id": "4001"}', {"order_id": "4001"}),
+        ("not json", {"input": "not json"}),
+        ('["a"]', {"input": ["a"]}),
+        ("null", {}),
+        (None, {}),
+        ("0", {"input": 0}),
+    ],
 )
 def test_tool_call_arguments_written_as_a_string_are_read(arguments, expected):
     messages = GenericGenAISessionMapper()._convert_message_list(
