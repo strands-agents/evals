@@ -1,0 +1,150 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "run-42",
+  "trajectory_id": "root",
+  "agent": {
+    "name": "coding-agent",
+    "version": "0.6.0",
+    "model_name": "claude-sonnet-4-6",
+    "tool_definitions": [
+      {
+        "type": "function",
+        "function": {
+          "name": "shell",
+          "description": "Run a shell command",
+          "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "research",
+          "description": "Ask a research subagent a question",
+          "parameters": {
+            "type": "object",
+            "properties": {"question": {"type": "string"}},
+            "required": ["question"]
+          }
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "timestamp": "2026-11-30T10:00:00Z",
+      "source": "system",
+      "message": "You are a careful coding agent."
+    },
+    {
+      "step_id": 2,
+      "timestamp": "2026-11-30T10:00:01Z",
+      "source": "user",
+      "message": "How many Python files are in the repo, and what does the README say about tests?"
+    },
+    {
+      "step_id": 3,
+      "timestamp": "2026-11-30T10:00:05Z",
+      "source": "agent",
+      "model_name": "claude-sonnet-4-6",
+      "message": "I will count the files and ask a subagent about the README.",
+      "reasoning_content": "Two separate questions, so I can run both at once.",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_shell_1",
+          "function_name": "shell",
+          "arguments": {"command": "find . -name '*.py' | wc -l"}
+        },
+        {
+          "tool_call_id": "call_research_1",
+          "function_name": "research",
+          "arguments": {"question": "What does the README say about tests?"}
+        }
+      ],
+      "observation": {
+        "results": [
+          {"source_call_id": "call_shell_1", "content": "42"},
+          {
+            "source_call_id": "call_research_1",
+            "content": "The README says to run hatch test.",
+            "subagent_trajectory_ref": [{"trajectory_id": "researcher-1", "session_id": "run-42"}]
+          }
+        ]
+      },
+      "metrics": {"prompt_tokens": 1200, "completion_tokens": 80, "cached_tokens": 1000}
+    },
+    {
+      "step_id": 4,
+      "timestamp": "2026-11-30T10:00:20Z",
+      "source": "agent",
+      "message": "There are 42 Python files. The README says to run hatch test.",
+      "metrics": {"prompt_tokens": 1400, "completion_tokens": 30, "cached_tokens": 1200}
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 2600,
+    "total_completion_tokens": 110,
+    "total_cached_tokens": 2200,
+    "total_steps": 4
+  },
+  "subagent_trajectories": [
+    {
+      "schema_version": "ATIF-v1.7",
+      "session_id": "run-42",
+      "trajectory_id": "researcher-1",
+      "agent": {
+        "name": "researcher",
+        "version": "0.6.0",
+        "model_name": "claude-haiku-4-5",
+        "tool_definitions": [
+          {
+            "type": "function",
+            "function": {
+              "name": "file_read",
+              "description": "Read a file",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "step_id": 1,
+          "timestamp": "2026-11-30T10:00:06Z",
+          "source": "user",
+          "message": "What does the README say about tests?"
+        },
+        {
+          "step_id": 2,
+          "timestamp": "2026-11-30T10:00:08Z",
+          "source": "agent",
+          "message": "",
+          "tool_calls": [
+            {"tool_call_id": "call_read_1", "function_name": "file_read", "arguments": {"path": "README.md"}}
+          ],
+          "observation": {
+            "results": [
+              {
+                "source_call_id": "call_read_1",
+                "content": [
+                  {"type": "text", "text": "## Testing"},
+                  {"type": "text", "text": "Run hatch test."}
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "step_id": 3,
+          "timestamp": "2026-11-30T10:00:12Z",
+          "source": "agent",
+          "message": "The README says to run hatch test."
+        }
+      ]
+    }
+  ]
+}
