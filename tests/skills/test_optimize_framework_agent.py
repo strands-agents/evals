@@ -22,6 +22,7 @@ import json
 from typing import Generic, TypeVar
 
 from opentelemetry import trace
+from pydantic import BaseModel, ConfigDict, Field
 
 T = TypeVar("T")
 BUILT = []
@@ -64,11 +65,29 @@ def plain(model):
     return {"model": model}
 
 
-class Throttled(Exception):
+class StatusError(Exception):
+    def __init__(self, status_code):
+        super().__init__(f"status {status_code}")
+        self.status_code = status_code
+
+
+class GoogleError(Exception):
+    def __init__(self, code):
+        super().__init__(f"code {code}")
+        self.code = code
+
+
+class APIConnectionError(Exception):
     pass
 
 
-Throttled.__name__ = "RateLimitError"
+class ByName(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    model_id: str = Field(alias="model")
+
+
+class Settings(BaseModel):
+    temperature: float = 0.5
 """
 
 
@@ -207,28 +226,105 @@ def test_a_knob_whose_call_the_file_never_makes_stops_the_build(framework):
         module.create_agent()
 
 
-async def test_a_transient_model_error_is_infrastructure_and_others_are_not(framework):
+@pytest.mark.parametrize(
+    ("error", "transient"),
+    [
+        ("StatusError(429)", True),
+        ("StatusError(408)", True),
+        ("StatusError(503)", True),
+        ("StatusError(400)", False),
+        ("GoogleError(429)", True),
+        ("GoogleError(404)", False),
+        ("APIConnectionError('lost')", True),
+        ("ValueError('bad answer')", False),
+    ],
+)
+async def test_a_transient_model_error_is_infrastructure_and_others_are_not(framework, error, transient):
     folder, name = framework
     module = _load(
         _copy(
             folder, name, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER
         )
     )
-    errors = importlib.import_module(name)
+    raised = eval(error, vars(importlib.import_module(name)) | {"ValueError": ValueError})
 
-    async def throttled(agent, prompt):
-        raise errors.Throttled("429")
+    async def failing(agent, prompt):
+        raise raised
 
-    async def broken(agent, prompt):
-        raise ValueError("bad answer")
+    module.run = failing
+    with pytest.raises(InfrastructureError if transient else type(raised)):
+        await module.rollout(module.create_agent, Case(name="c", input="hi"))
 
-    case = Case(name="c", input="hi")
-    module.run = throttled
-    with pytest.raises(InfrastructureError, match="429"):
-        await module.rollout(module.create_agent, case)
-    module.run = broken
-    with pytest.raises(ValueError, match="bad answer"):
-        await module.rollout(module.create_agent, case)
+
+def test_a_knob_on_a_call_inside_another_calls_arguments_is_counted_first(framework):
+    # The inner call runs first, so call 0 is the billing agent: a KNOBS entry written for the outer one stops the
+    # build, the baseline's included, instead of changing the wrong agent.
+    agent_code = 'from FW import Agent\nagent = Agent("triage", "Route.", model=Agent("billing", "Bill."))\n'
+    wrong = _load(
+        _copy(
+            *framework, agent_code, '{"instructions": ("FW:Agent", 0, "instructions", "Route.")}', INSTRUCTIONS_MARKER
+        )
+    )
+    right = _load(
+        _copy(
+            *framework, agent_code, '{"instructions": ("FW:Agent", 1, "instructions", "Route.")}', INSTRUCTIONS_MARKER
+        )
+    )
+
+    with pytest.raises(ValueError, match="passes 'Bill.'"):
+        wrong.create_agent()
+    agent = right.create_agent.bind({"instructions": "NEW"})()
+    assert (agent.instructions, agent.model.instructions) == ("NEW", "Bill.")
+
+
+def test_a_knob_the_call_cant_take_stops_the_baseline_too(framework):
+    # So the probe, which builds the baseline, finds a misspelled argument before the run.
+    knobs = '{"instructions": ("FW:Agent", 0, "instrucions", "Be brief.")}'
+    module = _load(
+        _copy(*framework, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', knobs, INSTRUCTIONS_MARKER)
+    )
+
+    with pytest.raises(TypeError, match="takes no argument 'instrucions'"):
+        module._build({})
+
+
+def test_a_knob_passed_by_a_pydantic_fields_name_reaches_the_call(framework):
+    knobs = '{"model": ("FW:ByName", 0, "model_id", "a")}'  # the signature only knows the alias `model`
+    module = _load(
+        _copy(
+            *framework,
+            'from FW import ByName\nagent = ByName(model_id="a")\n',
+            knobs,
+            '{"model": OneOf("a", "b", default="a")}',
+        )
+    )
+
+    assert module.create_agent().model_id == "a"
+    assert module.create_agent.bind({"model": "b"})().model_id == "b"
+
+
+async def test_a_file_that_calls_asyncio_run_builds_inside_a_running_loop(framework):
+    agent_code = (
+        "import asyncio\nfrom FW import Agent\n"
+        'async def load():\n    return "Be brief."\n'
+        'agent = Agent("s", asyncio.run(load()))\n'
+    )
+    module = _load(_copy(*framework, agent_code, INSTRUCTIONS, INSTRUCTIONS_MARKER))
+
+    assert module.create_agent.bind({"instructions": "NEW"})().instructions == "NEW"
+
+
+def test_a_tuned_class_works_in_a_union_and_as_a_pydantic_field(framework):
+    agent_code = (
+        "from FW import Settings\nfrom pydantic import BaseModel\n"
+        "Optional = Settings | None\n"
+        "class Config(BaseModel):\n    settings: Settings\n"
+        "agent = Config(settings=Settings(temperature=0.5)).settings\n"
+    )
+    knobs = '{"temperature": ("FW:Settings", 0, "temperature", 0.5)}'
+    module = _load(_copy(*framework, agent_code, knobs, '{"temperature": Float(0.0, 1.0, default=0.5)}'))
+
+    assert module.create_agent.bind({"temperature": 0.9})().temperature == 0.9
 
 
 def test_the_probe_reports_what_the_optimizer_reads(framework):

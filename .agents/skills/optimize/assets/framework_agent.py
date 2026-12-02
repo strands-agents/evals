@@ -9,17 +9,29 @@ or through the instrumentors in INSTRUMENTORS.
 read from its spans (the skill's probe, SKILL.md step 2).
 """
 
+import asyncio
 import inspect
+import json
 import os
 import runpy
 import sys
 import threading
 import typing
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from importlib import import_module
 from pathlib import Path
 
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
 from strands_evals.optimization import Float, InfrastructureError, Int, OneOf, TextValue, tunable  # noqa: F401
+
+# The usage and trajectory a run reads from its spans, for the probe
+from strands_evals.optimization.execution.traces import _session, _usage
+from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
 
 # Edit: the agent file (SKILL.md step 1).
 AGENT_FILE = "/absolute/path/agent.py"
@@ -30,16 +42,17 @@ INSTRUMENTORS = ["opentelemetry.instrumentation.openai_agents:OpenAIAgentsInstru
 # the OpenAI Agents SDK, the line below keeps its tracing on for the instrumentor without exporting traces to OpenAI.
 import_module("agents").set_trace_processors([])
 # Edit: one entry per knob (SKILL.md step 2, Build): the callable the file calls, as "module:name" from the file's own
-# import (ex. `from agents import Agent` is "agents:Agent"), which of its calls (from 0, in the order the file makes
-# them), the argument the knob changes, and that argument's current value in that call.
+# import (ex. `from agents import Agent` is "agents:Agent"), which of its calls (from 0, in the order Python makes them:
+# a call inside another call's arguments comes first), the argument the knob changes, and that argument's current value
+# in that call. Every build checks that call still passes that value, so a wrong entry stops the probe.
 KNOBS = {
     "instructions": ("agents:Agent", 0, "instructions", "You answer questions."),
-    "temperature": ("agents:ModelSettings", 0, "temperature", 0.8),
+    "max_tokens": ("agents:ModelSettings", 0, "max_tokens", 1024),
 }
 # Edit: one marker per knob of KNOBS, by the same name (SKILL.md step 2, Build).
 MARKERS = {
     "instructions": TextValue(default=KNOBS["instructions"][3]),
-    "temperature": Float(0.0, 1.0, default=KNOBS["temperature"][3]),
+    "max_tokens": Int(256, 4096, default=KNOBS["max_tokens"][3]),
 }
 
 
@@ -63,19 +76,11 @@ for _instrumentor in INSTRUMENTORS:
 _LOCK = threading.Lock()  # the callables are swapped while the file runs
 _AGENT_PATH = os.path.realpath(AGENT_FILE)
 _RUN = ContextVar("framework_agent_run", default=None)  # (calls made so far per callable, changes) while it runs
-# Errors from model clients that a re-run can fix (throttling, outages, lost connections), by class name: the names
-# OpenAI's, Anthropic's, LiteLLM's, and Google's clients and httpx use
-_TRANSIENT = {
-    "RateLimitError",
-    "APIConnectionError",
-    "APITimeoutError",
-    "InternalServerError",
-    "ServiceUnavailableError",
-    "ResourceExhausted",
-    "ServiceUnavailable",
-    "ConnectError",
-    "ConnectTimeout",
-}
+# A model client's error a re-run can fix: an HTTP status of a timeout, a conflict, throttling, or the service's own
+# failure (the ones OpenAI's clients retry), or, for an error with no status, a lost connection or a timeout by class
+# name (OpenAI's and Anthropic's clients, LiteLLM, httpx)
+_TRANSIENT_STATUS = {408, 409, 429}
+_TRANSIENT_NAMES = {"APIConnectionError", "APITimeoutError", "NetworkError", "TimeoutException"}
 
 
 class _Swapped:
@@ -98,13 +103,22 @@ class _Swapped:
             counts, changes = run_state
             index = counts.get(self._target, 0)
             counts[self._target] = index + 1
-            for name, (of, at, argument, _) in KNOBS.items():
-                if of == self._target and at == index and name in changes:
-                    args, kwargs = _with(self._real, args, kwargs, argument, changes[name])
+            for name, (of, at, _, _) in KNOBS.items():
+                if of == self._target and at == index:
+                    args, kwargs = _with(self._real, args, kwargs, name, changes.get(name, _KEEP))
         return self._real(*args, **kwargs)
 
     def __getitem__(self, item):
         return _Swapped(self._target, self._real[item])
+
+    def __or__(self, other):  # ex. an annotation `Settings | None`
+        return self._real | other
+
+    def __ror__(self, other):
+        return other | self._real
+
+    def __get_pydantic_core_schema__(self, source, handler):  # a pydantic model's field typed with the class
+        return handler.generate_schema(self._real)
 
     def __mro_entries__(self, bases):
         return (self._real,)
@@ -119,27 +133,64 @@ class _Swapped:
         return getattr(self._real, name)
 
 
-def _with(real, args, kwargs, argument, value):
-    """The call's arguments with `argument` set to `value`, whether the file passed it by position, keyword, or not."""
+_KEEP = object()  # a knob left at its current value
+_UNKNOWN = object()  # an argument the call doesn't pass and whose default isn't known
+
+
+def _with(real, args, kwargs, knob, value):
+    """The call's arguments with the knob's argument set to `value` (unchanged for `_KEEP`), whether the file passed it
+    by position, keyword, or not; raises when the call passes another value than KNOBS says it does."""
+    _, at, argument, current = KNOBS[knob]
     try:  # a generic class's alias (ex. `Agent[Context]`) takes its class's arguments
         signature = inspect.signature(typing.get_origin(real) or real)
-    except (TypeError, ValueError):  # no signature to bind to: set it by keyword
+        bound = signature.bind_partial(*args, **kwargs)
+    except (TypeError, ValueError):  # no signature, or one without the names the call uses (ex. pydantic's by name)
+        signature = None
+    if signature is None:
+        found = kwargs.get(argument, _UNKNOWN)
+    else:
+        parameter = signature.parameters.get(argument)
+        var_keyword = next((p.name for p in signature.parameters.values() if p.kind is p.VAR_KEYWORD), None)
+        if parameter is not None and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+            default = _UNKNOWN if parameter.default is parameter.empty else parameter.default
+            found = bound.arguments.get(argument, default)
+        elif var_keyword is not None:  # it goes in **kwargs (ex. `init_chat_model(model, **kwargs)`)
+            found = bound.arguments.get(var_keyword, {}).get(argument, _UNKNOWN)
+        else:
+            raise TypeError(f"{real!r} takes no argument {argument!r}; check KNOBS[{knob!r}]")
+    if found is not _UNKNOWN and found != current:
+        raise ValueError(
+            f"KNOBS[{knob!r}] says call {at} of {KNOBS[knob][0]} passes {argument}={current!r}, but it passes "
+            f"{found!r}; calls are counted in the order Python makes them (a call inside another call's arguments "
+            "comes first), so check the call number and the value"
+        )
+    if value is _KEEP:
+        return args, kwargs
+    if signature is None:
         return args, {**kwargs, argument: value}
-    bound = signature.bind_partial(*args, **kwargs)
-    parameter = signature.parameters.get(argument)
     if parameter is not None and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
         bound.arguments[argument] = value
-        return bound.args, bound.kwargs
-    # Not a named parameter: it goes in **kwargs (ex. `init_chat_model(model, **kwargs)`), or the call can't take it.
-    var_keyword = next((p.name for p in signature.parameters.values() if p.kind is p.VAR_KEYWORD), None)
-    if var_keyword is None:
-        raise TypeError(f"{real!r} takes no argument {argument!r}; check KNOBS")
-    bound.arguments[var_keyword] = {**bound.arguments.get(var_keyword, {}), argument: value}
+    else:
+        bound.arguments[var_keyword] = {**bound.arguments.get(var_keyword, {}), argument: value}
     return bound.args, bound.kwargs
 
 
 def _build(changes):
-    """Run the agent file again with `changes`; return its `agent`."""
+    """Run the agent file again with `changes`; return its `agent`.
+
+    In a running event loop (a trial's rollout, the optimizer's check that a candidate builds) the file runs in a
+    thread of its own, so a file that calls `asyncio.run` itself (ex. to load an MCP client's tools) still works.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _run_file(changes)
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(_run_file, changes).result()
+
+
+def _run_file(changes):
+    """`_build`'s work, in the thread that runs the file."""
     targets = {of for of, _, _, _ in KNOBS.values()}
     modules = {target: import_module(target.split(":")[0]) for target in targets}
     reals = {target: getattr(modules[target], target.split(":")[1]) for target in targets}
@@ -179,25 +230,25 @@ async def rollout(agent_factory, case):
     try:
         output = await run(agent_factory(), case.input)
     except Exception as err:
-        if any(cls.__name__ in _TRANSIENT for cls in type(err).__mro__):
+        if _transient(err):
             raise InfrastructureError(f"{type(err).__name__}: {err}") from err
         raise
     return {"output": str(output)}
 
 
+def _transient(err):
+    """Whether a model client's error is one a re-run can fix (`_TRANSIENT_STATUS`, `_TRANSIENT_NAMES`)."""
+    for status in (getattr(err, "status_code", None), getattr(getattr(err, "response", None), "status_code", None)):
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status in _TRANSIENT_STATUS or status >= 500
+    code = getattr(err, "code", None)  # Google's clients: the HTTP status
+    if isinstance(code, int) and not isinstance(code, bool) and 400 <= code < 600:
+        return code in _TRANSIENT_STATUS or code >= 500
+    return any(cls.__name__ in _TRANSIENT_NAMES for cls in type(err).__mro__)
+
+
 def _probe(prompt):
     """Run the file's agent once on `prompt`; what the optimizer would read from its spans."""
-    import asyncio
-
-    from opentelemetry import trace
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
-    # The usage and trajectory a run reads from its spans
-    from strands_evals.optimization.execution.traces import _session, _usage
-    from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
-
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -235,9 +286,6 @@ def _probe(prompt):
 
 
 if __name__ == "__main__":
-    import json
-    import os
-
     # Whatever the agent prints (ex. a model client's log lines) goes to stderr, so stdout holds only the report.
     sys.stdout.flush()
     stdout = os.dup(1)
