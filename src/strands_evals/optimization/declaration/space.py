@@ -79,10 +79,9 @@ class ParamInfo:
     always None.
 
     `min_value` / `max_value` are the inclusive bounds of an `Int` / `Float`. `size_cap` is a text
-    value's limit in characters; for a curated `SkillLibrary` (kind `"skill_library"`) it is only the
-    explicit one, applied to each `SKILL.md`, since each skill's default limit depends on its own
-    baseline (`max(10000, 3 * len(baseline))`). Fields after `default` default to None (`log` to False),
-    so each kind sets only its own.
+    value's limit in characters; for a `"skill_library"` only the explicit one, since each skill's
+    default depends on its own baseline. Fields after `default` default to None (`log` to False), so
+    each kind sets only its own.
     """
 
     key: str
@@ -151,16 +150,7 @@ class Space:
         for key, library in self._files.items():
             if not isinstance(library, _CuratedLibrary):
                 continue
-            inside = [
-                k
-                for k, m in self._files.items()
-                if k != key
-                and (
-                    m.path.is_relative_to(library.path)
-                    or isinstance(m, _CuratedLibrary)
-                    and library.path.is_relative_to(m.path)
-                )
-            ]
+            inside = [k for k, m in self._files.items() if k != key and m.path.is_relative_to(library.path)]
             if inside:
                 raise TypeError(
                     f"{key}: {inside[0]} is inside the curated library {library.path}, whose value decides "

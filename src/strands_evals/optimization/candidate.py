@@ -161,7 +161,6 @@ def diff(space: Space, base: Candidate, other: Candidate, *, root: Path) -> str:
             from_label, to_label = f"a/{relative}", f"b/{relative}"
         else:
             from_label = to_label = path.as_posix()
-        # A file on one side only is a curated library's skill that the other side lacks.
         from_label = "/dev/null" if before is None else from_label
         to_label = "/dev/null" if after is None else to_label
         hunks.extend(_unified(before or "", after or "", from_label, to_label))

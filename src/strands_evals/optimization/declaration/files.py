@@ -371,7 +371,6 @@ class SkillLibrary(_Marker):
             raise TypeError(f"SkillLibrary path must be a str or Path, got {path!r}")
         if not isinstance(curate, bool):
             raise TypeError(f"SkillLibrary curate must be a bool, got {curate!r}")
-        self.curate = curate
         self._curated: _CuratedLibrary | None = None  # the whole library's value, with curate=True
         if curate:
             if only is not None:
@@ -386,7 +385,6 @@ class SkillLibrary(_Marker):
                 )
             self.size_cap = size_cap
             self.edit_instructions = edit_instructions
-            self._members: dict[str, _SkillFile] = {}
             self._curated = _CuratedLibrary(self.path, size_cap, edit_instructions)
             return
         if only is not None and not (isinstance(only, (list, tuple)) and all(isinstance(name, str) for name in only)):
@@ -546,11 +544,7 @@ class _CuratedLibrary(_Marker):
             if len(text) > cap:
                 problems.append(f"{name}: {len(text)} characters, over the size_cap of {cap}")
             try:
-                text.encode("utf-8")
                 skill_name = _skill_name(text)
-            except UnicodeEncodeError:
-                problems.append(f"{name}: not valid Unicode text (contains a lone surrogate)")
-                continue
             except ValueError as error:
                 problems.append(f"{name}: {error}")
                 continue
@@ -565,13 +559,10 @@ class _CuratedLibrary(_Marker):
         return max(10000, 3 * len(self._baseline_skills.get(name, "")))
 
     def write(self, value: str, target: Path) -> None:
-        """Make `target`, the library's folder in a candidate's copy, hold `value`'s skills, and no other.
+        """Make `target`, the library's folder in a candidate's copy, hold exactly `value`'s skills.
 
-        Every skill folder of `target` the value leaves out is removed, one added to the directory after
-        declaration included (a symlinked one is unlinked); each skill in the value gets its `SKILL.md`
-        written, a new one in a new folder, a revised one keeping its other files. A folder that became a
-        symlink after declaration is replaced, so nothing is written through it. A `SKILL.md` that
-        already holds its text keeps the original's bytes.
+        Other skill folders are removed (a symlink is unlinked, never written through); each skill gets
+        its `SKILL.md` written, a revised one keeping its other files.
         """
         skills = self._parse(value)
         for child in sorted(target.iterdir()):
