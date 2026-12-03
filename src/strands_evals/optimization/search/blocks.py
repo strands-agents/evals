@@ -587,10 +587,10 @@ class Search:
         for info in params:
             if info.key in owner:
                 continue
-            if info.kind == "skill_library":
+            if info.kind == "skills":
                 raise ValueError(
                     f"{info.key} is a SkillLibrary(curate=True), which no default block proposes; put it in a "
-                    "Block whose proposer's kinds include 'skill_library'"
+                    "Block whose proposer's kinds include 'skills'"
                 )
             if info.kind == "text":
                 defaults.setdefault("text", []).append(info.key)
@@ -624,7 +624,7 @@ _GROUPS: dict[str, frozenset[str]] = {
     "structure": frozenset({"choice"}),
     "numbers": frozenset({"int", "float", "one_of"}),
     "text": frozenset({"text"}),
-    "skills": frozenset({"skill_library"}),
+    "skills": frozenset({"skills"}),
 }  # the kinds of keys a block may hold to be named after its group
 
 

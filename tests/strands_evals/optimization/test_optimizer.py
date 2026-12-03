@@ -3915,7 +3915,7 @@ async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path
 class Curator(Proposer):
     """Adds one skill to the parent's library per patch, named after the iteration."""
 
-    kinds = frozenset({"skill_library"})
+    kinds = frozenset({"skills"})
 
     async def propose(self, request):
         patches = []
@@ -3972,7 +3972,7 @@ async def test_a_curated_library_is_searched_through_its_values(tmp_path):
     assert sorted(p.parent.name for p in copy.rglob("SKILL.md")) == ["skill-1-0-0", "skill-2-0-0", "triage"]
     # run.json records the default as a hash, as for text.
     (info,) = json.loads((optimizer.run_dir / "run.json").read_text())["space"]
-    assert info["kind"] == "skill_library" and set(info["default"]) == {"sha256", "length"}
+    assert info["kind"] == "skills" and set(info["default"]) == {"sha256", "length"}
 
 
 async def test_a_killed_curated_run_resumes_to_the_same_result(tmp_path):

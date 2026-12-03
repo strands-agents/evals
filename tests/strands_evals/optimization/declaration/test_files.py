@@ -1261,7 +1261,7 @@ def _in_copy(space, values, directory, library):
 def test_a_curated_library_is_one_key_whose_value_is_its_skills_text(library):
     space = _curated(library)
     (info,) = space.params()
-    assert (info.key, info.name, info.kind, info.size_cap) == ("skills", "skills", "skill_library", None)
+    assert (info.key, info.name, info.kind, info.size_cap) == ("skills", "skills", "skills", None)
     assert json.loads(info.default) == {
         "billing": skill_text("billing", "Answer billing questions."),
         "triage": skill_text("triage", "Sort incoming tickets."),

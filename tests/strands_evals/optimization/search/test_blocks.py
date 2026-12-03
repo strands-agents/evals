@@ -179,7 +179,7 @@ def test_json_numbers_and_booleans_go_to_the_numbers_block_and_json_text_to_text
 
 
 class Curator(Fake):
-    kinds = frozenset({"skill_library"})
+    kinds = frozenset({"skills"})
 
 
 def _curated_space(tmp_path):

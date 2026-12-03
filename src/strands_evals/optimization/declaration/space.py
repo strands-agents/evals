@@ -48,9 +48,9 @@ Marker: TypeAlias = (
     Int | Float | OneOf | TextValue | Component | Choice | FileText | JsonField | SkillLibrary | ToolDescriptions
 )
 
-ParamKind = Literal["int", "float", "one_of", "choice", "text", "skill_library"]
+ParamKind = Literal["int", "float", "one_of", "choice", "text", "skills"]
 # Kinds whose value is text a proposer rewrites: the score model's "rewritten" factor, the diff, run.json's hashes.
-TEXT_LIKE_KINDS: frozenset[ParamKind] = frozenset({"text", "skill_library"})
+TEXT_LIKE_KINDS: frozenset[ParamKind] = frozenset({"text", "skills"})
 # A file-backed key's marker: one file's text, or a curated library's directory.
 _FileMarker: TypeAlias = FileText | JsonField | _SkillFile | _CuratedLibrary
 
@@ -79,7 +79,7 @@ class ParamInfo:
     always None.
 
     `min_value` / `max_value` are the inclusive bounds of an `Int` / `Float`. `size_cap` depends on
-    the kind: for `"text"` it caps the whole value's length in characters; for `"skill_library"` it
+    the kind: for `"text"` it caps the whole value's length in characters; for `"skills"` it
     caps each skill's `SKILL.md`, not the JSON value, and is None unless given explicitly. With none,
     each skill's cap is `max(10000, 3 * len(its baseline text))` (10000 for a new skill). Fields after
     `default` default to None (`log` to False), so each kind sets only its own.
@@ -481,7 +481,7 @@ def _flatten(name: str, marker: Marker) -> list[ParamInfo]:
             ParamInfo(
                 name,
                 name,
-                "skill_library",
+                "skills",
                 marker._curated.default,
                 size_cap=marker.size_cap,
                 edit_instructions=marker.edit_instructions,
