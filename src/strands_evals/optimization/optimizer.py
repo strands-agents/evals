@@ -506,10 +506,11 @@ class Optimizer:
         """Score the baseline, run the search until it stops, then the end phase.
 
         Strands runs each Bedrock model call and each sync tool call in a thread of the running loop's
-        default executor (`asyncio.to_thread`), which asyncio sizes min(32, cpus + 4). When that executor has
-        fewer threads than `max_workers`, trials can wait for a thread, and their `Usage.seconds` then
-        include the wait, so this warns; give the loop a larger executor first (`loop.set_default_executor`).
-        `run()` sizes its own loop's executor.
+        default executor (`asyncio.to_thread`), which asyncio sizes min(32, cpus + 4). A trial waiting for a
+        thread has the wait counted in its `Usage.seconds`. This warns when that executor has fewer threads than
+        `max_workers`, a lower bound: one trial can hold several threads at once, so a larger executor can still
+        make trials wait, and a rollout that uses no threads never waits. Give the loop a larger executor first
+        (`loop.set_default_executor`); `run()` sizes its own loop's executor.
 
         The run directory is locked (`RunDirectory.lock`) until this returns or raises: a resumed run before its
         first write, a new run as soon as it is created.
@@ -537,7 +538,8 @@ class Optimizer:
             warnings.warn(
                 f"the event loop's default executor has {threads} threads but max_workers is {self._max_workers}: "
                 "Strands runs each Bedrock model call (judges' included) and each sync tool call in a thread of it, "
-                "so trials can wait for a thread and their measured seconds then include the wait; before run_async, "
+                "so trials that call these will wait for a thread and their measured seconds include the wait (one "
+                "trial can hold several threads, so a larger executor can still be too small); before run_async, "
                 "give the loop a larger one, e.g. "
                 f"loop.set_default_executor(ThreadPoolExecutor({_executor_threads(self._max_workers)}))",
                 UserWarning,
