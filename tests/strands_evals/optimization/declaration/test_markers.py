@@ -1,10 +1,11 @@
 import functools
+import threading
 
 import pytest
 from strands import tool
 from strands.agent.conversation_manager import SlidingWindowConversationManager
 
-from strands_evals.optimization import Float, Int, OneOf, TextValue, choice, component, tool_descriptions
+from strands_evals.optimization import Float, Int, JsonChoice, OneOf, TextValue, choice, component, tool_descriptions
 from strands_evals.optimization.declaration.markers import _default_size_cap, _ValueMarker
 
 
@@ -173,6 +174,60 @@ def test_component_builds_fresh_instances():
     first, second = declared.build({"window_size": 5}), declared.build({"window_size": 5})
     assert first is not second
     assert first.window_size == 5
+
+
+class Keeper:
+    def __init__(self, size: int = 4, history=None, also=None):
+        self.size = size
+        self.history = history
+        self.also = also
+
+
+def test_component_gives_every_build_its_own_copy_of_the_fixed_kwargs():
+    history = [["declared"]]
+    declared = component(Keeper, size=Int(1, 10), history=history, also=history)
+    first, second = declared.build({"size": 2}), declared.build({"size": 3})
+    assert first.history == second.history == [["declared"]]
+    assert first.history is not history and first.history is not second.history
+    assert first.history[0] is not history[0]
+    assert first.also is first.history  # two kwargs naming one object still name one object in a build
+    first.history[0].append("first trial")
+    assert second.history == [["declared"]] and history == [["declared"]]
+
+
+def test_component_probe_build_leaves_the_declared_fixed_kwargs_unchanged():
+    class Appends:
+        def __init__(self, seen):
+            seen.append("built")
+
+    seen = []
+    declared = component(Appends, seen=seen)
+    declared.build({})
+    assert seen == []
+
+
+class Locked:
+    def __init__(self, lock=None):
+        self.lock = lock
+
+
+def test_component_with_a_fixed_kwarg_that_cant_be_copied_fails_at_declaration():
+    with pytest.raises(TypeError, match=r"component\(Locked\): lock= can't be deep-copied") as raised:
+        component(Locked, lock=threading.Lock())
+    assert "pass component() a function that builds the object and its lock on each call" in str(raised.value)
+    assert "rejects its own defaults" not in str(raised.value)
+    assert raised.value.__cause__ is not None
+
+
+class Recursive:
+    def __deepcopy__(self, memo):
+        raise RecursionError("maximum recursion depth exceeded")
+
+
+def test_component_reports_any_copy_error_as_a_type_error():
+    with pytest.raises(TypeError, match=r"lock= can't be deep-copied \(RecursionError: maximum") as raised:
+        component(Locked, lock=Recursive())
+    assert isinstance(raised.value.__cause__, RecursionError)
 
 
 def test_component_whose_constructor_rejects_its_defaults_fails_at_declaration():
@@ -366,6 +421,13 @@ def test_choice_takes_fixed_values_by_keyword_as_is():
     assert declared.alternatives["preset"] is marker
 
 
+def test_choice_with_a_fixed_value_that_cant_be_copied_fails_at_declaration():
+    with pytest.raises(TypeError, match=r"choice\(held=...\) can't be deep-copied") as raised:
+        choice(on=component(Manager), held=Locked(threading.Lock()))
+    assert "declare it with component() so each build constructs one" in str(raised.value)
+    assert raised.value.__cause__ is not None
+
+
 def test_choice_rejects_a_positional_fixed_value():
     with pytest.raises(TypeError, match="by keyword"):
         choice(component(Manager), None)  # type: ignore[arg-type]
@@ -393,3 +455,37 @@ def test_value_markers_fill_a_default_into_a_copy(marker, default):
     filled = marker._with_default(default)
     assert type(filled) is type(marker) and filled.default == default
     assert marker.default is not default  # the declared marker is left unfilled
+
+
+# --- JsonChoice ---
+
+
+def test_json_choice_carries_options_as_canonical_json():
+    marker = JsonChoice({"b": 2, "a": 1}, ["read"], "auto", default={"a": 1, "b": 2})
+    assert marker.options == ('{"a":1,"b":2}', '["read"]', '"auto"')
+    assert marker.default == '{"a":1,"b":2}'  # key order never splits one value into two options
+
+
+def test_json_choice_fills_a_parameter_default_as_canonical_json():
+    assert JsonChoice([], ["read"])._with_default(["read"]).default == '["read"]'
+    assert JsonChoice((), ("read",))._with_default(()).default == "[]"  # a tuple reads as its JSON array
+
+
+@pytest.mark.parametrize(
+    ("make", "match"),
+    [
+        (lambda: JsonChoice([], object()), "must be JSON values"),
+        (lambda: JsonChoice([float("nan")]), "must be JSON values"),
+        (lambda: JsonChoice({"a": 1, "b": 2}, {"b": 2, "a": 1}), "distinct"),
+        (lambda: JsonChoice([], ["read"], default=["write"]), "not one of"),
+        (lambda: JsonChoice([], ["read"], default=object()), "must be JSON values"),
+    ],
+)
+def test_json_choice_rejects_bad_declarations(make, match):
+    with pytest.raises(TypeError, match=match):
+        make()
+
+
+def test_component_rejects_a_json_choice_kwarg():
+    with pytest.raises(TypeError, match="JsonChoice.*own marker"):
+        component(Manager, window_size=JsonChoice([1], [2]))

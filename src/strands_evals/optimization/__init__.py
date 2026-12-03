@@ -29,6 +29,7 @@ from ..types.optimization import (
     ObservationOutcome,
     PairedComparison,
     Patch,
+    PickOutcome,
     ProposalOutcome,
     Range,
     SplitName,
@@ -43,14 +44,14 @@ from ..types.optimization import (
 )
 from .candidate import Candidate
 from .declaration.files import FileText, JsonField, SkillLibrary
-from .declaration.markers import Choice, Component, Float, Int, OneOf, TextValue, choice, component
+from .declaration.markers import Choice, Component, Float, Int, JsonChoice, OneOf, TextValue, choice, component
 from .declaration.space import FileSource, Marker, ParamInfo, ParamKind, Space
 from .declaration.tools import ToolDescriptions, tool_descriptions
 from .declaration.tunable import BuildContext, TunableFactory, tunable
 from .end_phase import FinalPick
 from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn
 from .execution.status import InfrastructureError
-from .optimizer import Optimizer
+from .optimizer import Optimizer, ProposerError
 from .result import CandidateView, Grain, OptimizationResult
 from .score_model.bayesbench import BayesBenchModel
 from .score_model.design import design
@@ -113,6 +114,7 @@ __all__ = [
     "Int",
     "IterationRecord",
     "Joint",
+    "JsonChoice",
     "JsonField",
     "LabelOutcome",
     "LowerBound",
@@ -136,10 +138,12 @@ __all__ = [
     "ParamKind",
     "Pareto",
     "Patch",
+    "PickOutcome",
     "PickRule",
     "ProposalOutcome",
     "ProposalRequest",
     "Proposer",
+    "ProposerError",
     "Range",
     "Reflection",
     "RolloutFn",

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import shutil
 import stat
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +28,19 @@ from .files import (
     _outer_folders,
     _SkillFile,
 )
-from .markers import _UNSET, Choice, Component, Float, Int, OneOf, TextValue, _default_size_cap, _is_option, choice
+from .markers import (
+    _UNSET,
+    Choice,
+    Component,
+    Float,
+    Int,
+    JsonChoice,
+    OneOf,
+    TextValue,
+    _default_size_cap,
+    _is_option,
+    choice,
+)
 from .tools import ToolDescriptions
 
 Marker: TypeAlias = (
@@ -228,17 +242,19 @@ class Space:
     def resolve(self, name: str, values: Values, workspace: Path | None) -> Any:
         """What the factory receives for one declared name: a fresh component, a value, or a path.
 
-        - A choice: a new instance of the chosen component, e.g. `Summary(ratio=0.5)`, or the chosen
-          fixed value as is.
+        - A choice: a new instance of the chosen component, e.g. `Summary(ratio=0.5)`, or a deep
+          copy of the chosen fixed value.
         - `tool_descriptions`: new copies of the tools with the candidate's descriptions.
         - `FileText(as_path=True)`: the path of the file inside `workspace`, or the original path
           when `workspace` is None (the plain call).
         - `SkillLibrary`: the path of the directory inside `workspace`, or the original directory
           when `workspace` is None.
+        - `JsonChoice`: the chosen option decoded from its canonical JSON text, e.g. `["read"]`.
         - Any other marker: the value itself, e.g. `0.2` or the prompt text.
 
         `values` must already pass `validate`; nothing is checked here. A component's fixed kwargs
-        pass through as is, so every build shares those objects.
+        and a fixed alternative are deep-copied on every call (see `component()`). Each call copies
+        on its own, so an object two declared names both hold becomes one copy per name.
 
         Args:
             name: A declared name (`"manager"`), not a flat key (`"manager.Summary.ratio"`).
@@ -252,12 +268,14 @@ class Space:
             label = cast(str, values[name])
             alternative = marker.alternatives[label]
             if not isinstance(alternative, Component):
-                return alternative
+                return copy.deepcopy(alternative)
             return alternative.build({arg: values[f"{name}.{label}.{arg}"] for arg in alternative.tunable})
         if isinstance(marker, ToolDescriptions):
             return marker.build({tool: cast(str, values[f"{name}.{tool}"]) for tool in marker.tools})
         if isinstance(marker, SkillLibrary) or (isinstance(marker, FileText) and marker.as_path):
             return marker.path if workspace is None else workspace / _location_in_copy(self._copy_folders, marker.path)
+        if isinstance(marker, JsonChoice):
+            return json.loads(cast(str, values[name]))
         return values[name]
 
     def create_candidate_copy(self, values: Values, directory: Path) -> Path:
@@ -523,11 +541,21 @@ _COPY_MARKER = ".candidate-copy"
 
 
 def _read_marker(directory: Path) -> str | None:
-    """The values key a finished copy at `directory` holds, or None when there is no finished copy."""
-    try:
-        return (directory / _COPY_MARKER).read_bytes().decode("ascii")
-    except (FileNotFoundError, NotADirectoryError):
-        return None
+    """The values key a finished copy at `directory` holds, or None when there is no finished copy.
+
+    Windows can refuse to open the marker for a moment while another call's copy is being renamed into
+    place (`PermissionError`), so that is retried for up to about a second before it is raised.
+    """
+    for attempt in range(7):
+        try:
+            return (directory / _COPY_MARKER).read_bytes().decode("ascii")
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except PermissionError:
+            if attempt == 6:
+                raise
+            time.sleep(0.01 * 2**attempt)
+    return None
 
 
 def _relink(building: Path, folder: Path, folders: tuple[Path, ...]) -> None:
