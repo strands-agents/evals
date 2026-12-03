@@ -1373,3 +1373,33 @@ def test_a_constraint_table_may_set_its_bound_from_the_baseline(experiment_path,
     root = _only_run(tmp_path)
     assert json.loads((root / "cli.json").read_text())["constraints"] == ["tokens<=baseline*1.5"]
     assert json.loads((root / "run.json").read_text())["constraints"] == ["tokens <= baseline * 1.5"]
+
+
+def test_tune_skills_curate_declares_the_whole_library(tmp_path):
+    from strands_evals.cli import _harness
+
+    (tmp_path / "skills" / "triage").mkdir(parents=True)
+    (tmp_path / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    path = _write_config(tmp_path, skills="skills")
+    markers, tuned = _harness.declare(path, ["skills=curate"], tune_instructions=False)
+    assert markers["skills"]._curated is not None and [t.kind for t in tuned] == ["skills"]
+    per_skill, _ = _harness.declare(path, ["skills"], tune_instructions=False)
+    assert per_skill["skills"]._curated is None
+
+
+def test_only_skills_can_be_curated(experiment_path, tmp_path, capsys):
+    args = _config_args(experiment_path, _write_config(tmp_path), tmp_path, "--tune", "instructions=curate")
+    assert main(args) == 2
+    assert "only skills can be curated" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("entry", "spec"),
+    [({"path": "skills", "curate": True}, "skills=curate"), ({"path": "skills"}, "skills")],
+)
+def test_a_run_files_tune_table_curates_with_curate_true(entry, spec):
+    from strands_evals.cli import _optimize
+
+    assert _optimize._tune_spec("tune[0]", entry) == spec
+    with pytest.raises(ValueError, match="curate must be true"):
+        _optimize._tune_spec("tune[0]", {"path": "skills", "curate": False})

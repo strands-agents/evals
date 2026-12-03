@@ -38,7 +38,7 @@ from ..optimization import Marker, SkillLibrary, TextValue, TunableFactory, tuna
 from ..optimization.execution import node
 from ..optimization.execution.status import InfrastructureError
 from ._entrypoint import EntryPointError, _looks_like_path, import_attr
-from ._harness import DEFAULT_TUNED, Tuned, _choice, _number, _path, _Range, _set, _split
+from ._harness import CURATE, DEFAULT_TUNED, Tuned, _choice, _number, _path, _Range, _set, _split
 
 logger = logging.getLogger(__name__)
 
@@ -261,15 +261,16 @@ def _declare(
         value = baselines[name] = current(path, text)
         if isinstance(options, _Range):
             markers[name], kind = _number(text, options, value), "number"
-        elif options is not None:
-            markers[name], kind = _choice(text, "the agent's", options, value), "choice"
-        elif path == ("skills",):
+        elif path == ("skills",) and options in (None, CURATE):
             if isinstance(value, list) and len(value) == 1:  # /export writes skills=[project_path(...)]
                 listed.add(name)
                 value = value[0]
             if not isinstance(value, str) or value.startswith(("http://", "https://")):
                 raise ValueError("--tune skills: the agent's skills must be one local folder path (or a list of one)")
-            markers[name], kind = SkillLibrary(Path(value).expanduser().resolve()), "skills"
+            library = SkillLibrary(Path(value).expanduser().resolve(), curate=options == CURATE)
+            markers[name], kind = library, "skills"
+        elif isinstance(options, list):
+            markers[name], kind = _choice(text, "the agent's", options, value), "choice"
         elif not isinstance(value, str):
             hint = 'add instructions="" (it may be empty) to tune it' if path == (DEFAULT_TUNED,) else ""
             raise ValueError(

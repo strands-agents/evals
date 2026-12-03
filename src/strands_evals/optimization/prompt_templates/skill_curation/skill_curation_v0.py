@@ -120,7 +120,7 @@ _TASK_HEAD = r"""Your system instructions carry the three-pass method (`## Analy
 
 - **Traces** — `{{ traces_folder }}`, one JSON per task attempt.
 - **Output** — `{{ output_folder }}`, everything you produce.
-"""
+{{ edit_instructions }}"""
 
 # The deployed library, when the parent's has a skill: where it is, and each skill's name and frontmatter.
 _DEPLOYED = r"""- **Deployed library** — `{{ skill_folder }}`, one folder per skill.
@@ -283,7 +283,7 @@ One folder per edited skill, each holding a complete SKILL.md. These names are t
 | `retire` | the skill's name on a line of its own in `{{ output_folder }}/retire.txt` |
 | `skip` | nothing |
 
-`<skill-name>` is the folder name and must equal the frontmatter `name:`. An `update` replaces the deployed file wholesale, so anything you leave out is deleted — when changing only the trigger, copy the body verbatim, and vice versa.
+`<skill-name>` is the folder name and must equal the frontmatter `name:`. A new skill's name uses only lowercase letters, digits, and hyphens (1-64 characters, such as `refund-requests`), and each SKILL.md holds at most {{ size_limit }}; an edit that breaks either is dropped. An `update` replaces the deployed file wholesale, so anything you leave out is deleted — when changing only the trigger, copy the body verbatim, and vice versa.
 
 ```markdown
 ---
@@ -378,7 +378,15 @@ The findings count must equal the census row count — a trace with no finding w
 _PLACEHOLDER = re.compile(r"\{\{ (\w+) \}\}")
 
 
-def task_message(*, traces_folder: str, output_folder: str, skill_folder: str, skill_index: str) -> str:
+def task_message(
+    *,
+    traces_folder: str,
+    output_folder: str,
+    skill_folder: str,
+    skill_index: str,
+    size_limit: str,
+    edit_instructions: str = "",
+) -> str:
     """The curator's task message.
 
     Args:
@@ -386,12 +394,16 @@ def task_message(*, traces_folder: str, output_folder: str, skill_folder: str, s
         output_folder: Where the curator writes its findings, its edits, and its manifest.
         skill_folder: The parent's library as a folder, read-only; "" when it has no skill.
         skill_index: Each deployed skill's name, path, and frontmatter, one block per skill.
+        size_limit: Each SKILL.md's limit in words, e.g. "10,000 characters".
+        edit_instructions: The library's `edit_instructions`, shown as a line of the inputs; "" shows none.
     """
     values = {
         "traces_folder": traces_folder,
         "output_folder": output_folder,
         "skill_folder": skill_folder,
         "skill_index": skill_index,
+        "size_limit": size_limit,
+        "edit_instructions": f"- **Instructions** — {edit_instructions}\n" if edit_instructions else "",
     }
     text = _TASK_HEAD + (_DEPLOYED if skill_folder else _EMPTY) + _TASK_TAIL
     return _PLACEHOLDER.sub(lambda match: values[match[1]], text)

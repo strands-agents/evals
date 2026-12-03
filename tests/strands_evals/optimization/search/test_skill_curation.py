@@ -181,3 +181,29 @@ async def test_the_first_proposal_warns_that_the_shell_is_not_a_sandbox(space):
     curation = SkillCuration(ScriptedModel([manifest(), "Done."]))
     with pytest.warns(UserWarning, match="not a sandbox"):
         await curation.propose(request(space))
+
+
+async def test_the_curator_sees_the_whole_parent_library_and_its_limits(tmp_path):
+    library = tmp_path / "skills"
+    (library / "triage").mkdir(parents=True)
+    (library / "triage" / "SKILL.md").write_text(skill_text("triage"))
+    (library / "triage" / "levels.md").write_text("P0 to P3\n")
+    space = Space({"skills": SkillLibrary(library, curate=True, edit_instructions="Keep skills short.")})
+    model = Recording([ToolUse("shell", {"command": "cat ../skills/triage/levels.md"}), manifest(), "Done."])
+    await curate(space, [], model=model)
+    message = model.sent[0][0]["content"][0]["text"]
+    assert "- **Instructions** — Keep skills short.\n" in message
+    assert "at most 10,000 characters, or three times a deployed skill's current length" in message
+    assert "lowercase letters, digits, and hyphens" in message
+    results = [b["toolResult"] for m in model.sent[1] for b in m["content"] if "toolResult" in b]
+    assert "P0 to P3" in json.dumps(results)  # a skill's other files are in the curator's view
+
+
+async def test_an_explicit_size_cap_is_the_limit_the_curator_is_told(tmp_path):
+    library = tmp_path / "skills"
+    (library / "triage").mkdir(parents=True)
+    (library / "triage" / "SKILL.md").write_text(skill_text("triage"))
+    space = Space({"skills": SkillLibrary(library, curate=True, size_cap=3000)})
+    model = Recording([manifest(), "Done."])
+    await curate(space, [], model=model)
+    assert "holds at most 3,000 characters;" in model.sent[0][0]["content"][0]["text"]

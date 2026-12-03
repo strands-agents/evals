@@ -731,14 +731,19 @@ def _constraint_spec(where: str, entry: dict[str, Any]) -> str:
 
 def _tune_spec(where: str, entry: dict[str, Any]) -> str:
     """`{path = PATH}` -> `PATH` (a text field); with `choices = [...]` -> `PATH=JSON_LIST` (a choice); with
-    `int = [LO, HI]` / `float = [LO, HI]` -> `PATH=int:LO..HI` / `PATH=float:LO..HI` (a number)."""
+    `int = [LO, HI]` / `float = [LO, HI]` -> `PATH=int:LO..HI` / `PATH=float:LO..HI` (a number); with
+    `curate = true` -> `skills=curate` (the skills folder as one curated library)."""
     if not isinstance(entry.get("path"), str):
         raise ValueError(f'{where} needs path = "PATH"')
-    given = [name for name in ("choices", "int", "float") if name in entry]
+    given = [name for name in ("choices", "int", "float", "curate") if name in entry]
     if len(given) > 1:
-        raise ValueError(f"{where}: give one of choices, int, float (got {', '.join(given)})")
+        raise ValueError(f"{where}: give one of choices, int, float, curate (got {', '.join(given)})")
     if not given:
         return str(entry["path"])
+    if given[0] == "curate":
+        if entry["curate"] is not True:
+            raise ValueError(f"{where}: curate must be true (leave it out to tune each skill's SKILL.md)")
+        return f"{entry['path']}=curate"
     if given[0] == "choices":
         if not isinstance(entry["choices"], list):
             raise ValueError(f"{where}: choices must be a list")

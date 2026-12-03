@@ -7,11 +7,13 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import tempfile
 import time
 import warnings
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, ClassVar
 
 from strands import Agent
@@ -21,6 +23,7 @@ from strands.models.model import Model
 from strands.types.exceptions import MaxTokensReachedException
 
 from ...types.optimization import Observation, Patch, TrialStatus, Usage, Value
+from ..declaration.files import _ignore_containing
 from ..declaration.space import ParamKind
 from ..prompt_templates.reflection.reflection_v0 import CUT_OFF
 from ..prompt_templates.skill_curation.skill_curation_v0 import SYSTEM_PROMPT, task_message
@@ -191,7 +194,7 @@ class SkillCuration(Proposer):
             traces, skills, work = (os.path.join(root, name) for name in ("traces", "skills", "work"))
             for folder in (traces, skills, work):
                 os.mkdir(folder)
-            trials = await asyncio.to_thread(_write_evidence, request, self.success_threshold, traces, skills, held)
+            trials = await asyncio.to_thread(_write_evidence, request, key, self.success_threshold, traces, skills)
             if trials == 0:
                 return None, Usage.zero(), {}, ""
             message = task_message(
@@ -199,6 +202,8 @@ class SkillCuration(Proposer):
                 output_folder=work,
                 skill_folder=skills if held else "",
                 skill_index=_skill_index(skills, held),
+                size_limit=_size_limit(request, key),
+                edit_instructions=request.space.param(key).edit_instructions or "",
             )
             refused: list[dict[str, Any]] = []
             agent = Agent(
@@ -286,10 +291,11 @@ async def _converse(agent: Agent, message: str) -> str:
 
 
 def _write_evidence(
-    request: ProposalRequest, success_threshold: float | None, traces: str, skills: str, held: Mapping[str, str]
+    request: ProposalRequest, key: str, success_threshold: float | None, traces: str, skills: str
 ) -> int:
-    """Write the parent's train trials (one file each, plus `DIGEST.md`) into `traces`, and each of the parent's
-    skills as `skills/<name>/SKILL.md`; the number of trials written, 0 when there is nothing to learn from.
+    """Write the parent's train trials (one file each, plus `DIGEST.md`) into `traces`, and the parent's library into
+    `skills`: the declared directory with the parent's value applied, its skills' other files (references, scripts)
+    included, as a candidate's copy holds it. The number of trials written, 0 when there is nothing to learn from.
 
     Train data only: each trace holds the case's input from `request.inputs`, never its expected output or metadata.
     """
@@ -300,11 +306,19 @@ def _write_evidence(
     threshold = 0.5 if success_threshold is None else success_threshold
     with open(os.path.join(traces, _DIGEST_FILE), "w", encoding="utf-8") as f:
         f.write(_digest_text(rows, threshold, _DIGEST_CHARS))
-    for name, text in held.items():
-        os.mkdir(os.path.join(skills, name))
-        with open(os.path.join(skills, name, _SKILL_FILE), "w", encoding="utf-8") as f:
-            f.write(text)
+    library = request.space._files[key]
+    target = Path(skills)
+    shutil.copytree(library.path, target, symlinks=True, dirs_exist_ok=True, ignore=_ignore_containing((target,)))
+    library.write(str(request.parent.values[key]), target)
     return len(rewards)
+
+
+def _size_limit(request: ProposalRequest, key: str) -> str:
+    """Each SKILL.md's limit, as the task message says it: the explicit `size_cap`, else the default rule."""
+    cap = request.space.param(key).size_cap
+    if cap is not None:
+        return f"{cap:,} characters"
+    return "10,000 characters, or three times a deployed skill's current length when that is more"
 
 
 def _skill_index(skills: str, held: Mapping[str, str]) -> str:
