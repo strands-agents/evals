@@ -1351,7 +1351,6 @@ def test_a_symlinked_skill_cant_be_curated(tmp_path, library):
         (lambda lib: (lib / "triage" / "SKILL.md").write_text(skill_text("other", "d")), None, "skill's folder name"),
         (lambda lib: (lib / "triage" / "SKILL.md").write_text("no frontmatter\n"), None, "triage:"),
         (lambda lib: (lib / "triage" / "SKILL.md").write_bytes(b"\xff\xfe"), None, "not UTF-8"),
-        (lambda lib: _write_skill(lib, "Refunds"), None, "can't be curated: Refunds: .*lowercase alphanumeric"),
     ],
 )
 def test_a_baseline_skill_breaking_the_rules_fails_at_declaration(library, write, size_cap, match):
@@ -1520,3 +1519,17 @@ def test_a_new_skill_cant_take_an_existing_entrys_name_in_another_case(library):
     (library / "Guides").mkdir()  # one folder with guides/ on macOS and Windows
     with pytest.raises(ValueError, match="guides: .* already exists and isn't a skill"):
         _with(_curated(library), guides=skill_text("guides", "d"))
+
+
+def test_a_baseline_skill_outside_the_name_spec_is_kept_but_a_new_one_isnt(tmp_path, library):
+    _write_skill(library, "Refunds")  # Strands loads it, warning that the name isn't the spec's
+    (library / "con").mkdir()
+    (library / "con" / "SKILL.md").write_text(skill_text("con", "d"))
+    space = _curated(library)  # declared: baseline names are kept as they are
+    revised = skill_text("Refunds", "Use when needed.", "Revised.\n")
+    copy = _in_copy(space, _with(space, Refunds=revised).values, tmp_path / "copy", library)
+    assert (copy / "Refunds" / "SKILL.md").read_text() == revised
+    with pytest.raises(ValueError, match="Billing2: .*lowercase alphanumeric"):
+        _with(space, Billing2=skill_text("Billing2", "d"))
+    with pytest.raises(ValueError, match="nul: a Windows device name"):
+        _with(space, nul=skill_text("nul", "d"))

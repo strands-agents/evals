@@ -327,9 +327,9 @@ class SkillLibrary(_Marker):
     and a proposal must keep its `name`. With `curate=True` the library is one value, a JSON object
     of folder name -> `SKILL.md` text, so a proposal can also add and remove skills: a revised skill
     keeps its other files, a new one holds only its `SKILL.md`, and a skill is renamed by moving its
-    text to the new name, which drops its other files. Every name must be one the Agent Skills spec
-    allows (lowercase letters, digits, and hyphens) and equal its folder's, as a strict `AgentSkills`
-    requires; a baseline skill that isn't is a `TypeError` at declaration, so rename it first.
+    text to the new name, which drops its other files. Every name must equal its folder's, and a new
+    skill's must be one the Agent Skills spec allows (lowercase letters, digits, and hyphens), as a
+    strict `AgentSkills` requires; a baseline skill keeps the name it has.
     """
 
     def __init__(
@@ -529,24 +529,27 @@ class _CuratedLibrary(_Marker):
     def _problems(self, skills: dict[str, str]) -> list[str]:
         """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none.
 
-        Each `SKILL.md` must pass the Strands runtime's strict parse, whose name rule (1-64 lowercase
-        letters, digits, and hyphens) also makes the name a safe folder name, and the name must be the
-        folder's. Reads only the declaration, never the disk, so a value is valid or not for good.
+        A new skill's `SKILL.md` must pass the Strands runtime's strict parse, whose name rule (1-64
+        lowercase letters, digits, and hyphens) also makes the name a safe folder name, and the name
+        can't be a Windows device name. A baseline skill's folder already exists, so its name is held
+        only to the lenient parse the runtime loads it with. Either way the name must be the folder's.
+        Reads only the declaration, never the disk, so a value is valid or not for good.
         """
         problems: list[str] = []
         for name, text in sorted(skills.items()):
+            new = name not in self._skill_files
             try:
-                skill_name = _skill_name(text, strict=True)
+                skill_name = _skill_name(text, strict=new)
             except ValueError as error:
                 problems.append(f"{name}: {error}")
                 continue
             if skill_name != name:
                 problems.append(f"{name}: the frontmatter name is {skill_name!r}; it must be the skill's folder name")
                 continue
-            if name.upper() in _WINDOWS_DEVICES:
+            if new and name.upper() in _WINDOWS_DEVICES:
                 problems.append(f"{name}: a Windows device name, which no folder can have; rename the skill")
                 continue
-            if name not in self._skill_files and name in self._other_entries:
+            if new and name in self._other_entries:
                 problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
                 continue
             cap = self._cap(name)
