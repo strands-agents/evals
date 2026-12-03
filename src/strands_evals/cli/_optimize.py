@@ -473,7 +473,8 @@ def print_iteration(record: IterationRecord) -> None:
 
 async def drive(optimizer: Optimizer, on_folder: Callable[[Path], None]) -> OptimizationResult:
     """Run `optimizer`, calling `on_folder` with its run folder as soon as it exists (before the baseline is
-    scored), then wait for the result."""
+    scored), then wait for the result. The caller owns the loop, so it gets `run()`'s default executor."""
+    optimizer._widen_loop_executor()
     task = asyncio.ensure_future(optimizer.run_async())
     while optimizer.run_dir is None and not task.done():
         await asyncio.sleep(0)

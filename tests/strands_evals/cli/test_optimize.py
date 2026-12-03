@@ -60,6 +60,7 @@ def _only_run(tmp_path: Path) -> Path:
 # run
 
 
+@pytest.mark.filterwarnings("error:the event loop's default executor")  # max_workers 40 needs drive's wide executor
 def test_run_saves_its_inputs_and_prints_the_result(experiment_path, tmp_path, capsys):
     assert main(_run_args(experiment_path, tmp_path, "--name", "cli")) == 0
     out, err = capsys.readouterr()
