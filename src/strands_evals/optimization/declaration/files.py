@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import shutil
-import unicodedata
 import uuid
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -28,7 +27,7 @@ from .markers import (
     _Marker,
 )
 
-# Names Windows reserves for devices, whatever the extension (`con.md` too).
+# Names Windows reserves for devices: the one kind of spec skill name no folder can have.
 _WINDOWS_DEVICES = frozenset(
     {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 )
@@ -328,8 +327,9 @@ class SkillLibrary(_Marker):
     and a proposal must keep its `name`. With `curate=True` the library is one value, a JSON object
     of folder name -> `SKILL.md` text, so a proposal can also add and remove skills: a revised skill
     keeps its other files, a new one holds only its `SKILL.md`, and a skill is renamed by moving its
-    text to the new name (the runtime requires `name` to equal the folder's), which drops its other
-    files.
+    text to the new name, which drops its other files. Every name must be one the Agent Skills spec
+    allows (lowercase letters, digits, and hyphens) and equal its folder's, as a strict `AgentSkills`
+    requires; a baseline skill that isn't is a `TypeError` at declaration, so rename it first.
     """
 
     def __init__(
@@ -363,7 +363,8 @@ class SkillLibrary(_Marker):
                 tuned `SKILL.md` isn't UTF-8 or lacks the frontmatter above, or a tuned skill has the
                 same `name` as another skill (the runtime keeps only one). With `curate=True`: `curate`
                 isn't a bool, `only` is given, `path` is a single skill, a skill's folder or `SKILL.md`
-                is a symlink, or a skill breaks the rules above (an empty directory is accepted).
+                is a symlink, or a skill breaks the rules above or has a name the Agent Skills spec
+                refuses (an empty directory is accepted).
         """
         _check_positive_int("size_cap", size_cap)
         _check_str("edit_instructions", edit_instructions)
@@ -478,7 +479,7 @@ class _CuratedLibrary(_Marker):
         for child in sorted(path.iterdir()):
             skill_file = _skill_file_in(child) if child.is_dir() else None
             if skill_file is None:
-                others.add(_folded(child.name))
+                others.add(child.name.lower())
                 continue
             if child.is_symlink() or skill_file.is_symlink():
                 raise TypeError(
@@ -488,13 +489,13 @@ class _CuratedLibrary(_Marker):
             skills[child.name] = _read_text(skill_file, "SkillLibrary")
             self._skill_files[child.name] = skill_file.name
         self._baseline_skills = skills
-        # Every other entry's name, case and Unicode form ignored: a new skill can't take one, and checking
-        # a value never reads the disk.
+        # Every other entry's name, lowercased like a skill's: a new skill can't take one (one folder on a
+        # case-insensitive file system), and checking a value never reads the disk.
         self._other_entries = frozenset(others)
         self.default = _skills_json(skills)
         problems = self._problems(skills)
         if problems:
-            raise TypeError(f"SkillLibrary: {path}: " + "; ".join(problems))
+            raise TypeError(f"SkillLibrary: {path} can't be curated: " + "; ".join(problems))
 
     def _parse(self, value: Any) -> dict[str, str]:
         """The skills a value holds, folder name -> `SKILL.md` text; raises `ValueError` for anything else."""
@@ -524,32 +525,29 @@ class _CuratedLibrary(_Marker):
     def _problems(self, skills: dict[str, str]) -> list[str]:
         """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none.
 
-        Reads only the declaration, never the disk, so a value is valid or not for good.
+        Each `SKILL.md` must pass the Strands runtime's strict parse, whose name rule (1-64 lowercase
+        letters, digits, and hyphens) also makes the name a safe folder name, and the name must be the
+        folder's. Reads only the declaration, never the disk, so a value is valid or not for good.
         """
         problems: list[str] = []
-        folded: dict[str, str] = {}  # a name, case and Unicode form ignored -> the first name with it
         for name, text in sorted(skills.items()):
-            name_problem = _folder_name_problem(name)
-            if name_problem is not None:
-                problems.append(name_problem)
-                continue
-            same = folded.setdefault(_folded(name), name)
-            if same != name and not (same in self._skill_files and name in self._skill_files):
-                problems.append(f"{name}: one folder with {same!r} on a case-insensitive file system")
-                continue
-            if name not in self._skill_files and _folded(name) in self._other_entries:
-                problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
-                continue
-            cap = self._cap(name)
-            if len(text) > cap:
-                problems.append(f"{name}: {len(text)} characters, over the size_cap of {cap}")
             try:
-                skill_name = _skill_name(text)
+                skill_name = _skill_name(text, strict=True)
             except ValueError as error:
                 problems.append(f"{name}: {error}")
                 continue
             if skill_name != name:
                 problems.append(f"{name}: the frontmatter name is {skill_name!r}; it must be the skill's folder name")
+                continue
+            if name.upper() in _WINDOWS_DEVICES:
+                problems.append(f"{name}: a Windows device name, which no folder can have; rename the skill")
+                continue
+            if name not in self._skill_files and name in self._other_entries:
+                problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
+                continue
+            cap = self._cap(name)
+            if len(text) > cap:
+                problems.append(f"{name}: {len(text)} characters, over the size_cap of {cap}")
         return problems
 
     def _cap(self, name: str) -> int:
@@ -650,35 +648,14 @@ def _skill_file_in(folder: Path) -> Path | None:
     return None
 
 
-def _skill_name(text: str) -> str:
+def _skill_name(text: str, *, strict: bool = False) -> str:
     """The `name` in a `SKILL.md`'s frontmatter, parsed as the Strands skills runtime parses it.
 
-    Raises `ValueError` saying what is wrong: no frontmatter block, YAML the runtime can't read, or
-    no `name` or `description`.
+    Raises `ValueError` saying what is wrong: no frontmatter block, YAML the runtime can't read, no
+    `name` or `description`, or with `strict=True` a name the Agent Skills spec refuses (which a strict
+    `AgentSkills` would skip).
     """
-    return Skill.from_content(text).name
-
-
-def _folded(name: str) -> str:
-    """`name` with case and Unicode form ignored: names one folder on macOS and Windows fold alike."""
-    return unicodedata.normalize("NFC", name).casefold()
-
-
-def _folder_name_problem(name: str) -> str | None:
-    """Why `name` can't be a skill's folder on every common file system, or None.
-
-    No hidden folder, no path or control characters or ones Windows refuses, no trailing dot or space,
-    and no Windows device name (`con`, `nul`, ...).
-    """
-    if (
-        not name
-        or name.startswith(".")
-        or name.endswith((".", " "))
-        or any(c in '/\\<>:"|?*' or ord(c) < 32 for c in name)
-        or name.split(".")[0].upper() in _WINDOWS_DEVICES
-    ):
-        return f"{name!r} can't be a skill's folder name on every file system"
-    return None
+    return Skill.from_content(text, strict=strict).name
 
 
 def _skills_json(skills: dict[str, str]) -> str:

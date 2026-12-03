@@ -1351,6 +1351,7 @@ def test_a_symlinked_skill_cant_be_curated(tmp_path, library):
         (lambda lib: (lib / "triage" / "SKILL.md").write_text(skill_text("other", "d")), None, "skill's folder name"),
         (lambda lib: (lib / "triage" / "SKILL.md").write_text("no frontmatter\n"), None, "triage:"),
         (lambda lib: (lib / "triage" / "SKILL.md").write_bytes(b"\xff\xfe"), None, "not UTF-8"),
+        (lambda lib: _write_skill(lib, "Refunds"), None, "can't be curated: Refunds: .*lowercase alphanumeric"),
     ],
 )
 def test_a_baseline_skill_breaking_the_rules_fails_at_declaration(library, write, size_cap, match):
@@ -1365,9 +1366,7 @@ def test_a_baseline_skill_breaking_the_rules_fails_at_declaration(library, write
         ({"refunds": skill_text("refund", "d")}, "refunds: the frontmatter name is 'refund'"),
         ({"refunds": "no frontmatter\n"}, "refunds:"),
         ({"notes": skill_text("notes", "d")}, "notes: .* already exists and isn't a skill"),
-        ({"README.md": skill_text("README.md", "d")}, "already exists and isn't a skill"),
-        ({"../escape": skill_text("../escape", "d")}, "can't be a skill's folder name"),
-        ({".hidden": skill_text(".hidden", "d")}, "can't be a skill's folder name"),
+        ({"../escape": skill_text("../escape", "d")}, "lowercase alphanumeric"),
         ({"huge": skill_text("huge", "d", "x" * 100)}, "huge: .* over the size_cap of 90"),
     ],
 )
@@ -1480,16 +1479,17 @@ def test_a_skill_folder_turned_into_a_symlink_after_declaration_is_never_written
     assert (outside / "SKILL.md").read_text() == skill_text("triage", "Sort incoming tickets.")
 
 
-@pytest.mark.parametrize(("first", "second"), [("Refunds", "refunds"), ("caf\u00e9", "cafe\u0301")])
-def test_names_one_folder_on_a_case_insensitive_file_system_are_rejected(library, first, second):
-    space = _curated(library)
-    with pytest.raises(ValueError, match="one folder with .* on a case-insensitive file system"):
-        _with(space, **{first: skill_text(first, "d"), second: skill_text(second, "d")})
+@pytest.mark.parametrize(
+    "name", ["Refunds", "caf\u00e9", "a b", "-lead", "trail-", "two--hyphens", ".hidden", "a:b", "x" * 65]
+)
+def test_a_name_the_agent_skills_spec_refuses_is_rejected(library, name):
+    with pytest.raises(ValueError, match="skill name"):  # the runtime's own message
+        _with(_curated(library), **{name: skill_text(name, "d")})
 
 
-@pytest.mark.parametrize("name", ["con", "NUL", "com1", "lpt9.md", "trailing.", "trailing ", "a:b", "tab\there"])
-def test_a_name_some_file_system_refuses_is_rejected(library, name):
-    with pytest.raises(ValueError, match="can't be a skill's folder name on every file system"):
+@pytest.mark.parametrize("name", ["con", "nul", "com1", "lpt9"])
+def test_a_windows_device_name_is_rejected(library, name):
+    with pytest.raises(ValueError, match="Windows device name"):
         _with(_curated(library), **{name: skill_text(name, "d")})
 
 
@@ -1504,5 +1504,6 @@ def test_checking_a_value_never_reads_the_disk(tmp_path, library):
 
 
 def test_a_new_skill_cant_take_an_existing_entrys_name_in_another_case(library):
-    with pytest.raises(ValueError, match="Notes: .* already exists and isn't a skill"):
-        _with(_curated(library), Notes=skill_text("Notes", "d"))
+    (library / "Guides").mkdir()  # one folder with guides/ on macOS and Windows
+    with pytest.raises(ValueError, match="guides: .* already exists and isn't a skill"):
+        _with(_curated(library), guides=skill_text("guides", "d"))
