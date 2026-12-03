@@ -80,9 +80,9 @@ class ParamInfo:
 
     `min_value` / `max_value` are the inclusive bounds of an `Int` / `Float`. `size_cap` depends on
     the kind: for `"text"` it caps the whole value's length in characters; for `"skill_library"` it
-    caps each skill's `SKILL.md`, not the JSON value, and is None unless given explicitly, in which
-    case each skill's cap is `max(10000, 3 * len(its baseline text))` (10000 for a new skill). Fields
-    after `default` default to None (`log` to False), so each kind sets only its own.
+    caps each skill's `SKILL.md`, not the JSON value, and is None unless given explicitly. With none,
+    each skill's cap is `max(10000, 3 * len(its baseline text))` (10000 for a new skill). Fields after
+    `default` default to None (`log` to False), so each kind sets only its own.
     """
 
     key: str

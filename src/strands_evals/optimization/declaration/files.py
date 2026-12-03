@@ -363,8 +363,7 @@ class SkillLibrary(_Marker):
                 tuned `SKILL.md` isn't UTF-8 or lacks the frontmatter above, or a tuned skill has the
                 same `name` as another skill (the runtime keeps only one). With `curate=True`: `curate`
                 isn't a bool, `only` is given, `path` is a single skill, a skill's folder or `SKILL.md`
-                is a symlink, or a skill breaks the rules above or has a name the Agent Skills spec
-                refuses (an empty directory is accepted).
+                is a symlink, or a skill breaks the rules above (an empty directory is accepted).
         """
         _check_positive_int("size_cap", size_cap)
         _check_str("edit_instructions", edit_instructions)
