@@ -88,12 +88,13 @@ _SERVICE_ERROR_CODES = (
     | _EXPIRED_CREDENTIAL_CODES
 )
 
-# HTTP statuses a re-run can fix, from a model client other than botocore (OpenAI's, Anthropic's, Google's, LiteLLM):
-# a timeout, a conflict, or throttling, besides 5xx. What OpenAI's clients retry.
+# A model client other than botocore (OpenAI's, Anthropic's, Google's, LiteLLM): an agent of another framework, or a
+# Strands model that doesn't map its errors. Judged by HTTP status, the one thing the clients share, so no list per
+# provider: a timeout, a conflict, or throttling, besides 5xx (what OpenAI's and Anthropic's clients retry themselves).
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 409, 429})
 
-# Those clients' lost connections and timeouts, which carry no status, by class name: OpenAI's and Anthropic's
-# `APIConnectionError` and `APITimeoutError`, httpx's `NetworkError` and `TimeoutException`. The packages are optional.
+# Those clients' lost connections and timeouts carry no status: the two names OpenAI's and Anthropic's clients (and
+# LiteLLM) share, and httpx's two underneath them. By name, since the packages are optional.
 _TRANSIENT_CLIENT_ERROR_NAMES = frozenset({"APIConnectionError", "APITimeoutError", "NetworkError", "TimeoutException"})
 
 
@@ -125,8 +126,11 @@ def _error_code(error: BaseException) -> str:
 
 
 def _http_status(error: BaseException) -> int | None:
-    """The HTTP status of a model client's error: `status_code` on the error or its response (OpenAI's and
-    Anthropic's clients, LiteLLM, httpx), else a `code` in the 400s or 500s (Google's clients); None without one."""
+    """The HTTP status of a model client's error, or None when it carries none.
+
+    `status_code` on the error or its response (OpenAI's and Anthropic's clients, LiteLLM, httpx), else a `code` in
+    the 400s or 500s (Google's clients).
+    """
     candidates = (getattr(error, "status_code", None), getattr(getattr(error, "response", None), "status_code", None))
     status = next((s for s in candidates if isinstance(s, int) and not isinstance(s, bool)), None)
     if status is None:
