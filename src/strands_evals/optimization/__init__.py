@@ -74,6 +74,7 @@ from .scoring.objectives import (
 from .search.blocks import Alternate, Block, Joint, Nested, Schedule, ScheduleContext, Search, Step
 from .search.proposer import ProposalRequest, Proposer
 from .search.reflection import Reflection
+from .search.skill_curation import SkillCuration
 from .search.thompson import Thompson
 from .search.tpe import TPE
 from .selection.base import Selection, SelectionContext
@@ -156,6 +157,7 @@ __all__ = [
     "Search",
     "Selection",
     "SelectionContext",
+    "SkillCuration",
     "SkillLibrary",
     "Space",
     "Spend",

@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import pickle
 import shutil
 import threading
@@ -49,6 +50,7 @@ from strands_evals.optimization import (
     Schedule,
     ScoreModel,
     Search,
+    SkillCuration,
     Split,
     Step,
     TextValue,
@@ -68,7 +70,7 @@ from strands_evals.optimization.selection.top_ranked import TopRanked
 from strands_evals.types.evaluation import NOT_APPLICABLE, EvaluationOutput
 from strands_evals.types.optimization import CaseSplit, Estimate, TrialRecord, TrialStatus
 from strands_evals.types.trace import InferenceSpan
-from tests.strands_evals.optimization.scripted_model import ScriptedModel
+from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
 
 # Many tests here call run_async with max_workers=64 on pytest's loop, whose default executor is smaller; their
 # rollouts use no threads. The tests of that warning record warnings with the "always" filter, which overrides this.
@@ -4165,3 +4167,35 @@ async def test_build_task_gets_a_workspace_for_a_curated_library_alone(tmp_path)
     await optimizer._start()
     workspace, resolved = seen[0]
     assert workspace is not None and resolved.is_relative_to(workspace)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SkillCuration needs Linux or macOS")
+async def test_skill_curation_curates_a_library_end_to_end(tmp_path):
+    def create(name):
+        text = f"---\nname: {name}\ndescription: Use when.\n---\nDo.\n"
+        return ToolUse(
+            "shell", {"command": f"mkdir -p create/{name} && cat > create/{name}/SKILL.md << 'EOF'\n{text}EOF"}
+        )
+
+    manifest = ToolUse("shell", {"command": 'echo \'{"clusters": [], "edits": []}\' > manifest.json'})
+    model = ScriptedModel([create("alpha"), manifest, "Added alpha.", create("beta"), manifest, "Added beta."])
+    library = tmp_path / "skills"
+    (library / "triage").mkdir(parents=True)
+    (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    curation = SkillCuration(model)
+    curation._warned = True
+    optimizer = Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        _curated_factory(library),
+        rollout_fn=_count_skills,
+        search=Search([Block(curation, "skills")]),
+        budget=Budget(max_iterations=2),
+        proposals_per_iteration=1,
+        max_workers=64,
+        base_dir=tmp_path / "runs",
+    )
+    result = await optimizer.run_async()
+    # Each iteration's curator adds one skill to the best library so far, so the last one ships.
+    assert sorted(json.loads(result.best.values["skills"])) == ["alpha", "beta", "triage"]
+    assert [c.rationale for c in result.candidates.values()] == ["", "Added alpha.", "Added beta."]
+    assert result.proposers == {"skills": "SkillCuration"}

@@ -223,26 +223,7 @@ class Reflection(Proposer):
             raise TypeError(f"Reflection(over_limit_retries=...) must be an integer, not {over_limit_retries!r}")
         if over_limit_retries < 0:
             raise ValueError(f"Reflection(over_limit_retries=...) must be 0 or more, not {over_limit_retries!r}")
-        # Error messages name a variable, never print a value: values may be secrets.
-        if shell_env is not None and not isinstance(shell_env, Mapping):
-            raise TypeError(f"Reflection(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
-        env = dict(shell_env or {})
-        for name, value in env.items():
-            if not isinstance(name, str):
-                raise TypeError(f"Reflection(shell_env=...) takes string names, not a {type(name).__name__}")
-            shown = name.partition("=")[0].partition("\0")[0]  # of a `NAME=value` key, the name only
-            if not isinstance(value, str):
-                raise TypeError(
-                    f"Reflection(shell_env=...) takes string values; {shown!r} maps to a {type(value).__name__}"
-                )
-            if "=" in name or "\0" in name or "\0" in value:
-                raise ValueError(
-                    f"Reflection(shell_env=...): {shown!r} can't be passed (a name holds no `=` or NUL, a value no NUL)"
-                )
-        if "PATH" in env and shutil.which("bash", path=env["PATH"]) is None:
-            raise ValueError(
-                "Reflection(shell_env=...) has a PATH with no bash on it: the shell runs each command in bash"
-            )
+        env = _checked_shell_env("Reflection", shell_env)
         self.model = model
         self.system_prompt = system_prompt
         self.success_threshold = success_threshold
@@ -476,20 +457,7 @@ class Reflection(Proposer):
         return params, rationale, revised
 
     def _model(self) -> Model:
-        """The proposer's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
-        (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
-        definitions included) and adaptive retries."""
-        if isinstance(self.model, Model):
-            return self.model
-        return BedrockModel(
-            model_id=self.model if isinstance(self.model, str) else _DEFAULT_MODEL_ID,
-            temperature=1.0,
-            streaming=True,
-            cache_config=CacheConfig(strategy="auto"),
-            boto_client_config=BotocoreConfig(
-                retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
-            ),
-        )
+        return _proposer_model(self.model)
 
     def _model_id(self) -> str | None:
         return self.config()["model"]
@@ -501,12 +469,7 @@ class Reflection(Proposer):
         """Model id, the sha256 of the system prompt (None for the default prompt), `success_threshold`, and
         `over_limit_retries`. `shell_env` is left out (its values may be secrets), so a run may resume with a
         different one."""
-        if isinstance(self.model, str):
-            model_id: str | None = self.model
-        elif self.model is None:
-            model_id = _DEFAULT_MODEL_ID
-        else:
-            model_id = self.model.get_config().get("model_id")
+        model_id = _proposer_model_id(self.model)
         prompt = None if self.system_prompt is None else hashlib.sha256(self.system_prompt.encode()).hexdigest()
         return {
             "model": model_id,
@@ -514,6 +477,58 @@ class Reflection(Proposer):
             "success_threshold": self.success_threshold,
             "over_limit_retries": self.over_limit_retries,
         }
+
+
+def _checked_shell_env(owner: str, shell_env: Mapping[str, str] | None) -> dict[str, str]:
+    """A copy of a proposer's `shell_env`, checked: string names and values, no `=` or NUL in a name, no NUL in a
+    value, and a `PATH` with `bash` on it. Errors name a variable, never print a value: values may be secrets.
+
+    Raises:
+        TypeError: `shell_env` isn't a mapping of strings to strings.
+        ValueError: A name or value can't be passed, or `PATH` has no `bash`.
+    """
+    if shell_env is not None and not isinstance(shell_env, Mapping):
+        raise TypeError(f"{owner}(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
+    env = dict(shell_env or {})
+    for name, value in env.items():
+        if not isinstance(name, str):
+            raise TypeError(f"{owner}(shell_env=...) takes string names, not a {type(name).__name__}")
+        shown = name.partition("=")[0].partition("\0")[0]  # of a `NAME=value` key, the name only
+        if not isinstance(value, str):
+            raise TypeError(f"{owner}(shell_env=...) takes string values; {shown!r} maps to a {type(value).__name__}")
+        if "=" in name or "\0" in name or "\0" in value:
+            raise ValueError(
+                f"{owner}(shell_env=...): {shown!r} can't be passed (a name holds no `=` or NUL, a value no NUL)"
+            )
+    if "PATH" in env and shutil.which("bash", path=env["PATH"]) is None:
+        raise ValueError(f"{owner}(shell_env=...) has a PATH with no bash on it: the shell runs each command in bash")
+    return env
+
+
+def _proposer_model(model: Model | str | None) -> Model:
+    """A proposer agent's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
+    (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
+    definitions included) and adaptive retries."""
+    if isinstance(model, Model):
+        return model
+    return BedrockModel(
+        model_id=model if isinstance(model, str) else _DEFAULT_MODEL_ID,
+        temperature=1.0,
+        streaming=True,
+        cache_config=CacheConfig(strategy="auto"),
+        boto_client_config=BotocoreConfig(
+            retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
+        ),
+    )
+
+
+def _proposer_model_id(model: Model | str | None) -> str | None:
+    """The model id a proposer's `config()` records: the given id, the default's, or the `Model`'s."""
+    if isinstance(model, str):
+        return model
+    if model is None:
+        return _DEFAULT_MODEL_ID
+    return model.get_config().get("model_id")
 
 
 def _outside(command: str, roots: Sequence[str], cwd: str, home: str | None = None) -> list[str]:

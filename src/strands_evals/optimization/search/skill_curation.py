@@ -1,0 +1,413 @@
+"""`SkillCuration`: an agent curates a skill library from the parent's train conversations."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import math
+import os
+import subprocess
+import tempfile
+import time
+import warnings
+from collections.abc import Mapping
+from typing import Any, ClassVar
+
+from strands import Agent
+from strands.context_manager import Offload
+from strands.hooks.events import AfterToolCallEvent
+from strands.models.model import Model
+from strands.types.exceptions import MaxTokensReachedException
+
+from ...types.optimization import Observation, Patch, TrialStatus, Usage, Value
+from ..declaration.space import ParamKind
+from ..prompt_templates.reflection.reflection_v0 import CUT_OFF
+from ..prompt_templates.skill_curation.skill_curation_v0 import SYSTEM_PROMPT, task_message
+from .proposer import ProposalRequest, Proposer
+from .reflection import (
+    _CUT_OFF_RETRIES,
+    _DIGEST_CHARS,
+    _DIGEST_FILE,
+    _RATIONALE_CHARS,
+    _agent_usage,
+    _cap_tool_output,
+    _checked_shell_env,
+    _confined_shell,
+    _digest_text,
+    _kill_group,
+    _leak,
+    _message_text,
+    _proposer_model,
+    _proposer_model_id,
+    _rewards,
+    _ShortenToolResultsOnOverflow,
+    _TransientRetry,
+    _write_traces,
+)
+
+_FALLBACK_RATIONALE = "curated by SkillCuration"  # when the agent's reply ends with no text
+_MANIFEST_CHARS = 20_000  # of the curator's manifest.json, kept in the patch's state
+_SKILL_FILE = "SKILL.md"
+
+
+class SkillCuration(Proposer):
+    """An agentic proposer for a curated skill library (`SkillLibrary(curate=True)`): it creates, revises, and
+    retires skills, or leaves the library as it is.
+
+    An agent reads the parent's train conversations (a traces folder with `DIGEST.md`, as `Reflection` writes it:
+    of each case only its input, no expected field or metadata) and the parent's library (a folder holding each
+    skill's `SKILL.md`), then writes its decisions in its working folder: `create/<name>/SKILL.md` for a new skill,
+    `optimize/<name>/SKILL.md` for a revision (the whole file), `retire.txt` with one skill name per line, and a
+    `manifest.json` saying why, which is kept in the patch's `state`. Leaving the library as it is is a decision too:
+    with a manifest and no edit the call proposes nothing. Only `SKILL.md` files are read back; any other file the
+    agent writes in a skill's folder is left out, so a revised skill keeps its other files and a new one holds only
+    its `SKILL.md`. Each edit is checked on its own (the skill's frontmatter, its name, its `size_cap`, and the
+    leakage screen `Reflection` uses), and one that fails is dropped with its reason while the others are kept.
+
+    The agent's tool is the shell `Reflection` uses, confined by the same path check to its own folders, with the same
+    environment rules (`PATH`, the locale variables, and `shell_env`); it is not a sandbox. Its prompts are in
+    `prompt_templates/skill_curation/`. Model errors are retried and raised as in `Reflection`; a call's spend is on
+    its patch, else logged as `proposer_usage`. One call at a time (`concurrent = False`).
+
+    Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows).
+    """
+
+    kinds: ClassVar[frozenset[ParamKind]] = frozenset({"skill_library"})
+
+    def __init__(
+        self,
+        model: Model | str | None = None,
+        *,
+        success_threshold: float | None = 0.5,
+        shell_env: Mapping[str, str] | None = None,
+    ):
+        """Configure the curator agent.
+
+        Args:
+            model: The curator's model; None means Claude Sonnet 5.5 on Bedrock
+                (`global.anthropic.claude-sonnet-5-5`) at temperature 1.0, as `Reflection`'s.
+            success_threshold: Reward a trial needs to count as a success in `DIGEST.md`; None splits by rank.
+            shell_env: Variables added to the shell's environment, as `Reflection(shell_env=...)`.
+
+        Raises:
+            TypeError: `model` is not a `Model`, a model id, or None, `success_threshold` is not a number or
+                None, or `shell_env` is not a mapping of strings to strings.
+            ValueError: `success_threshold` is outside [0, 1], or `shell_env` can't be passed (see `Reflection`).
+        """
+        if model is not None and not isinstance(model, (Model, str)):
+            raise TypeError(f"SkillCuration(model=...) takes a Model, a model id, or None, not {model!r}")
+        if success_threshold is not None:
+            if not isinstance(success_threshold, (int, float)) or isinstance(success_threshold, bool):
+                raise TypeError(
+                    f"SkillCuration(success_threshold=...) must be a number or None, not {success_threshold!r}"
+                )
+            if not math.isfinite(success_threshold) or not 0 <= success_threshold <= 1:
+                raise ValueError(f"SkillCuration(success_threshold=...) must be in [0, 1], not {success_threshold!r}")
+        self.model = model
+        self.success_threshold = success_threshold
+        self.refused: list[dict[str, Any]] = []
+        self._shell_env = _checked_shell_env("SkillCuration", shell_env)
+        self._warned = False
+
+    async def propose(self, request: ProposalRequest) -> list[Patch]:
+        """Up to `request.n` patches, one curation each, one after another. Warns once per instance, on the first
+        call, that the shell is not a sandbox.
+
+        Raises:
+            RuntimeError: Running on Windows: the agent's shell needs Linux or macOS.
+            Exception: The agent's error, as `Reflection.propose` raises it.
+        """
+        if os.name == "nt":
+            raise RuntimeError(
+                "SkillCuration needs Linux or macOS: its agent works through a bash shell whose commands run in their "
+                "own process group, which Windows doesn't have. On Windows, run the optimizer inside WSL or a Linux "
+                "container, or give the library another proposer."
+            )
+        if not self._warned:
+            self._warned = True
+            warnings.warn(
+                "SkillCuration runs model-written shell commands on this machine. Their environment holds only PATH, "
+                "the locale variables and SkillCuration(shell_env=...), but they have this machine's network (a "
+                "cloud host's metadata service included) and can read every file and process this user can "
+                "(credential files and other processes' environments included). The path check guards a cooperative "
+                "model's mistakes and is not a sandbox, and trace text can carry prompt injection. Run the optimizer "
+                "in a container or VM without credentials it doesn't need.",
+                UserWarning,
+                stacklevel=1,
+            )
+        patches: list[Patch] = []
+        for _ in range(request.n):
+            try:
+                patch = await self._propose_one(request)
+            except Exception:
+                for built in patches:  # never returned, so no patch carries their spend
+                    request.log("proposer_usage", usage=built.usage)
+                raise
+            if patch is not None:
+                patches.append(patch)
+        return patches
+
+    async def _propose_one(self, request: ProposalRequest) -> Patch | None:
+        """One patch: each of the block's libraries curated by an agent of its own, one after another. None when no
+        library changes. A curation that raises logs the spend of those before it as `proposer_usage`."""
+        updates: dict[str, Value] = {}
+        states: dict[str, Any] = {}
+        rationales: list[str] = []
+        usage = Usage.zero()
+        for key in request.keys:
+            try:
+                value, spent, state, rationale = await self._curate(request, key)
+            except Exception:
+                if usage.model_calls:
+                    request.log("proposer_usage", usage=usage)
+                raise
+            usage = usage + spent
+            if value is not None:
+                updates[key], states[key] = value, state
+                rationales.append(rationale if len(request.keys) == 1 else f"{key}: {rationale}")
+        if not updates:
+            if usage.model_calls:
+                request.log("proposer_usage", usage=usage)  # the agents ran, and no patch carries their spend
+            return None
+        return Patch(updates=updates, rationale="\n\n".join(rationales), state=states, usage=usage)
+
+    async def _curate(self, request: ProposalRequest, key: str) -> tuple[Value | None, Usage, dict[str, Any], str]:
+        """One curation of library `key` over fresh folders (`traces`, `skills`, `work` in one temp folder of their
+        own): the evidence, the conversation, then the decisions read back and checked. Returns the new value (None
+        when there is nothing to learn from, the agent decided to change nothing, or every edit was dropped), the
+        agent's spend, what the patch's state records, and the rationale. An agent that raises logs its own spend as
+        `proposer_usage` before the error propagates."""
+        parent = dict(request.parent.values)
+        held: dict[str, str] = json.loads(str(parent[key]))
+        running: set[subprocess.Popen[bytes]] = set()
+        with tempfile.TemporaryDirectory(prefix="skill_curation_") as root, contextlib.ExitStack() as cleanup:
+
+            def kill_running() -> None:
+                for process in list(running):
+                    _kill_group(process)
+
+            cleanup.callback(kill_running)
+            traces, skills, work = (os.path.join(root, name) for name in ("traces", "skills", "work"))
+            for folder in (traces, skills, work):
+                os.mkdir(folder)
+            trials = await asyncio.to_thread(_write_evidence, request, self.success_threshold, traces, skills, held)
+            if trials == 0:
+                return None, Usage.zero(), {}, ""
+            message = task_message(
+                traces_folder=traces,
+                output_folder=work,
+                skill_folder=skills if held else "",
+                skill_index=_skill_index(skills, held),
+            )
+            refused: list[dict[str, Any]] = []
+            agent = Agent(
+                model=_proposer_model(self.model),
+                system_prompt=SYSTEM_PROMPT,
+                tools=[
+                    _confined_shell(work, [traces, skills, work], refused, root, running, shell_env=self._shell_env)
+                ],
+                # As `Reflection`'s: elide old messages at 85% of the window, the task message never removed.
+                context_manager={
+                    "strategies": [
+                        Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
+                        _ShortenToolResultsOnOverflow(),
+                    ],
+                    "archive": False,
+                },
+                retry_strategy=_TransientRetry(
+                    lambda error: request.log(
+                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
+                    )
+                ),
+                callback_handler=None,
+            )
+            agent.add_hook(_cap_tool_output, AfterToolCallEvent)
+            started = time.monotonic()
+            try:
+                rationale = await _converse(agent, message)
+            except Exception:  # a cancellation (not an `Exception`) propagates with no event
+                self.refused.extend(refused)
+                request.log("proposer_usage", usage=_agent_usage(agent, time.monotonic() - started, self._model_id()))
+                raise
+            usage = _agent_usage(agent, time.monotonic() - started, self._model_id())
+            self.refused.extend(refused)
+            decisions, manifest = _read_decisions(work)
+            value, applied, dropped, screened = await asyncio.to_thread(_apply, request, key, held, decisions)
+            for reason in screened:
+                request.log("screened", key=key, reason=reason)
+        if value is None and not any(decisions.values()) and manifest is None:
+            warnings.warn(
+                f"SkillCuration's agent for {key} wrote neither decisions nor a manifest.json, so it changed nothing; "
+                "a deliberate skip writes a manifest saying why",
+                UserWarning,
+                stacklevel=2,
+            )
+        state = {
+            "trials": trials,
+            "applied": applied,
+            "dropped": dropped,
+            "refused": refused[:10],
+            "manifest": manifest,
+        }
+        return value, usage, state, rationale
+
+    def _model_id(self) -> str | None:
+        return _proposer_model_id(self.model)
+
+    def observe(self, observation: Observation) -> None:
+        """Nothing to keep: each call reads the parent's conversations and library afresh."""
+
+    def config(self) -> dict[str, Any]:
+        """Model id and `success_threshold`. `shell_env` is left out (its values may be secrets)."""
+        return {"model": self._model_id(), "success_threshold": self.success_threshold}
+
+
+async def _converse(agent: Agent, message: str) -> str:
+    """Send the task message; a reply cut at the output limit is sent back with `CUT_OFF`, up to `_CUT_OFF_RETRIES`
+    times. Returns the final reply's text, capped at `_RATIONALE_CHARS` (`_FALLBACK_RATIONALE` when it has none).
+
+    Raises:
+        MaxTokensReachedException: A reply was cut after `_CUT_OFF_RETRIES` send-backs.
+    """
+    text, cut_offs = message, 0
+    while True:
+        try:
+            result = await agent.invoke_async(text)
+            return (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
+        except MaxTokensReachedException as error:
+            if cut_offs == _CUT_OFF_RETRIES:
+                raise MaxTokensReachedException(
+                    f"the agent's reply was cut at the model's output limit {cut_offs + 1} times in one conversation; "
+                    "give SkillCuration a Model built with a higher max_tokens"
+                ) from error
+            cut_offs += 1
+            text = CUT_OFF
+
+
+def _write_evidence(
+    request: ProposalRequest, success_threshold: float | None, traces: str, skills: str, held: Mapping[str, str]
+) -> int:
+    """Write the parent's train trials (one file each, plus `DIGEST.md`) into `traces`, and each of the parent's
+    skills as `skills/<name>/SKILL.md`; the number of trials written, 0 when there is nothing to learn from.
+
+    Train data only: each trace holds the case's input from `request.inputs`, never its expected output or metadata.
+    """
+    rewards, _, _ = _rewards(request, success_threshold)
+    if not rewards:
+        return 0
+    rows = _write_traces(traces, request, rewards)
+    threshold = 0.5 if success_threshold is None else success_threshold
+    with open(os.path.join(traces, _DIGEST_FILE), "w", encoding="utf-8") as f:
+        f.write(_digest_text(rows, threshold, _DIGEST_CHARS))
+    for name, text in held.items():
+        os.mkdir(os.path.join(skills, name))
+        with open(os.path.join(skills, name, _SKILL_FILE), "w", encoding="utf-8") as f:
+            f.write(text)
+    return len(rewards)
+
+
+def _skill_index(skills: str, held: Mapping[str, str]) -> str:
+    """Each skill's name, path, and frontmatter, one block per skill in name order; "(none deployed)" for none."""
+    if not held:
+        return "(none deployed)"
+    blocks = []
+    for name, text in sorted(held.items()):
+        stripped = text.lstrip()
+        frontmatter = ""
+        if stripped.startswith("---"):
+            body = stripped[3:]
+            end = body.find("\n---")
+            frontmatter = body if end == -1 else body[:end]
+        blocks.append(f"### {name}\n{os.path.join(skills, name)}\n---\n{frontmatter.strip()}\n---")
+    return "\n\n".join(blocks)
+
+
+def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any]:
+    """The agent's decisions and its manifest, read from its working folder.
+
+    `create/<name>/SKILL.md` (or `deploy/`) and `optimize/<name>/SKILL.md` (or `update/`) give name -> text;
+    `retire.txt` gives one name per line (as text ""). Only `SKILL.md` files are read. The manifest is its parsed
+    JSON when it parses, else its text, cut at `_MANIFEST_CHARS`; None when there is none.
+    """
+    decisions: dict[str, dict[str, str]] = {"retire": {}, "optimize": {}, "create": {}}
+    for kind, folders in (("create", ("create", "deploy")), ("optimize", ("optimize", "update"))):
+        for folder in folders:
+            base = os.path.join(work, folder)
+            if not os.path.isdir(base):
+                continue
+            for name in sorted(os.listdir(base)):
+                file = os.path.join(base, name, _SKILL_FILE)
+                if os.path.isfile(file):
+                    with open(file, encoding="utf-8", errors="replace") as f:
+                        decisions[kind].setdefault(name, f.read())
+    retire = os.path.join(work, "retire.txt")
+    if os.path.isfile(retire):
+        with open(retire, encoding="utf-8", errors="replace") as f:
+            decisions["retire"] = {line.strip(): "" for line in f if line.strip()}
+    manifest: Any = None
+    path = os.path.join(work, "manifest.json")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        try:
+            manifest = json.loads(text) if len(text) <= _MANIFEST_CHARS else text[:_MANIFEST_CHARS]
+        except ValueError:
+            manifest = text[:_MANIFEST_CHARS]
+    return decisions, manifest
+
+
+def _apply(
+    request: ProposalRequest, key: str, held: Mapping[str, str], decisions: Mapping[str, Mapping[str, str]]
+) -> tuple[Value | None, dict[str, list[str]], dict[str, str], list[str]]:
+    """The new value of `key` (None when nothing changes), the edits applied and those dropped with why, and the
+    leakage screen's reasons (for the caller to log as `screened`; this runs in a worker thread).
+
+    Edits are applied one by one, retirements first, then revisions, then new skills, each checked against the value
+    so far with `space.validate` (frontmatter, name, `size_cap`) and the leakage screen; one that fails is dropped
+    and the others kept. A retirement of a skill the library doesn't hold is dropped; a new skill that names one it
+    holds is a revision.
+    """
+    shown = [
+        t
+        for t in request.trials
+        if t.split == "train" and t.status in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE)
+    ]
+    names = sorted({t.case_name for t in shown})
+    sources = [str(request.inputs.get(name, "")) for name in names]
+    for t in shown:
+        sources.append("" if t.output is None else str(t.output))
+        sources += _message_text(t.trajectory)
+    current = dict(held)
+    applied: dict[str, list[str]] = {"retire": [], "optimize": [], "create": []}
+    dropped: dict[str, str] = {}
+    screened: list[str] = []
+    parent = dict(request.parent.values)
+    for kind in ("retire", "optimize", "create"):
+        for name, text in decisions.get(kind, {}).items():
+            label = f"{kind} {name}"
+            if kind == "retire":
+                if name not in current:
+                    dropped[label] = "the library holds no such skill"
+                    continue
+                trial = {k: v for k, v in current.items() if k != name}
+            else:
+                if current.get(name) == text:
+                    continue  # nothing to change
+                leak = _leak(text, held.get(name), names, sources)
+                if leak is not None:
+                    dropped[label] = leak
+                    screened.append(f"{name}: {leak}")
+                    continue
+                trial = {**current, name: text}
+            candidate = json.dumps(trial, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            try:
+                request.space.validate({**parent, key: candidate})
+            except ValueError as error:
+                dropped[label] = str(error)
+                continue
+            current = trial
+            applied[kind].append(name)
+    if current == dict(held):
+        return None, applied, dropped, screened
+    return json.dumps(current, sort_keys=True, separators=(",", ":"), ensure_ascii=False), applied, dropped, screened

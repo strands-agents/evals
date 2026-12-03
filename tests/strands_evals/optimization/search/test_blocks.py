@@ -187,9 +187,9 @@ def _curated_space(tmp_path):
     return Space({"skills": DynamicSkillLibrary(tmp_path / "skills"), "temperature": Float(0.0, 1.0, default=0.5)})
 
 
-def test_a_curated_library_has_no_default_block(tmp_path):
-    with pytest.raises(ValueError, match="skills is a DynamicSkillLibrary, which no default block proposes"):
-        Search().resolve(_curated_space(tmp_path))
+def test_a_dynamic_library_gets_skill_curation_as_its_default_block(tmp_path):
+    resolved, _ = Search().resolve(_curated_space(tmp_path))
+    assert names(resolved) == [("skills", "SkillCuration", ["skills"]), ("numbers", "TPE", ["temperature"])]
 
 
 def test_a_block_of_curated_libraries_is_named_skills(tmp_path):
