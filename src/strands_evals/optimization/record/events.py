@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 EventName = Literal[
     "config",
+    "draw",
     "propose",
     "trial",
     "score",
@@ -46,11 +48,15 @@ class EventLog:
     only; resume never uses it). Records nest whole under the key shown, via `model_dump`.
 
     - `config`: the `run.json` contents, including `schema_version`.
+    - `draw`: `parent_id`, `blocks` (the step's), `n_candidates`, `draws` (per redraw, 0 first, each
+      proposal's patches as block -> `Patch`, in the order the proposers returned them); written after a
+      step's last redraw and before any candidate is saved or scored (none when a proposer raised).
     - `propose`: `candidate_id`, `number` (display only), `parent_id`, `origin`, `values` (the only copy of
       the candidate's typed values), `changed_keys`, `rationale`, `inherited`, `defaulted`, `round`, `role`;
-      `rescore=true` for an ineligible candidate proposed again (then no `values`, the first number and
-      parent kept); `deferred_patches` (block -> `Patch`) for the blocks whose observe is deferred (a
-      round's opener), else None.
+      `rescore=true` for an ineligible candidate proposed again that a re-score can change: a train trial
+      left to run or a failed evaluator to judge again (one with neither is a duplicate). Then no `values`,
+      and the first number and parent are kept; `deferred_patches` (block -> `Patch`) for the blocks whose
+      observe is deferred (a round's opener), else None.
     - `trial`: `record` (`TrialRecord`, its trajectory replaced by `transcript`: `{hash, format}` or None),
       one per trial as soon as it finishes. A later one for the same (candidate, run, case) replaces it.
       Trials of concurrently scored candidates interleave; every other event is written in a fixed order.
@@ -71,14 +77,16 @@ class EventLog:
     - `resume`: `spent`, `budget`, `code` (`code_version()` of the resuming code: strands-evals version, git commit,
       dirty, numpy and optuna versions).
     - `stop`: `reason` (a `stop_reason`, or `"setup"` when the baseline can't be a parent: ineligible, no
-      completed train trial, or a goal metric never measured), `message`.
+      completed train trial, or a goal metric never measured), `message`, and for a search stop `max_rollouts`
+      (the budget it stopped under).
     - `observe`: `block`, `candidate_id` (None for an invalid patch), `observation` (`Observation`).
     - `evidence`: `block` (the proposer told), `evidence` (`Evidence`).
     - `iteration_end`: `record` (`IterationRecord`), `exhausted`, `best_after`, `best_objective` (the first
       `best_after` candidate's objective, or None; snapshots).
     - `finalists`: `candidate_ids` (ranked). `picked`: `report` (`ValidationReport`). `test`: `report`
       (`TestReport` or None), `reason` (also naming the front members it couldn't afford), `front` (under a
-      `Pareto` objective, each tested front member's `TestReport`, the champion's included; `{}` otherwise).
+      `Pareto` objective, each tested front member's `TestReport`, the champion's included; `{}` otherwise),
+      `failed` (the tested candidates with no completed test trial).
 
     Resume reads: `spent` from the trial events (the last per key: its `rollouts` plus its
     `previous_attempts`'); candidates, numbers, parents, and rounds from `propose` and `iteration_end`;
@@ -86,11 +94,13 @@ class EventLog:
     with no observe yet; `stop_reason` from the last `stop`; proposer feedback from `observe` / `evidence`;
     `search_cost` from every `proposer_usage` event, a killed iteration's included; the fit sequence from
     `fit`; the end phase's progress from `finalists` / `picked` / `test`. Only search events of closed iterations
-    (ended by `iteration_end` or by `stop`) are replayed; trial and `proposer_usage` events are always read.
+    (ended by `iteration_end` or by `stop`) are replayed; trial and `proposer_usage` events are always read, and
+    so is the killed iteration's last `draw`, whose proposals it runs again on instead of asking the proposers.
     """
 
     def __init__(self, path: Path):
-        """Open the log at `path`, cutting off a truncated last line so the next append starts a new line.
+        """Open the log at `path` without writing to it; the first append cuts off a truncated last line, so
+        it starts a new line.
 
         Raises:
             ValueError: A line other than the last isn't a JSON object (the log is corrupt, not truncated).
@@ -100,13 +110,14 @@ class EventLog:
         self._iteration = 0
         # The events as parsed at open, reused by read() until the next append, so opening a run parses it once.
         self._events: list[dict[str, Any]] | None = None
+        self._size = 0  # the log's size in bytes when this object last parsed or appended to it
+        self._cut: int | None = None  # where a truncated last line starts, until the first append cuts it off
         if not path.exists():
             return
-        events, end = self._parse()
-        if end < path.stat().st_size:
-            logger.warning("%s: dropping a truncated last line (the run was killed while writing it)", path)
-            with path.open("r+b") as file:
-                file.truncate(end)
+        events, end, self._size = self._parse()
+        if end < self._size:
+            logger.warning("path=<%s> | ignoring a truncated last line | the next append cuts it off", path)
+            self._cut = end
         self._events = events
         if events:
             self._iteration = events[-1].get("iteration", 0)
@@ -124,6 +135,8 @@ class EventLog:
         Raises:
             TypeError: A field isn't JSON-serializable.
             ValueError: A field holds NaN or infinity (not JSON), or is named `time` (the log's own field).
+            RuntimeError: The log has a truncated last line to cut off, but changed since it was read (another
+                writer may still be writing that line); nothing is written.
         """
         if "time" in fields:
             raise ValueError("an event field can't be named 'time': the log writes it")
@@ -140,9 +153,19 @@ class EventLog:
                 ensure_ascii=False,
                 allow_nan=False,
             )
+            if self._cut is not None:
+                with self.path.open("r+b") as file:
+                    if os.fstat(file.fileno()).st_size != self._size:
+                        raise RuntimeError(
+                            f"{self.path} changed since it was read, so its truncated last line may be another "
+                            "writer's line in progress; open the log again"
+                        )
+                    file.truncate(self._cut)
+                self._cut = None
             with self.path.open("a", encoding="utf-8") as file:
                 file.write(line + "\n")
                 file.flush()
+                self._size = os.fstat(file.fileno()).st_size
             self._iteration = iteration
             self._events = None
 
@@ -153,10 +176,16 @@ class EventLog:
                 self._events = self._parse()[0]
             return self._events
 
-    def _parse(self) -> tuple[list[dict[str, Any]], int]:
-        """The events and the byte offset where the last complete one ends."""
+    def changed(self) -> bool:
+        """Whether the log's size differs from when this object last parsed or appended to it: another writer
+        wrote to it since."""
+        size = self.path.stat().st_size if self.path.exists() else 0
+        return size != self._size
+
+    def _parse(self) -> tuple[list[dict[str, Any]], int, int]:
+        """The events, the byte offset where the last complete one ends, and the bytes read."""
         if not self.path.exists():
-            return [], 0
+            return [], 0, 0
         data = self.path.read_bytes()
         events: list[dict[str, Any]] = []
         end = 0
@@ -174,7 +203,7 @@ class EventLog:
                 raise ValueError(f"{self.path}: line {number} is not a JSON event; the log is corrupt")
             events.append(event)
             end += len(raw) + 1
-        return events, end
+        return events, end, len(data)
 
 
 _OUTSIDE_ITERATIONS = frozenset({"config", "trial", "resume", "stop", "finalists", "picked", "test"})

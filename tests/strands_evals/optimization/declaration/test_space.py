@@ -1,8 +1,21 @@
+import enum
+import threading
+
 import pytest
 from strands import tool
 from strands.tools.tools import PythonAgentTool
 
-from strands_evals.optimization import Float, Int, OneOf, Space, TextValue, choice, component, tool_descriptions
+from strands_evals.optimization import (
+    Float,
+    Int,
+    JsonChoice,
+    OneOf,
+    Space,
+    TextValue,
+    choice,
+    component,
+    tool_descriptions,
+)
 
 
 class Window:
@@ -283,15 +296,17 @@ def test_resolve_builds_a_fresh_component_every_call():
     assert first is not second
 
 
-def test_resolve_passes_a_components_fixed_arguments_as_is():
-    # Documented in component(): fixed arguments are shared across builds, never copied.
-    history = []
+def test_resolve_gives_every_build_its_own_copy_of_a_components_fixed_arguments():
+    history = [["declared"]]
     space = Space({"manager": component(Summary, ratio=Float(0.1, 0.9), keep=history)})
     baseline = space.complete({})
     first = space.resolve("manager", baseline, None)
     second = space.resolve("manager", baseline, None)
-    assert first is not second
-    assert first.keep is history and second.keep is history
+    assert first.keep == second.keep == [["declared"]]
+    assert first.keep is not second.keep and first.keep is not history
+    assert first.keep[0] is not history[0]  # deep: nested objects are copied too
+    first.keep[0].append("first trial")
+    assert second.keep == [["declared"]] and history == [["declared"]]
 
 
 def test_resolve_passes_plain_values_through():
@@ -315,14 +330,41 @@ def test_a_choice_with_a_fixed_value_flattens_only_the_components_keys():
     assert space.complete({"plugin": "off"}) == {"plugin": "off"}
 
 
-def test_resolve_builds_a_fresh_component_or_passes_the_fixed_value():
-    marker = {"mode": "dense"}
+def test_resolve_builds_a_fresh_component_or_copies_the_fixed_value():
+    marker = {"mode": "dense", "seen": []}
     space = Space({"plugin": choice(on=component(Window, size=Int(1, 100)), off=None, preset=marker)})
     on = space.complete({})
     first, second = space.resolve("plugin", on, None), space.resolve("plugin", on, None)
     assert isinstance(first, Window) and first is not second
     assert space.resolve("plugin", {"plugin": "off"}, None) is None
-    assert space.resolve("plugin", {"plugin": "preset"}, None) is marker
+    chosen = {"plugin": "preset"}
+    preset, other = space.resolve("plugin", chosen, None), space.resolve("plugin", chosen, None)
+    assert preset == other == marker
+    assert preset is not marker and preset is not other
+    preset["seen"].append("first trial")
+    assert other["seen"] == [] and marker["seen"] == []
+
+
+class Mode(enum.Enum):
+    DENSE = "dense"
+
+
+def summarize(text: str) -> str:
+    return text
+
+
+def test_resolve_returns_fixed_values_that_copying_leaves_as_they_are():
+    space = Space({"plugin": choice(off=None, mode=Mode.DENSE, hook=summarize)})
+    assert space.resolve("plugin", {"plugin": "off"}, None) is None
+    assert space.resolve("plugin", {"plugin": "mode"}, None) is Mode.DENSE
+    assert space.resolve("plugin", {"plugin": "hook"}, None) is summarize
+
+
+def test_resolve_shares_an_object_the_components_factory_refers_to():
+    lock = threading.Lock()  # can't be deep-copied, so only a factory can pass it on
+    space = Space({"guard": choice(shared=component(lambda: lock))})
+    assert space.resolve("guard", {"guard": "shared"}, None) is lock
+    assert space.resolve("guard", {"guard": "shared"}, None) is lock
 
 
 class Pinned:
@@ -346,3 +388,23 @@ def test_a_components_one_of_kwarg_is_a_one_of_key_under_its_alternative():
 def test_resolve_takes_declared_names_not_flat_keys():
     with pytest.raises(KeyError):
         make_space().resolve("manager.Window.size", BASELINE, None)
+
+
+# --- JsonChoice keys ---
+
+
+def test_a_json_choice_key_reads_as_a_one_of_over_canonical_json():
+    space = Space({"tools": JsonChoice([], ["read"], default=[])})
+    info = space.param("tools")
+    assert (info.kind, info.options, info.default) == ("one_of", ("[]", '["read"]'), "[]")
+    assert space.complete({}) == {"tools": "[]"}
+    with pytest.raises(ValueError, match="is not one of"):
+        space.validate({"tools": '["write"]'})
+
+
+def test_a_json_choice_resolves_to_the_decoded_value():
+    space = Space({"tools": JsonChoice([], ["read"], default=[]), "mode": OneOf("a", "b", default="a")})
+    assert space.resolve("tools", {"tools": '["read"]', "mode": "a"}, None) == ["read"]
+    assert space.resolve("tools", {"tools": "[]", "mode": "a"}, None) == []
+    # A plain OneOf still resolves to the value itself, not through a JSON decode.
+    assert space.resolve("mode", {"tools": "[]", "mode": "b"}, None) == "b"
