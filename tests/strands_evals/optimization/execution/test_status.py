@@ -52,6 +52,27 @@ class APITimeoutError(APIConnectionError):
     pass
 
 
+class TransportError(Exception):  # httpx's base for a timeout, a failed connection, or a dropped stream
+    pass
+
+
+class TimeoutException(TransportError):
+    pass
+
+
+class ReadTimeout(TimeoutException):
+    pass
+
+
+def _requests_connection_error() -> type[OSError]:
+    """`requests.exceptions.ConnectionError`: an `OSError` named like the builtin, not a subclass of it."""
+
+    class ConnectionError(OSError):  # noqa: A001 - the point is the name
+        pass
+
+    return ConnectionError
+
+
 CASES = [
     pytest.param(InfrastructureError("sandbox did not start"), INFRASTRUCTURE, id="InfrastructureError"),
     pytest.param(ModelThrottledException("slow down"), INFRASTRUCTURE, id="ModelThrottledException"),
@@ -128,6 +149,10 @@ CASES = [
     pytest.param(_GoogleError(3), AGENT, id="google-code-not-http"),
     pytest.param(APIConnectionError("lost"), INFRASTRUCTURE, id="APIConnectionError"),
     pytest.param(APITimeoutError("slow"), INFRASTRUCTURE, id="APITimeoutError-subclass"),
+    pytest.param(ReadTimeout("stalled"), INFRASTRUCTURE, id="httpx-ReadTimeout-under-TransportError"),
+    pytest.param(ConnectionResetError("reset"), INFRASTRUCTURE, id="builtin-ConnectionResetError"),
+    pytest.param(_requests_connection_error()("refused"), INFRASTRUCTURE, id="requests-ConnectionError"),
+    pytest.param(TimeoutError("deadline"), AGENT, id="builtin-TimeoutError-is-the-users-deadline"),
     pytest.param(ValueError("bad output"), AGENT, id="ValueError"),
     pytest.param(asyncio.TimeoutError(), AGENT, id="user-deadline"),
     pytest.param(KeyError("missing"), AGENT, id="KeyError"),

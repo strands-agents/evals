@@ -93,9 +93,13 @@ _SERVICE_ERROR_CODES = (
 # provider: a timeout, a conflict, or throttling, besides 5xx (what OpenAI's and Anthropic's clients retry themselves).
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 409, 429})
 
-# Those clients' lost connections and timeouts carry no status: the two names OpenAI's and Anthropic's clients (and
-# LiteLLM) share, and httpx's two underneath them. By name, since the packages are optional.
-_TRANSIENT_CLIENT_ERROR_NAMES = frozenset({"APIConnectionError", "APITimeoutError", "NetworkError", "TimeoutException"})
+# Those clients' lost connections and timeouts carry no status. By the name of the error or one of its bases, since
+# the packages are optional: the two names OpenAI's and Anthropic's clients (and LiteLLM) share; httpx's base for a
+# timeout, a failed connection, or a dropped stream; and `requests`' and the socket layer's `ConnectionError`. Not
+# `TimeoutError`: it is `asyncio.TimeoutError` on 3.11+, a user's own deadline (rule 9).
+_TRANSIENT_CLIENT_ERROR_NAMES = frozenset(
+    {"APIConnectionError", "APITimeoutError", "TransportError", "ConnectionError"}
+)
 
 
 def is_credential_error(error: BaseException) -> bool:
@@ -161,9 +165,9 @@ def classify(error: BaseException) -> TrialStatus:
        model access (`AccessDeniedException`) is not: no re-run fixes it.
     8. Another model client's error (OpenAI's, Anthropic's, Google's, LiteLLM, httpx) with an HTTP status of 408,
        409, 429, or 500 and up (`status_code` on the error or its `response`, or a 4xx or 5xx `code`) ->
-       `INFRASTRUCTURE_INVALID`; so is one with no status whose class is named `APIConnectionError`,
-       `APITimeoutError`, `NetworkError` or `TimeoutException` (a lost connection or a timeout). Any other status
-       (a 400, a 404) is not.
+       `INFRASTRUCTURE_INVALID`; so is one with no status whose class, or a base of it, is named `APIConnectionError`,
+       `APITimeoutError`, `TransportError` (httpx) or `ConnectionError` (a lost connection or a timeout). Any other
+       status (a 400, a 404) is not.
     9. Anything else -> `AGENT_FAILURE`, a user's own deadline (`asyncio.TimeoutError`) included, so a
        slow agent never sheds its hard cases by being re-run.
 
