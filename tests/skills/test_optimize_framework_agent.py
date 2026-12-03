@@ -87,6 +87,9 @@ def framework(tmp_path_factory):
 
 def _copy(folder, name, agent_code, knobs, markers, run="str(await agent.invoke_async(prompt))"):
     """The asset filled in as the skill does: the agent file, no instrumentor or setup, KNOBS, MARKERS, and run."""
+    # The module-scoped folder's listing is already cached, and a file a test just wrote (ex. a helper module) can be
+    # missed when written in the same timestamp tick.
+    importlib.invalidate_caches()
     agent_file = folder / f"agent_{uuid.uuid4().hex[:8]}.py"
     agent_file.write_text(agent_code.replace("FW", name))
     source = ASSET.read_text()
