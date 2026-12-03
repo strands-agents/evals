@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import uuid
 from collections.abc import Iterable, Sequence
@@ -321,7 +322,8 @@ class SkillLibrary(_Marker):
 
     A skill is a folder holding a `SKILL.md` (or `skill.md`) in the Agent Skills format
     (agentskills.io): YAML frontmatter with a `name` and `description`, read as the Strands runtime
-    reads it. Its other files are copied, never edited; a `FileText` or `JsonField` may declare one.
+    reads it. Its other files are copied, never edited; without `curate=True`, a `FileText` or
+    `JsonField` may declare one.
 
     By default each `SKILL.md` is one text value keyed by its path, e.g. `skills/triage/SKILL.md`,
     and a proposal must keep its `name`. With `curate=True` the library is one value, a JSON object
@@ -329,7 +331,11 @@ class SkillLibrary(_Marker):
     keeps its other files, a new one holds only its `SKILL.md`, and a skill is renamed by moving its
     text to the new name, which drops its other files. Every name must equal its folder's, and a new
     skill's must be one the Agent Skills spec allows (lowercase letters, digits, and hyphens), as a
-    strict `AgentSkills` requires; a baseline skill keeps the name it has.
+    strict `AgentSkills` requires; a baseline skill keeps the name it has. The factory is the same:
+
+        @tunable(skills=SkillLibrary("skills", curate=True))   # one key, skills
+        def create_agent(skills: Path) -> Agent:
+            return Agent(plugins=[AgentSkills(skills=skills)])
     """
 
     def __init__(
@@ -497,13 +503,29 @@ class _CuratedLibrary(_Marker):
             raise TypeError(f"SkillLibrary: {path} can't be curated: " + "; ".join(problems))
 
     def _parse(self, value: Any) -> dict[str, str]:
-        """The skills a value holds, folder name -> `SKILL.md` text; raises `ValueError` for anything else."""
+        """The skills a value holds, folder name -> `SKILL.md` text.
+
+        Raises `ValueError` saying what is wrong, for the proposer to fix: JSON that doesn't parse
+        (with where), a skill named twice (`json.loads` would keep the last silently), something
+        other than an object, or a skill whose text isn't a string.
+        """
+        if not isinstance(value, str):
+            raise ValueError(f"expected JSON text, got {type(value).__name__}")
         try:
-            skills = _loads(value) if isinstance(value, str) else None
-        except json.JSONDecodeError:
-            skills = None
-        if not isinstance(skills, dict) or not all(isinstance(text, str) for text in skills.values()):
-            raise ValueError("expected a JSON object mapping each skill's folder name to its SKILL.md text")
+            skills = json.loads(value, parse_constant=_reject_constant, object_pairs_hook=_reject_duplicate_keys)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"not valid JSON ({error})") from None
+        if not isinstance(skills, dict):
+            raise ValueError(
+                "expected a JSON object mapping each skill's folder name to its SKILL.md text, "
+                f"got a JSON {_json_kind(skills)}"
+            )
+        for name, text in skills.items():
+            if not isinstance(text, str):
+                raise ValueError(
+                    f"{name}: expected its SKILL.md text as a string, got a JSON {_json_kind(text)}; "
+                    "leave a skill out to remove it"
+                )
         return skills
 
     def _canonical(self, value: Any) -> Any:
@@ -519,16 +541,21 @@ class _CuratedLibrary(_Marker):
             skills = self._parse(value)
         except ValueError as error:
             return str(error)
-        return "; ".join(self._problems(skills)) or None
+        # A baseline skill holding its baseline text was checked at declaration.
+        changed = {name: text for name, text in skills.items() if text != self._baseline_skills.get(name)}
+        kept = {name.lower(): name for name in skills if name in self._skill_files}
+        return "; ".join(self._problems(changed, kept)) or None
 
-    def _problems(self, skills: dict[str, str]) -> list[str]:
+    def _problems(self, skills: dict[str, str], kept: dict[str, str] | None = None) -> list[str]:
         """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none.
 
-        A new skill's `SKILL.md` must pass the Strands runtime's strict parse, whose name rule (1-64
-        lowercase letters, digits, and hyphens) also makes the name a safe folder name, and the name
-        can't be a Windows device name. A baseline skill's folder already exists, so its name is held
-        only to the lenient parse the runtime loads it with. Either way the name must be the folder's.
-        Reads only the declaration, never the disk, so a value is valid or not for good.
+        A new skill's `SKILL.md` must pass the Strands runtime's strict parse, and its whole name the
+        spec's rule (1-64 lowercase letters, digits, and hyphens), which also makes it a safe folder
+        name; it can't be a Windows device name, nor share a folder, on a case-insensitive file system,
+        with an entry that isn't a skill or with a baseline skill in `kept` (lowercased name -> name,
+        the baseline skills the value keeps). A baseline skill's folder already exists, so its name is
+        held only to the lenient parse the runtime loads it with. Either way the name must be the
+        folder's. Reads only the declaration, never the disk, so a value is valid or not for good.
         """
         problems: list[str] = []
         for name, text in sorted(skills.items()):
@@ -540,6 +567,16 @@ class _CuratedLibrary(_Marker):
                 continue
             if skill_name != name:
                 problems.append(f"{name}: the frontmatter name is {skill_name!r}; it must be the skill's folder name")
+                continue
+            # The runtime's pattern ends in `$`, which also matches before a final newline.
+            if new and not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", name):
+                problems.append(f"{name!r}: a skill name is lowercase letters, digits, and hyphens only")
+                continue
+            if new and kept and name in kept:
+                problems.append(
+                    f"{name}: one folder with the skill {kept[name]!r} on a case-insensitive file system; "
+                    f"keep one, or leave {kept[name]!r} out to rename it"
+                )
                 continue
             if new and name.upper() in _WINDOWS_DEVICES:
                 problems.append(f"{name}: a Windows device name, which no folder can have; rename the skill")
@@ -775,11 +812,8 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _loads(text: str) -> Any:
-    """`json.loads`, rejecting NaN and Infinity, which aren't JSON, and a key given twice in one object.
-
-    `json.loads` would keep the last of duplicate keys; a value a model wrote by hand is refused instead.
-    """
-    return json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_reject_duplicate_keys)
+    """`json.loads`, rejecting NaN and Infinity, which aren't JSON."""
+    return json.loads(text, parse_constant=_reject_constant)
 
 
 def _dumps(value: Any) -> str:

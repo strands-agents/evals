@@ -146,6 +146,13 @@ def test_json_field_invalid_json_file_fails_at_declaration(project):
         JsonField(project / "config" / "broken.json", "/a")
 
 
+def test_json_field_reads_a_file_that_repeats_a_key_as_json_loads_does(project):
+    (project / "config" / "repeated.json").write_text(
+        '{"model": {"temperature": 0.2, "max_tokens": 1, "max_tokens": 2}}', newline=""
+    )
+    assert JsonField(project / "config" / "repeated.json", "/model/temperature", Float(0.0, 1.0)).default == 0.2
+
+
 def test_json_field_non_string_value_must_be_json(project):
     space = Space({"limits": JsonField(project / "config" / "agent.json", "/agent/limits")})
     space.validate({"limits": '{"turns": 8}'})
@@ -1375,12 +1382,6 @@ def test_a_proposed_library_is_checked_like_the_baseline(library, skills, match)
         _with(space, **skills)
 
 
-@pytest.mark.parametrize("value", [3, "not json", "[]", '{"triage": 3}'])
-def test_a_value_that_isnt_an_object_of_texts_is_invalid(library, value):
-    with pytest.raises(ValueError, match="expected (str|a JSON object)"):
-        _curated(library).validate({"skills": value})
-
-
 def test_a_file_marker_inside_a_curated_library_is_a_type_error(library):
     with pytest.raises(TypeError, match="inside the curated library"):
         Space(
@@ -1480,6 +1481,29 @@ def test_a_value_naming_a_skill_twice_is_invalid(library):
         _curated(library).validate({"skills": '{"triage": "draft", "triage": "final"}'})
 
 
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        (3, "skills: expected str"),
+        ("not json", "skills: not valid JSON \\(Expecting value: line 1 column 1"),
+        ('{"triage": "---\nname: triage"}', "skills: not valid JSON \\(Invalid control character at: line 1"),
+        ("[]", "skills: expected a JSON object .*, got a JSON array$"),
+        ('{"triage": null}', "skills: triage: expected its SKILL.md text as a string, got a JSON null; leave a skill"),
+        ('{"triage": 3}', "skills: triage: expected its SKILL.md text as a string, got a JSON number"),
+    ],
+)
+def test_a_malformed_value_says_what_to_fix(library, value, match):
+    with pytest.raises(ValueError, match=match):
+        _curated(library).validate({"skills": value})
+
+
+def test_a_file_where_a_new_skill_goes_added_after_declaration_is_replaced(tmp_path, library):
+    space = _curated(library)
+    (library / "newone").write_text("not a skill\n")
+    copy = _in_copy(space, _with(space, newone=skill_text("newone", "d")).values, tmp_path / "copy", library)
+    assert sorted(p.name for p in (copy / "newone").iterdir()) == ["SKILL.md"]
+
+
 def test_a_skill_folder_turned_into_a_symlink_after_declaration_is_never_written_through(tmp_path, library):
     space = _curated(library)
     outside = tmp_path / "outside"
@@ -1519,6 +1543,30 @@ def test_a_new_skill_cant_take_an_existing_entrys_name_in_another_case(library):
     (library / "Guides").mkdir()  # one folder with guides/ on macOS and Windows
     with pytest.raises(ValueError, match="guides: .* already exists and isn't a skill"):
         _with(_curated(library), guides=skill_text("guides", "d"))
+
+
+def test_a_new_skill_cant_share_a_folder_with_a_baseline_skill_the_value_keeps(tmp_path, library):
+    _write_skill(library, "Refunds")
+    space = _curated(library)
+    with pytest.raises(ValueError, match="refunds: one folder with the skill 'Refunds'"):
+        _with(space, refunds=skill_text("refunds", "d"))
+    renamed = _with(space, Refunds=None, refunds=skill_text("refunds", "d"))  # leaving Refunds out renames it
+    copy = _in_copy(space, renamed.values, tmp_path / "copy", library)
+    assert sorted(p.name for p in copy.iterdir()) == ["README.md", "billing", "notes", "refunds", "triage"]
+
+
+def test_a_new_name_ending_in_a_newline_is_rejected(library):
+    text = "---\nname: |\n  faq\ndescription: d\n---\nDo it.\n"
+    with pytest.raises(ValueError, match="lowercase letters, digits, and hyphens only"):
+        _curated(library).validate({"skills": json.dumps({"faq\n": text})})
+
+
+def test_an_unchanged_baseline_skill_isnt_parsed_again(library, caplog):
+    _write_skill(library, "Refunds")  # Strands warns on every parse: the name isn't the spec's
+    space = _curated(library)
+    caplog.clear()
+    space.validate(Candidate.baseline(space).values)
+    assert "skill name" not in caplog.text
 
 
 def test_a_baseline_skill_outside_the_name_spec_is_kept_but_a_new_one_isnt(tmp_path, library):
