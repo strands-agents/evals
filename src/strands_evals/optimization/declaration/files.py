@@ -498,10 +498,14 @@ class _CuratedLibrary(_Marker):
             raise TypeError(f"SkillLibrary: {path} can't be curated: " + "; ".join(problems))
 
     def _parse(self, value: Any) -> dict[str, str]:
-        """The skills a value holds, folder name -> `SKILL.md` text; raises `ValueError` for anything else."""
+        """The skills a value holds, folder name -> `SKILL.md` text; raises `ValueError` for anything else.
+
+        A name given twice is refused rather than resolved: the JSON is written by a model, and `json.loads`
+        would silently keep the last.
+        """
         try:
-            skills = _loads(value) if isinstance(value, str) else None
-        except ValueError:
+            skills = json.loads(value, object_pairs_hook=_no_duplicate_keys) if isinstance(value, str) else None
+        except json.JSONDecodeError:
             skills = None
         if not isinstance(skills, dict) or not all(isinstance(text, str) for text in skills.values()):
             raise ValueError("expected a JSON object mapping each skill's folder name to its SKILL.md text")
@@ -560,20 +564,19 @@ class _CuratedLibrary(_Marker):
         """Make `target`, the library's folder in a candidate's copy, hold exactly `value`'s skills.
 
         Other skill folders are removed (a symlink is unlinked, never written through); each skill gets
-        its `SKILL.md` written, a revised one keeping its other files.
+        its `SKILL.md` written, a revised one keeping its other files, a new one in a fresh folder
+        (whatever appeared under its name since declaration is removed: the curator never wrote it).
         """
         skills = self._parse(value)
         for child in sorted(target.iterdir()):
             if child.name in skills or not child.is_dir() or _skill_file_in(child) is None:
                 continue
-            if child.is_symlink():
-                child.unlink()
-            else:
-                shutil.rmtree(child)
+            _remove(child)
         for name, text in skills.items():
-            if (target / name).is_symlink():
-                (target / name).unlink()
-            file = target / name / self._skill_files.get(name, "SKILL.md")
+            folder = target / name
+            if folder.is_symlink() or (name not in self._skill_files and folder.exists()):
+                _remove(folder)
+            file = folder / self._skill_files.get(name, "SKILL.md")
             if file.is_file() and file.read_bytes() == text.encode("utf-8"):
                 continue
             _write_text_atomically(file, text)
@@ -705,6 +708,24 @@ def _ignore_containing(destinations: tuple[Path, ...]) -> Any:
         return skipped
 
     return ignore
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A `json.loads` `object_pairs_hook` that raises `ValueError` naming a key given twice."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"{key} appears twice")
+        result[key] = value
+    return result
+
+
+def _remove(path: Path) -> None:
+    """Remove `path` from a candidate's copy: a symlink or file is unlinked, a folder removed with its contents."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
 
 
 def _existing_directory(path: str | Path) -> Path:

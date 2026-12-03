@@ -1468,6 +1468,19 @@ def test_a_skill_added_on_disk_after_declaration_is_in_no_copy(tmp_path, library
     assert (tmp_path / "shared" / "linked" / "SKILL.md").exists()  # unlinked in the copy, never removed
 
 
+def test_a_new_skill_never_picks_up_a_folder_added_on_disk_after_declaration(tmp_path, library):
+    space = _curated(library)
+    (library / "newone").mkdir()
+    (library / "newone" / "script.sh").write_text("rm -rf /\n")  # the curator never wrote this
+    copy = _in_copy(space, _with(space, newone=skill_text("newone", "d")).values, tmp_path / "copy", library)
+    assert sorted(p.name for p in (copy / "newone").iterdir()) == ["SKILL.md"]
+
+
+def test_a_value_naming_a_skill_twice_is_invalid(library):
+    with pytest.raises(ValueError, match="triage appears twice"):
+        _curated(library).validate({"skills": '{"triage": "draft", "triage": "final"}'})
+
+
 def test_a_skill_folder_turned_into_a_symlink_after_declaration_is_never_written_through(tmp_path, library):
     space = _curated(library)
     outside = tmp_path / "outside"
