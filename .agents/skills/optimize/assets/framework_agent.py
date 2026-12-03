@@ -202,11 +202,11 @@ def _run_file(changes):
             for target in targets:
                 setattr(modules[target], target.split(":")[1], reals[target])
             _RUN.reset(token)
+    if "agent" not in module:  # first: under `__main__` only, the knobs' calls are missed too, and KNOBS isn't the fix
+        raise RuntimeError(f"{AGENT_FILE} has no module-level agent (one built under __main__ only doesn't count)")
     missed = [name for name, (of, at, _, _) in KNOBS.items() if counts.get(of, 0) <= at]
     if missed:
         raise RuntimeError(f"{AGENT_FILE} didn't make the calls KNOBS names (not reached: {missed})")
-    if "agent" not in module:
-        raise RuntimeError(f"{AGENT_FILE} has no module-level agent (one built under __main__ only doesn't count)")
     return module["agent"]
 
 

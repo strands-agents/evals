@@ -228,11 +228,16 @@ def test_a_knob_whose_call_the_file_never_makes_stops_the_build(framework):
         module.create_agent()
 
 
-def test_a_file_without_a_module_level_agent_says_so(framework):
-    # Every knob's call is made, so the KNOBS entry isn't the problem and the message must not point at it.
-    module = _load(
-        _copy(*framework, 'from FW import Agent\nbot = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER)
-    )
+@pytest.mark.parametrize(
+    "agent_code",
+    [
+        'from FW import Agent\nbot = Agent("s", "Be brief.")\n',  # the knob's call is made; `agent` isn't set
+        'from FW import Agent\nif __name__ == "__main__":\n    agent = Agent("s", "Be brief.")\n',  # neither is
+    ],
+)
+def test_a_file_without_a_module_level_agent_says_so(framework, agent_code):
+    # The KNOBS entry isn't the problem, so the message must not point at it, even when its call wasn't reached either.
+    module = _load(_copy(*framework, agent_code, INSTRUCTIONS, INSTRUCTIONS_MARKER))
 
     with pytest.raises(RuntimeError, match="no module-level agent"):
         module.create_agent()
