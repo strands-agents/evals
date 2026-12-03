@@ -97,9 +97,13 @@ def _fresh(kwargs, folder):
 
 
 def _importing():
-    """Whether the caller's caller runs while a module is imported (a frame of the import machinery is on its stack)."""
+    """Whether the caller's caller runs while the agent file imports a module.
+
+    Only the frames between the call and `_run_file` count: an import further up (one that loads this copy, or a
+    module-level build of it, ex. `_described`'s) is not the agent file's.
+    """
     frame = sys._getframe(2)
-    while frame is not None:
+    while frame is not None and frame.f_code is not _run_file.__code__:
         if frame.f_globals.get("__name__") in _IMPORT_MACHINERY:
             return True
         frame = frame.f_back

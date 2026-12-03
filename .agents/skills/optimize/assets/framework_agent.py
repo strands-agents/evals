@@ -121,9 +121,13 @@ _IMPORT_MACHINERY = {"importlib._bootstrap", "importlib._bootstrap_external"}
 
 
 def _importing():
-    """Whether the caller's caller runs while a module is imported (a frame of the import machinery is on its stack)."""
+    """Whether the caller's caller runs while the agent file imports a module.
+
+    Only the frames between the call and `_run_file` count: an import further up (one that loads this copy, or a
+    module-level build of it) is not the agent file's.
+    """
     frame = sys._getframe(2)
-    while frame is not None:
+    while frame is not None and frame.f_code is not _run_file.__code__:
         if frame.f_globals.get("__name__") in _IMPORT_MACHINERY:
             return True
         frame = frame.f_back
@@ -189,10 +193,10 @@ def _build(changes):
 def _run_file(changes):
     """`_build`'s work, in the thread that runs the file."""
     targets = {of for of, _, _, _ in KNOBS.values()}
-    modules = {target: import_module(target.split(":")[0]) for target in targets}
-    reals = {target: getattr(modules[target], target.split(":")[1]) for target in targets}
     counts = {}
-    with _LOCK:
+    with _LOCK:  # the originals are read inside it: outside, a waiting build could read another build's proxy
+        modules = {target: import_module(target.split(":")[0]) for target in targets}
+        reals = {target: getattr(modules[target], target.split(":")[1]) for target in targets}
         token = _RUN.set((counts, changes))
         for target in targets:
             setattr(modules[target], target.split(":")[1], _Swapped(target, reals[target]))

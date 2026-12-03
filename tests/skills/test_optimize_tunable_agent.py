@@ -20,8 +20,9 @@ def folder(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _load(folder, agent_code):
-    """The asset filled in as the skill does: the agent file, an instructions knob, no tool descriptions or switches."""
+def _load(folder, agent_code, described="()"):
+    """The asset filled in as the skill does: the agent file, an instructions knob, the tools in `described`, no
+    switches."""
     agent_file = folder / f"agent_{uuid.uuid4().hex[:8]}.py"
     agent_file.write_text(agent_code.replace("MODEL", MODEL))
     source = ASSET.read_text()
@@ -33,7 +34,7 @@ def _load(folder, agent_code):
         source,
         flags=re.M | re.S,
     )
-    source = re.sub(r"^DESCRIBED = .*$", "DESCRIBED = ()", source, flags=re.M)
+    source = re.sub(r"^DESCRIBED = .*$", f"DESCRIBED = {described}", source, flags=re.M)
     source = re.sub(r"^SWITCHES = .*$", "SWITCHES = {}", source, flags=re.M)
     copy = folder / f"tunable_agent_{uuid.uuid4().hex[:8]}.py"
     copy.write_text(source)
@@ -54,6 +55,23 @@ def test_a_knob_reaches_the_agent_and_every_build_is_fresh(folder):
     assert first is not second
     assert "Be brief." in first.system_prompt
     assert "Quote the code." in changed.system_prompt and "Be brief." not in changed.system_prompt
+
+
+def test_tool_descriptions_are_read_from_a_build_made_while_the_copy_is_imported(folder):
+    # `_described` builds the agent once while the copy itself is imported: that import isn't the agent file's, so
+    # its create_harness call is still counted.
+    module = _load(
+        folder,
+        "from strands import tool\nfrom strands_harness import create_harness\n"
+        '@tool\ndef lookup(country: str) -> str:\n    """Look a country up."""\n    return "x"\n'
+        'agent = create_harness(MODEL, instructions="Be brief.", tools=[lookup])\n',
+        described='("lookup",)',
+    )
+
+    agent = module.create_agent.bind({"instructions": "New."})()
+
+    assert "New." in agent.system_prompt
+    assert "Look a country up." in agent.tool_registry.registry["lookup"].tool_spec["description"]
 
 
 def test_a_call_in_a_helper_function_the_file_calls_is_counted(folder):

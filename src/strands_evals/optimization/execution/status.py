@@ -167,7 +167,9 @@ def classify(error: BaseException) -> TrialStatus:
        409, 429, or 500 and up (`status_code` on the error or its `response`, or a 4xx or 5xx `code`) ->
        `INFRASTRUCTURE_INVALID`; so is one with no status whose class, or a base of it, is named `APIConnectionError`,
        `APITimeoutError`, `TransportError` (httpx) or `ConnectionError` (a lost connection or a timeout). Any other
-       status (a 400, a 404) is not.
+       status (a 400, a 404) is not. `ConnectionError` includes the builtin one and its subclasses
+       (`ConnectionRefusedError`, `ConnectionResetError`, `BrokenPipeError`), so a tool that can't reach its own
+       server is re-run too, not scored.
     9. Anything else -> `AGENT_FAILURE`, a user's own deadline (`asyncio.TimeoutError`) included, so a
        slow agent never sheds its hard cases by being re-run.
 

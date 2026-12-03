@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -216,6 +217,39 @@ def test_the_real_callables_are_back_after_each_build(framework):
     module.create_agent()
 
     assert isinstance(sys.modules[name].Agent, type)
+
+
+def test_concurrent_builds_each_tune_their_own_agent_and_put_the_real_callable_back(framework):
+    # The rollout builds each trial's agent in its own thread; a build that waited for the lock must not take the
+    # previous build's proxy for the real callable (the knob would apply twice, and the proxy would stay).
+    folder, name = framework
+    agent_code = 'import time\nfrom FW import Agent\ntime.sleep(0.1)\nagent = Agent("s", "Be brief.")\n'
+    module = _load(_copy(folder, name, agent_code, INSTRUCTIONS, INSTRUCTIONS_MARKER))
+    real = importlib.import_module(name).Agent  # importable once the copy put the framework's folder on sys.path
+
+    with ThreadPoolExecutor(4) as pool:
+        built = list(pool.map(lambda i: module.create_agent.bind({"instructions": f"New {i}."})(), range(4)))
+
+    assert [agent.instructions for agent in built] == [f"New {i}." for i in range(4)]
+    assert sys.modules[name].Agent is real
+
+
+def test_a_build_made_while_a_module_is_being_imported_is_still_tuned(framework):
+    # Only an import the agent file makes is skipped; a module that builds the agent while it is imported itself
+    # still gets the knob.
+    folder, name = framework
+    copy = _copy(
+        folder, name, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER
+    )
+    importer = f"importer_{uuid.uuid4().hex[:8]}"
+    (folder / f"{importer}.py").write_text(
+        "import importlib.util\n"
+        f"spec = importlib.util.spec_from_file_location('copied', {str(copy)!r})\n"
+        "module = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\n"
+        "built = module.create_agent.bind({'instructions': 'New.'})()\n"
+    )
+
+    assert _load(folder / f"{importer}.py").built.instructions == "New."  # exec_module: an import, as the CLI does
 
 
 def test_a_knob_whose_call_the_file_never_makes_stops_the_build(framework):
