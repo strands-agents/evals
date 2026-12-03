@@ -56,7 +56,22 @@ def test_a_knob_reaches_the_agent_and_every_build_is_fresh(folder):
     assert "Quote the code." in changed.system_prompt and "Be brief." not in changed.system_prompt
 
 
-def test_only_the_agent_files_own_calls_are_counted(folder):
+def test_a_call_in_a_helper_function_the_file_calls_is_counted(folder):
+    # The function runs on every build, so its call keeps its index: a builder in a sibling module is tunable.
+    helper = f"helper_{uuid.uuid4().hex[:8]}"
+    (folder / f"{helper}.py").write_text(
+        "from strands_harness import create_harness\n"
+        f'def make_agent():\n    return create_harness({MODEL}, instructions="Be brief.")\n'
+    )
+    module = _load(folder, f"from {helper} import make_agent\nagent = make_agent()\n")
+
+    first = module.create_agent.bind({"instructions": "First."})()
+    second = module.create_agent.bind({"instructions": "Second."})()
+
+    assert "First." in first.system_prompt and "Second." in second.system_prompt
+
+
+def test_a_call_made_while_a_module_is_imported_is_not_counted(folder):
     # A module the agent file imports builds a harness agent too, but runs only on the first build (then it's
     # cached), so its call must not take CALL 0: the knob lands on the file's own agent on every build.
     helper = f"helper_{uuid.uuid4().hex[:8]}"

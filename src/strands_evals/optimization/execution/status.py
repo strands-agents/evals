@@ -88,6 +88,14 @@ _SERVICE_ERROR_CODES = (
     | _EXPIRED_CREDENTIAL_CODES
 )
 
+# HTTP statuses a re-run can fix, from a model client other than botocore (OpenAI's, Anthropic's, Google's, LiteLLM):
+# a timeout, a conflict, or throttling, besides 5xx. What OpenAI's clients retry.
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 409, 429})
+
+# Those clients' lost connections and timeouts, which carry no status, by class name: OpenAI's and Anthropic's
+# `APIConnectionError` and `APITimeoutError`, httpx's `NetworkError` and `TimeoutException`. The packages are optional.
+_TRANSIENT_CLIENT_ERROR_NAMES = frozenset({"APIConnectionError", "APITimeoutError", "NetworkError", "TimeoutException"})
+
 
 def is_credential_error(error: BaseException) -> bool:
     """Whether the environment's credentials failed: missing, unloadable, or expired (`_CREDENTIAL_ERRORS`, or a
@@ -116,6 +124,17 @@ def _error_code(error: BaseException) -> str:
     return str(code or "").lower()
 
 
+def _http_status(error: BaseException) -> int | None:
+    """The HTTP status of a model client's error: `status_code` on the error or its response (OpenAI's and
+    Anthropic's clients, LiteLLM, httpx), else a `code` in the 400s or 500s (Google's clients); None without one."""
+    candidates = (getattr(error, "status_code", None), getattr(getattr(error, "response", None), "status_code", None))
+    status = next((s for s in candidates if isinstance(s, int) and not isinstance(s, bool)), None)
+    if status is None:
+        code = getattr(error, "code", None)
+        status = code if isinstance(code, int) and not isinstance(code, bool) and 400 <= code < 600 else None
+    return status
+
+
 def classify(error: BaseException) -> TrialStatus:
     """`INFRASTRUCTURE_INVALID` or `AGENT_FAILURE`, by these rules, in order.
 
@@ -136,7 +155,12 @@ def classify(error: BaseException) -> TrialStatus:
        `modelnotreadyexception`, `throttlingexception`, `expiredtokenexception`, `expiredtoken`,
        `requestexpired` -> `INFRASTRUCTURE_INVALID`. A wrong key (`UnrecognizedClientException`) or missing
        model access (`AccessDeniedException`) is not: no re-run fixes it.
-    8. Anything else -> `AGENT_FAILURE`, a user's own deadline (`asyncio.TimeoutError`) included, so a
+    8. Another model client's error (OpenAI's, Anthropic's, Google's, LiteLLM, httpx) with an HTTP status of 408,
+       409, 429, or 500 and up (`status_code` on the error or its `response`, or a 4xx or 5xx `code`) ->
+       `INFRASTRUCTURE_INVALID`; so is one with no status whose class is named `APIConnectionError`,
+       `APITimeoutError`, `NetworkError` or `TimeoutException` (a lost connection or a timeout). Any other status
+       (a 400, a 404) is not.
+    9. Anything else -> `AGENT_FAILURE`, a user's own deadline (`asyncio.TimeoutError`) included, so a
        slow agent never sheds its hard cases by being re-run.
 
     Only these two come from an exception: `make_task` raises an environment setup error as
@@ -157,5 +181,11 @@ def classify(error: BaseException) -> TrialStatus:
     if isinstance(cause, OSError) and cause.errno in _DESCRIPTOR_ERRNOS:
         return TrialStatus.INFRASTRUCTURE_INVALID
     if _error_code(cause) in _SERVICE_ERROR_CODES:
+        return TrialStatus.INFRASTRUCTURE_INVALID
+    status = _http_status(cause)
+    if status is not None:
+        transient = status in _TRANSIENT_HTTP_STATUSES or status >= 500
+        return TrialStatus.INFRASTRUCTURE_INVALID if transient else TrialStatus.AGENT_FAILURE
+    if any(cls.__name__ in _TRANSIENT_CLIENT_ERROR_NAMES for cls in type(cause).__mro__):
         return TrialStatus.INFRASTRUCTURE_INVALID
     return TrialStatus.AGENT_FAILURE

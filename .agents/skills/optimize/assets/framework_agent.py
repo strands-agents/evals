@@ -22,7 +22,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from strands_evals.optimization import Float, InfrastructureError, Int, OneOf, TextValue, tunable  # noqa: F401
+from strands_evals.optimization import Float, Int, OneOf, TextValue, tunable  # noqa: F401
 
 # The usage and trajectory a run reads from its spans, for the probe
 from strands_evals.optimization.execution.traces import _session, _usage
@@ -61,20 +61,14 @@ for _instrumentor in INSTRUMENTORS:
     getattr(import_module(_module), _name)().instrument()
 
 _LOCK = threading.Lock()  # the callables are swapped while the file runs
-_AGENT_PATH = os.path.realpath(AGENT_FILE)
 _RUN = ContextVar("framework_agent_run", default=None)  # (calls made so far per callable, changes) while it runs
-# A model client's error a re-run can fix: an HTTP status of a timeout, a conflict, throttling, or the service's own
-# failure (the ones OpenAI's clients retry), or, for an error with no status, a lost connection or a timeout by class
-# name (OpenAI's and Anthropic's clients, LiteLLM, httpx)
-_TRANSIENT_STATUS = {408, 409, 429}
-_TRANSIENT_NAMES = {"APIConnectionError", "APITimeoutError", "NetworkError", "TimeoutException"}
 
 
 class _Swapped:
     """Stands in for `real` while the file runs: a call to it is `real` with each knob's argument changed on that call.
 
-    Only calls the agent file makes itself are counted and changed: a module it imports runs only on the first build
-    (then it's cached), so counting its calls would shift the indexes between builds.
+    A call made while a module is imported isn't counted or changed: the module runs only on the first build (then
+    it's cached), so counting its calls would shift the indexes between builds. A call in a function the file calls is.
 
     Otherwise it acts as `real`, which a plain function at the class's name wouldn't: a generic class's alias (ex.
     `Agent[Context](...)`, a call counted the same), a base class (`class MyAgent(Agent)` subclasses the real class;
@@ -86,13 +80,13 @@ class _Swapped:
 
     def __call__(self, *args, **kwargs):
         run_state = _RUN.get()
-        if run_state is not None and os.path.realpath(sys._getframe(1).f_code.co_filename) == _AGENT_PATH:
+        if run_state is not None and not _importing():
             counts, changes = run_state
             index = counts.get(self._target, 0)
             counts[self._target] = index + 1
             for name, (of, at, _, _) in KNOBS.items():
                 if of == self._target and at == index:
-                    args, kwargs = _with(self._real, args, kwargs, name, changes.get(name, _KEEP))
+                    args, kwargs = _set_argument(self._real, args, kwargs, name, changes.get(name, _KEEP))
         return self._real(*args, **kwargs)
 
     def __getitem__(self, item):
@@ -107,8 +101,9 @@ class _Swapped:
     def __get_pydantic_core_schema__(self, source, handler):  # a pydantic model's field typed with the class
         return handler.generate_schema(self._real)
 
-    def __mro_entries__(self, bases):
-        return (self._real,)
+    def __mro_entries__(self, bases):  # a generic alias (`class Mine(Agent[dict])`) resolves its own base classes
+        real = self._real
+        return real.__mro_entries__(bases) if hasattr(real, "__mro_entries__") else (real,)
 
     def __instancecheck__(self, instance):
         return isinstance(instance, self._real)
@@ -122,9 +117,20 @@ class _Swapped:
 
 _KEEP = object()  # a knob left at its current value
 _UNKNOWN = object()  # an argument the call doesn't pass and whose default isn't known
+_IMPORT_MACHINERY = {"importlib._bootstrap", "importlib._bootstrap_external"}
 
 
-def _with(real, args, kwargs, knob, value):
+def _importing():
+    """Whether the caller's caller runs while a module is imported (a frame of the import machinery is on its stack)."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_globals.get("__name__") in _IMPORT_MACHINERY:
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _set_argument(real, args, kwargs, knob, value):
     """The call's arguments with the knob's argument set to `value`, or unchanged for `_KEEP`.
 
     The argument may be passed by position, by keyword, or not at all. Raises when the call passes another value than
@@ -169,8 +175,8 @@ def _with(real, args, kwargs, knob, value):
 def _build(changes):
     """Run the agent file again with `changes`; return its `agent`.
 
-    In a running event loop (a trial's rollout, the optimizer's check that a candidate builds) the file runs in a
-    thread of its own, so a file that calls `asyncio.run` itself (ex. to load an MCP client's tools) still works.
+    In a running event loop (the optimizer's check that a candidate builds; `rollout` builds off the loop) the file
+    runs in a thread of its own, so a file that calls `asyncio.run` itself (ex. to load an MCP client's tools) works.
     """
     try:
         asyncio.get_running_loop()
@@ -197,8 +203,10 @@ def _run_file(changes):
                 setattr(modules[target], target.split(":")[1], reals[target])
             _RUN.reset(token)
     missed = [name for name, (of, at, _, _) in KNOBS.items() if counts.get(of, 0) <= at]
-    if missed or "agent" not in module:
-        raise RuntimeError(f"{AGENT_FILE} didn't build agent with the calls KNOBS names (not reached: {missed})")
+    if missed:
+        raise RuntimeError(f"{AGENT_FILE} didn't make the calls KNOBS names (not reached: {missed})")
+    if "agent" not in module:
+        raise RuntimeError(f"{AGENT_FILE} has no module-level agent (one built under __main__ only doesn't count)")
     return module["agent"]
 
 
@@ -217,14 +225,10 @@ def _text(content):
 
 
 async def rollout(agent_factory, case):
-    """Run one case with a fresh agent and return its answer; a model service's transient failure is re-run."""
+    """Run one case with a fresh agent and return its answer; the agent is built off the loop, so other trials go on."""
     _printing_to_stderr(+1)
     try:
-        output = await run(agent_factory(), case.input)
-    except Exception as err:
-        if _transient(err):
-            raise InfrastructureError(f"{type(err).__name__}: {err}") from err
-        raise
+        output = await run(await asyncio.to_thread(agent_factory), case.input)
     finally:
         _printing_to_stderr(-1)
     return {"output": str(output)}
@@ -249,19 +253,6 @@ def _printing_to_stderr(change):
         elif change < 0 and _PRINTING["trials"] == 0:
             os.dup2(_PRINTING["stdout"], 1)
             os.close(_PRINTING["stdout"])
-
-
-def _transient(err):
-    """Whether a model client's error is one a re-run can fix (`_TRANSIENT_STATUS`, `_TRANSIENT_NAMES`)."""
-    # The HTTP status: `status_code` on the error or its response, or `code` (Google's clients)
-    candidates = (getattr(err, "status_code", None), getattr(getattr(err, "response", None), "status_code", None))
-    status = next((s for s in candidates if isinstance(s, int) and not isinstance(s, bool)), None)
-    if status is None:
-        code = getattr(err, "code", None)
-        status = code if isinstance(code, int) and not isinstance(code, bool) and 400 <= code < 600 else None
-    if status is not None:
-        return status in _TRANSIENT_STATUS or status >= 500
-    return any(cls.__name__ in _TRANSIENT_NAMES for cls in type(err).__mro__)
 
 
 def _probe(prompt):

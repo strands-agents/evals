@@ -2,6 +2,7 @@
 small fake framework: a generic agent class, a model factory taking `**kwargs`, and agents that emit OpenTelemetry
 spans."""
 
+import asyncio
 import importlib.util
 import json
 import re
@@ -13,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from strands_evals import Case
-from strands_evals.optimization import InfrastructureError
 
 ASSET = Path(__file__).parents[2] / ".agents" / "skills" / "optimize" / "assets" / "framework_agent.py"
 
@@ -63,22 +63,6 @@ def init_chat_model(model, **kwargs):
 
 def plain(model):
     return {"model": model}
-
-
-class StatusError(Exception):
-    def __init__(self, status_code):
-        super().__init__(f"status {status_code}")
-        self.status_code = status_code
-
-
-class GoogleError(Exception):
-    def __init__(self, code):
-        super().__init__(f"code {code}")
-        self.code = code
-
-
-class APIConnectionError(Exception):
-    pass
 
 
 class ByName(BaseModel):
@@ -177,18 +161,20 @@ def test_a_knob_the_call_cant_take_raises_instead_of_being_dropped(framework):
 
 def test_a_generic_alias_a_subclass_and_isinstance_work_while_the_class_is_swapped(framework):
     agent_code = (
+        "from typing import Generic\n"
         "from FW import Agent\n"
         "class Mine(Agent):\n    pass\n"
+        "class Typed(Agent[dict]):\n    pass\n"  # the OpenAI Agents SDK's typed-context pattern
         'agent = Agent[dict]("s", instructions="Be brief.")\n'
-        "assert isinstance(agent, Agent) and issubclass(Mine, Agent)\n"
-        "assert Agent.__name__ == 'Agent'\n"
+        "assert isinstance(agent, Agent) and issubclass(Mine, Agent) and issubclass(Typed, Agent)\n"
+        "assert Generic in Typed.__mro__ and Agent.__name__ == 'Agent'\n"
     )
     module = _load(_copy(*framework, agent_code, INSTRUCTIONS, INSTRUCTIONS_MARKER))
 
     assert module.create_agent.bind({"instructions": "Quote the code."})().instructions == "Quote the code."
 
 
-def test_only_the_agent_files_own_calls_are_counted(framework):
+def test_a_call_made_while_a_module_is_imported_is_not_counted(framework):
     # A module the agent file imports builds an agent too, but runs only on the first build (then it's cached), so its
     # call must not take an index: the knob lands on the file's own call on every build.
     folder, name = framework
@@ -202,6 +188,22 @@ def test_only_the_agent_files_own_calls_are_counted(framework):
 
     assert (first.instructions, second.instructions) == ("First.", "Second.")
     assert importlib.import_module(helper).triage.instructions == "Route."
+
+
+def test_a_call_in_a_helper_function_the_file_calls_is_counted(framework):
+    # The function runs on every build, so its call keeps its index: a builder in a sibling module is tunable.
+    folder, name = framework
+    helper = f"helper_{uuid.uuid4().hex[:8]}"
+    (folder / f"{helper}.py").write_text(
+        f'from {name} import Agent\ndef make_agent():\n    return Agent("support", "Be brief.")\n'
+    )
+    agent_code = f"from {helper} import make_agent\nagent = make_agent()\n"
+    module = _load(_copy(folder, name, agent_code, INSTRUCTIONS, INSTRUCTIONS_MARKER))
+
+    first = module.create_agent.bind({"instructions": "First."})()
+    second = module.create_agent.bind({"instructions": "Second."})()
+
+    assert (first.instructions, second.instructions) == ("First.", "Second.")
 
 
 def test_the_real_callables_are_back_after_each_build(framework):
@@ -226,34 +228,37 @@ def test_a_knob_whose_call_the_file_never_makes_stops_the_build(framework):
         module.create_agent()
 
 
-@pytest.mark.parametrize(
-    ("error", "transient"),
-    [
-        ("StatusError(429)", True),
-        ("StatusError(408)", True),
-        ("StatusError(503)", True),
-        ("StatusError(400)", False),
-        ("GoogleError(429)", True),
-        ("GoogleError(404)", False),
-        ("APIConnectionError('lost')", True),
-        ("ValueError('bad answer')", False),
-    ],
-)
-async def test_a_transient_model_error_is_infrastructure_and_others_are_not(framework, error, transient):
-    folder, name = framework
+def test_a_file_without_a_module_level_agent_says_so(framework):
+    # Every knob's call is made, so the KNOBS entry isn't the problem and the message must not point at it.
     module = _load(
-        _copy(
-            folder, name, 'from FW import Agent\nagent = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER
-        )
+        _copy(*framework, 'from FW import Agent\nbot = Agent("s", "Be brief.")\n', INSTRUCTIONS, INSTRUCTIONS_MARKER)
     )
-    raised = eval(error, vars(importlib.import_module(name)) | {"ValueError": ValueError})
 
-    async def failing(agent, prompt):
-        raise raised
+    with pytest.raises(RuntimeError, match="no module-level agent"):
+        module.create_agent()
 
-    module.run = failing
-    with pytest.raises(InfrastructureError if transient else type(raised)):
-        await module.rollout(module.create_agent, Case(name="c", input="hi"))
+
+async def test_the_rollout_builds_the_agent_off_the_event_loop(framework):
+    # A slow build (ex. a file that connects to an MCP server) must not stall the other trials' streaming.
+    folder, name = framework
+    agent_code = 'import time\nfrom FW import Agent\ntime.sleep(0.3)\nagent = Agent("s", "Be brief.")\n'
+    module = _load(_copy(folder, name, agent_code, INSTRUCTIONS, INSTRUCTIONS_MARKER))
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    ticking = asyncio.ensure_future(tick())
+    try:
+        result = await module.rollout(module.create_agent, Case(name="c", input="hi"))
+    finally:
+        ticking.cancel()
+
+    assert result == {"output": "answer 2"}
+    assert ticks >= 5
 
 
 def test_a_knob_on_a_call_inside_another_calls_arguments_is_counted_first(framework):

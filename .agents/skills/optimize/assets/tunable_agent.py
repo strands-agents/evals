@@ -2,7 +2,6 @@
 
 import asyncio
 import copy
-import os
 import runpy
 import shutil
 import sys
@@ -27,8 +26,8 @@ if str(Path(AGENT_FILE).parent) not in sys.path:  # so the agent file's own impo
     sys.path.insert(0, str(Path(AGENT_FILE).parent))
 _REAL = strands_harness.agent.create_harness
 _LOCK = threading.Lock()  # create_harness is swapped while the file runs
-_AGENT_PATH = os.path.realpath(AGENT_FILE)
 _RUN = ContextVar("tunable_agent_run", default=None)  # (agents built so far, changes) while the file runs
+_IMPORT_MACHINERY = {"importlib._bootstrap", "importlib._bootstrap_external"}
 _UNSET = {  # what the harness uses for a list argument the call leaves out
     "skills": True,
     "builtin_tools": list(defaults.DEFAULT_BUILTIN_TOOLS),
@@ -97,14 +96,24 @@ def _fresh(kwargs, folder):
     return kwargs
 
 
-def _create_harness(**kwargs):
-    """create_harness with the candidate's changes, for the calls the agent file makes itself while it runs.
+def _importing():
+    """Whether the caller's caller runs while a module is imported (a frame of the import machinery is on its stack)."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_globals.get("__name__") in _IMPORT_MACHINERY:
+            return True
+        frame = frame.f_back
+    return False
 
-    Any other call goes to the real one: a subagent's child agent, or a module the file imports (it runs only on the
-    first build, then it's cached, so counting its calls would shift CALL between builds).
+
+def _create_harness(**kwargs):
+    """create_harness with the candidate's changes, for the calls made while the agent file runs.
+
+    A call made while a module is imported goes to the real one: the module runs only on the first build (then it's
+    cached), so counting its calls would shift CALL between builds. A call in a function the file calls is counted.
     """
     run = _RUN.get()
-    if run is None or os.path.realpath(sys._getframe(1).f_code.co_filename) != _AGENT_PATH:
+    if run is None or _importing():
         return _REAL(**kwargs)
     built, changes = run
     if len(built) == CALL:
