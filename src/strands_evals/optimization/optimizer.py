@@ -508,12 +508,16 @@ class Optimizer:
         """
 
         async def with_wide_executor() -> OptimizationResult:
-            asyncio.get_running_loop().set_default_executor(
-                ThreadPoolExecutor(max_workers=_executor_threads(self._max_workers), thread_name_prefix="optimizer")
-            )
+            self._widen_loop_executor()
             return await self.run_async()
 
         return _run_in_thread(with_wide_executor)
+
+    def _widen_loop_executor(self) -> None:
+        """Give the running loop, which the caller owns, the default executor `run()` gives its own."""
+        asyncio.get_running_loop().set_default_executor(
+            ThreadPoolExecutor(max_workers=_executor_threads(self._max_workers), thread_name_prefix="optimizer")
+        )
 
     async def run_async(self) -> OptimizationResult:
         """Score the baseline, run the search until it stops, then the end phase.
@@ -2438,8 +2442,9 @@ def _executor_threads(max_workers: int) -> int:
 
     `max_workers` is meant to limit the trials, so the executor shouldn't. One trial can use several threads at
     once (`Experiment` runs a case's evaluators together, and Strands runs one turn's tool calls together); 8 is
-    chosen, not measured. A thread starts only when no idle one is free, so unused threads are never created. 32
-    is the most asyncio's own default executor has.
+    chosen, not measured. A thread starts only when no idle one is free, so unused threads aren't created, except on
+    Python 3.12: its workers count as idle only when they find the queue empty, so a long run can start every
+    thread; they wait idle and are joined when the loop closes. 32 is the most asyncio's own default executor has.
     """
     return max(32, 8 * max_workers)
 
