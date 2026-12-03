@@ -122,9 +122,10 @@ class WeightedSum(_Combination):
     evaluator weights are rescaled to the same total; usage terms and evaluator terms with no worst end
     (a `score_range` open on the worse side) are never rescaled. All the other evaluator terms N/A, or any
     usage or no-worst-end term unmeasured, leaves the case unmeasured. A crashed run has no value for an
-    evaluator with no worst end (unless `agent_failure_score` is a number), so it leaves that run
-    unmeasured, and a case whose every run crashed leaves the candidate ineligible. An unbounded metric
-    needs `scale=`, the exchange rate between the terms. A `WeightedSum` of one objective is that objective.
+    evaluator with no worst end (unless `agent_failure_score` is a number), so it leaves that run and its
+    case's objective unmeasured, and a case whose every run crashed leaves the candidate ineligible. An
+    unbounded metric needs `scale=`, the exchange rate between the terms. A `WeightedSum` of one objective is
+    that objective.
     """
 
 
@@ -453,7 +454,8 @@ class Criteria:
     def set_baseline_scales(self, records: Sequence[TrialRecord]) -> None:
         """Set the scales in `baseline_scaled_metrics` from the baseline's train records.
 
-        Called before any objective value is computed (`objective_value` raises until then).
+        The optimizer calls it once, after the baseline's train runs and before any `objective_value` (which
+        raises until then).
 
         Each is the absolute value of the baseline's mean (over cases, of each case's mean over its runs, as
         `score` measures them), set once so every case, run, and split is valued on one scale. A mean of 0 (up
@@ -825,6 +827,7 @@ def _split_scores(
             f"{candidate_id}: more than one record for (case, run) {duplicates}; pass only the last record per key"
         )
     metrics_by_run, unavailable, not_applicable = _case_metrics(records, criteria)
+    crashed = {(r.case_name, r.run_index) for r in records if r.status is TrialStatus.AGENT_FAILURE}
     objective_by_run: dict[str, list[float | None]] = {}
     objective_by_case: dict[str, float] = {}
     metrics_by_case: dict[str, dict[str, float]] = {}
@@ -836,7 +839,13 @@ def _split_scores(
         ]
         objective_by_run[case] = per_run
         counted = [v for v in per_run if v is not None]
-        if counted:
+        # A crash that counts toward a goal metric's mean but has no objective (a term with no worst end, or usage
+        # it didn't measure) leaves its case unmeasured, as the run is, instead of averaged away.
+        unmeasured_crash = any(
+            v is None and (case, run) in crashed and any(values[m][run] is not None for m in criteria.goal_metrics)
+            for run, v in enumerate(per_run)
+        )
+        if counted and not unmeasured_crash:
             objective_by_case[case] = statistics.fmean(counted)
         metrics_by_case[case] = {
             metric: statistics.fmean(counted_values)

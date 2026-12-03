@@ -251,6 +251,7 @@ def test_a_crashed_run_has_no_value_for_an_evaluator_with_no_worst_end():
     ]
     train = score("c1", records, criteria, SPLITS).train
     assert train.objective_by_run["a"] == [pytest.approx((1.0 - 0.2) / 2), None]
+    assert "a" not in train.objective_by_case  # its crash is unmeasured, not averaged away
     assert train.metrics_by_case["a"]["Stars"] == pytest.approx(3.0)  # the crash scores Stars at its worst end
     assert "Open" not in train.metrics_by_case["b"]
     assert not train.is_eligible  # case b has no Open value
@@ -260,6 +261,7 @@ def test_a_crashed_run_has_no_value_for_an_evaluator_with_no_worst_end():
     )
     train = score("c1", records, numbered, SPLITS).train
     assert train.objective_by_run["b"] == [pytest.approx((0.0 - 0.1) / 2), None]
+    assert train.objective_by_case["a"] == pytest.approx(((1.0 - 0.2) / 2 + (0.0 - 0.1) / 2) / 2)
     assert train.is_eligible
 
 
