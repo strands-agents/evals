@@ -24,7 +24,7 @@ classifiers = [
 dependencies = [
     "pydantic>=2.4.0,<3.0.0",
     "rich>=15.0.0,<16.0.0",
-    "strands-agents>=1.66.0",
+    "strands-agents>=1.67.0",
     "typing-extensions>=4.13.2,<5.0.0",
     "opentelemetry-api>=1.20.0",
     "opentelemetry-sdk>=1.20.0",
@@ -173,6 +173,7 @@ select = [
 "src/strands_evals/detectors/prompt_templates/*" = ["E501"] # line-length
 "src/strands_evals/generators/prompt_template/*" = ["E501"] # line-length
 "src/strands_evals/redteam/**/prompt_templates/**" = ["E501"] # line-length
+"tests/ui/fixtures/*" = ["T201"] # a hand-run generator script, whose output is its report
 
 [tool.mypy]
 # Disable strict checks that cause false positives with Generic classes

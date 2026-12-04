@@ -6,11 +6,13 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import random
+import statistics
 import threading
 import warnings
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -37,6 +39,7 @@ from ..types.optimization import (
     ValidationReport,
     Value,
     Values,
+    near,
 )
 from .candidate import Candidate, changed_keys
 from .declaration.space import Marker, Space
@@ -65,13 +68,24 @@ from .result import (
     _iteration_rows,
     _proposal_rows,
     _reports,
+    _run_cost,
 )
 from .score_model.bayesbench import BayesBenchModel
 from .score_model.effects import effects_json
 from .score_model.protocols import Fit, FitData, ScoreModel
 from .score_model.ranking import Assessment, Mean, assess, label_candidate, pareto_front, rank
 from .scoring.metrics import USAGE_METRICS, MetricRegistry
-from .scoring.objectives import Constraint, Criteria, Maximize, Objective, Pareto, WeightedSum, measured_metrics, score
+from .scoring.objectives import (
+    AtLeast,
+    Constraint,
+    Criteria,
+    Maximize,
+    Objective,
+    Pareto,
+    WeightedSum,
+    measured_metrics,
+    score,
+)
 from .search.blocks import Block, ScheduleContext, Search, Step
 from .search.proposer import ProposalRequest, Proposer
 from .selection.base import Selection, SelectionContext
@@ -79,7 +93,7 @@ from .selection.top_ranked import TopRanked
 from .setup.budget import Budget, BudgetTracker, end_phase_reserve
 from .setup.splits import Split
 
-_DEFAULT_BASE_DIR = Path(".strands-evals/optimization/runs")
+_DEFAULT_BASE_DIR = Path("optimization/runs")
 _BINDING = threading.Lock()  # one optimizer at a time checks and binds proposers, across threads
 
 
@@ -143,7 +157,7 @@ class Optimizer:
         name: str | None = None,
         on_iteration: Callable[[IterationRecord], Awaitable[None] | None] | None = None,
     ):
-        """`base_dir=None` puts runs under `.strands-evals/optimization/runs/`, relative to the working directory.
+        """`base_dir=None` puts runs under `optimization/runs/`, relative to the working directory.
 
         Args:
             experiment: Supplies the cases and evaluators; it is never run itself.
@@ -185,7 +199,7 @@ class Optimizer:
                 read_timeout=120)`; it sets the 120 s read timeout only when given no `boto_client_config`. More
                 attempts also mean longer throttling backoff and more retried timeouts.
             seed: Seeds the split (unless `Split(seed=)` is set), selection, TPE, and Thompson.
-            base_dir: Where run directories go.
+            base_dir: Where run directories go; a relative path is relative to the working directory.
             name: The run folder's prefix (lowercase letters, digits, `-`, `_`); for reading only.
             on_iteration: Called with each finished iteration, after its `iteration_end` event; an `async def`
                 callback is awaited, on the optimizer's own event loop under `run()` (use `run_async()` for
@@ -269,11 +283,16 @@ class Optimizer:
             agent_failure_score=agent_failure_score,
             feasibility_threshold=feasibility_threshold,
         )
-        if agent_failure_score == "worst" and all(registry.is_usage(m) for m in self._criteria.goal_metrics):
+        # A Derived metric reading usage is computed from a crash's real usage, so it can look cheap too; one reading
+        # only evaluator scores doesn't, but what fn reads isn't known until it runs.
+        criteria = self._criteria
+        if agent_failure_score == "worst" and all(
+            criteria.registry.is_usage(m) or criteria.registry.is_derived(m) for m in criteria.goal_metrics
+        ):
             warnings.warn(
-                'every goal is a usage metric and agent_failure_score="worst" scores only evaluators, so a run that '
-                "crashes early counts its real, small usage and looks cheap; add an evaluator term to the objective "
-                "or an AtLeast constraint on one",
+                'every goal is a usage metric or a Derived metric, and agent_failure_score="worst" scores only '
+                "evaluators, so a run that crashes early counts its real, small usage and can look cheap; add an "
+                "evaluator term to the objective or an AtLeast constraint on one",
                 UserWarning,
                 stacklevel=2,
             )
@@ -338,8 +357,11 @@ class Optimizer:
         self._run: RunDirectory | None = None  # created by run_async; set by resume
         self._resumed: ResumeState | None = None  # set by resume: what the event log already holds
         self._started = False  # set by run_async: an Optimizer runs once
-        # Candidate id -> (case name, run index) -> its trial record, as scored this process.
+        # Candidate id -> (case name, run index) -> its trial record, as scored this process, without its trajectory
+        # (`_with_trajectories` reads it back from the transcript).
         self._records: dict[str, dict[tuple[str, int], TrialRecord]] = {}
+        # The same keys -> the record's transcript (`{hash, format}`), None when it has no trajectory.
+        self._transcripts: dict[str, dict[tuple[str, int], dict[str, str] | None]] = {}
         self._rollouts: dict[tuple[str, SplitName], int] = {}  # a _score call's spend, until its event
 
     @property
@@ -394,8 +416,9 @@ class Optimizer:
         metrics: dict[str, dict[str, Any]] = {}
         for metric in criteria.goal_metrics:
             low, high = registry.range(metric)
+            kind = "usage" if registry.is_usage(metric) else "derived" if registry.is_derived(metric) else "evaluator"
             metrics[metric] = {
-                "kind": "usage" if registry.is_usage(metric) else "evaluator",
+                "kind": kind,
                 "roles": [],
                 "range": [low, high],
             }
@@ -574,8 +597,7 @@ class Optimizer:
             self._restore(self._resumed)
             return
         self._init_state(self._baseline)
-        if self._resumed is not None:  # killed in iteration 1: its proposers were already paid
-            self._search_cost = self._resumed.search_cost
+        self._set_baseline_bounds(scores)
         self._candidates[self._baseline.id] = self._baseline
         self._train[self._baseline.id] = scores
         self._refit(scored=True)
@@ -583,9 +605,73 @@ class Optimizer:
         _, assessments = self._rank()
         assessment = assessments.get(self._baseline.id)
         label = label_candidate(scores, assessment, criteria=self._criteria)
-        self._run.events.append("label", iteration=0, candidate_id=self._baseline.id, label=label)
+        baseline_bounds = [str(c) for c in self._criteria.constraints if c.is_relative]
+        self._run.events.append(
+            "label",
+            iteration=0,
+            candidate_id=self._baseline.id,
+            label=label,
+            **({"constraints": baseline_bounds} if baseline_bounds else {}),
+        )
         for block, _ in self._blocks:
             self._share(_block_name(block), self._baseline, label.outcome, assessment)
+
+    def _set_baseline_bounds(self, scores: CandidateScores, *, warn: bool = True) -> None:
+        """Set each baseline constraint's bound from the baseline's measured train mean (`Criteria.at_baseline`).
+
+        Runs before anything is ranked or labeled, and on resume from the saved baseline trials, so the bounds
+        are the run's again. With `warn` (a fresh setup, not a resume), warns once per constraint whose bound
+        nothing can meet (outside the metric's range), whose ratio was applied to a mean <= 0, that the baseline
+        misses (a target, not a guard), or that sits within the baseline's own noise: closer to its mean than
+        `z * se`, with `se` the standard error of its per-case train means and `z` the normal quantile at
+        `feasibility_threshold`, where the baseline itself would meet it only part of the time and a candidate
+        must be clearly better to count as meeting it. The final pick sets the bounds again on validation (`_pick`).
+        """
+        if not self._criteria.has_baseline_constraints:
+            return
+        means = {metric: m.mean for metric, m in measured_metrics(scores, self._criteria.registry).items()}
+        self._criteria = self._criteria.at_baseline(means)
+        assert self._run is not None
+        self._run.save_constraint_bounds([str(c) for c in self._criteria.constraints])
+        if not warn:
+            return
+        z = statistics.NormalDist().inv_cdf(self._criteria.feasibility_threshold)
+        for constraint in self._criteria.constraints:
+            if not constraint.is_relative:
+                continue
+            metric, bound, mean = constraint.metric, constraint.bound, constraint.baseline
+            assert mean is not None
+            low, high = self._criteria.registry.range(metric)
+            at_least = isinstance(constraint, AtLeast)
+            if at_least and high is not None and bound > high and not near(bound, high):
+                problem = f"the bound is outside {metric}'s range [{low}, {high}], so no candidate can meet it"
+            elif not at_least and low is not None and bound < low and not near(bound, low):
+                problem = f"the bound is outside {metric}'s range [{low}, {high}], so no candidate can meet it"
+            elif constraint.baseline_ratio is not None and mean <= 0:
+                problem = (
+                    f"the baseline's mean is {mean:.4g}, and a ratio of a mean <= 0 doesn't bound what it says "
+                    "(e.g. 0 tokens gives a bound of 0); use baseline_offset, or check that the metric is measured"
+                )
+            else:
+                values = [m[metric] for m in scores.metrics_by_case.values() if metric in m]
+                se = statistics.stdev(values) / math.sqrt(len(values)) if len(values) > 1 else 0.0
+                margin, room = (mean - bound if at_least else bound - mean), z * se
+                if margin > room and not near(margin, room):
+                    continue
+                if margin < 0 and not near(margin, 0):
+                    problem = (
+                        f"the baseline misses it by {-margin:.3g}, so it is a target, not a guard: until a candidate "
+                        "meets it, the search ranks candidates by how far they miss it, not by the objective, and "
+                        "if none meets it on validation the baseline ships, though it misses it too"
+                    )
+                else:
+                    problem = (
+                        f"it is {margin:.3g} from the baseline's mean, within the baseline's own noise ({room:.3g}: "
+                        f"{z:.2f} standard errors of its train cases), so the baseline meets it only part of the "
+                        f"time and a candidate must be clearly better to count; leave more than {room:.3g} between "
+                        "them"
+                    )
+            warnings.warn(f"{constraint}: {problem}", UserWarning, stacklevel=2)
 
     def _bind_proposers(self, *, claim: bool) -> None:
         """Check that no other optimizer has run with this one's proposers; with `claim`, then bind them all to
@@ -626,7 +712,6 @@ class Optimizer:
         self._build_errors: set[str] = set()  # infrastructure errors the build check has warned about
         self._saved: dict[str, Candidate] = {baseline.id: baseline}  # every saved candidate, by id
         self._open_rounds: list[OpenRound] = []
-        self._search_cost = Usage.zero()
         self._iteration = 0
 
     def _restore(self, state: ResumeState) -> None:
@@ -641,22 +726,32 @@ class Optimizer:
             candidate = run.load_candidate(candidate_id)
             self._saved[candidate_id] = candidate
             # As the closed iterations left them, not as a killed iteration may have replaced them.
-            records = {
-                (case, index): run.record_from(saved_trial)
+            saved = {
+                (case, index): saved_trial
                 for split in SPLIT_NAMES
                 for case in getattr(self._case_split, split)
                 for index in range(self._runs_per_candidate)
                 if (saved_trial := state.trials.get((candidate_id, index, case))) is not None
             }
-            if not records:
+            if not saved:
                 continue  # defensive: every candidate of a closed iteration has trials
+            records = {key: run.record_from(s, load_trajectory=False) for key, s in saved.items()}
             self._records[candidate_id] = records
+            self._transcripts[candidate_id] = {key: s["transcript"] for key, s in saved.items()}
             train = [r for r in records.values() if r.split == "train"]
             if train:
                 self._candidates[candidate_id] = candidate
                 scores = score(candidate_id, train, self._criteria, self._case_split).train
                 assert scores is not None
                 self._train[candidate_id] = scores
+                if candidate_id == self._baseline.id:
+                    self._set_baseline_bounds(scores, warn=False)
+        if self._criteria.has_baseline_constraints:
+            raise RuntimeError(
+                f"{run.root}: the baseline has no saved train trials, so the bounds set from it "
+                f"({', '.join(str(c) for c in self._criteria.constraints if c.is_relative)}) can't be set again; "
+                "start a new run"
+            )
         for replay in state.fits:  # each on exactly its listed candidates, with the previous replayed fit
             if replay.error is not None:
                 self._fit, self._fit_error = None, replay.error
@@ -691,7 +786,6 @@ class Optimizer:
         self._iterations = list(state.iterations)
         self._history = list(state.history)
         self._open_rounds = list(state.open_rounds)
-        self._search_cost = state.search_cost
         self._iteration = state.iteration
 
     async def _run_search(self) -> StopReason:
@@ -832,12 +926,24 @@ class Optimizer:
         return self._finish(stop_reason, finalists, report, test, test_reason, front_test, test_failed_ids)
 
     async def _pick(self, finalists: Sequence[str]) -> ValidationReport:
-        """E2 and E3: the finalists and the baseline on validation, then the pick on a fresh validation fit."""
+        """E2 and E3: the finalists and the baseline on validation, then the pick on a fresh validation fit.
+
+        A bound set from the baseline is set again from the baseline's validation mean, so the pick compares the
+        finalists with the baseline on the same cases. It keeps its train bound when the baseline isn't eligible on
+        validation (a case without a value, so its mean would cover fewer cases than an eligible finalist's), when no
+        validation trial of it completed (its values would be failure values alone), or when it has no validation
+        value of the constraint's metric.
+        """
         assert self._run is not None
         criteria, baseline = self._criteria, self._baseline.id
         ids = [baseline, *finalists]
         validation = dict(zip(ids, await self._score_split(ids, "validation"), strict=True))
         completed = {c: self._completed_count(c, "validation") for c in ids}
+        relative = [c for c in criteria.constraints if c.is_relative]
+        if relative and validation[baseline].is_eligible and completed[baseline] > 0:
+            means = {m: v.mean for m, v in measured_metrics(validation[baseline], criteria.registry).items()}
+            train = {c.metric: c.baseline for c in relative if c.baseline is not None}
+            criteria = criteria.at_baseline({**train, **{m: means[m] for m in train if m in means}})
         # A fresh fit on the validation runs only, never mixed with the search fit (no previous fit). A candidate
         # with no completed validation trial isn't assessed, so it stays out of the fit too: its failure values
         # would move the intercept, the noise, and the case effects the others' estimates use (and a baseline's
@@ -905,21 +1011,8 @@ class Optimizer:
         run.save_diff("best", champion.diff(), champion.changed_values())
         for c in report.front if criteria.is_pareto else []:
             run.save_diff(f"front/{views[c].number}-{c}", views[c].diff(), views[c].changed_values())
-        agent_cost: dict[SplitName, Usage] = {split: Usage.zero() for split in SPLIT_NAMES}
-        judge_cost = retry_cost = benchmark_cost = Usage.zero()
-        # Every saved trial, as `spent` counts them: after a resume, a killed iteration's trials too.
-        for saved in run._trials.values():
-            agent_cost[saved["split"]] = agent_cost[saved["split"]] + Usage.model_validate(saved["usage"])
-            for usage in saved["judge_usage"].values():
-                judge_cost = judge_cost + Usage.model_validate(usage)
-            for attempt in saved["previous_attempts"]:
-                retry_cost = (
-                    retry_cost + Usage.model_validate(attempt["usage"]) + Usage.model_validate(attempt["judge_usage"])
-                )
-            # Absent from trials saved before benchmark usage was recorded.
-            for spent in (saved, *saved["previous_attempts"]):
-                if spent.get("benchmark_usage") is not None:
-                    benchmark_cost = benchmark_cost + Usage.model_validate(spent["benchmark_usage"])
+        # Every saved trial, as `spent` counts them, and every event: after a resume, a killed iteration's too.
+        cost = _run_cost(run._trials.values(), run.events.read(), blocks=[_block_name(b) for b, _ in self._blocks])
         result = OptimizationResult(
             run_id=run.root.name,
             run_dir=run.root,
@@ -942,12 +1035,14 @@ class Optimizer:
             if self._resumed is None or self._resumed.stop_max_rollouts is None
             else self._resumed.stop_max_rollouts,
             stop_reason=stop_reason,
-            agent_cost=agent_cost,
-            search_cost=self._search_cost,
-            judge_cost=judge_cost,
-            retry_cost=retry_cost,
-            benchmark_cost=benchmark_cost,
-            reports=_reports(self._records, cases=self._cases, evaluators=self._evaluators, split=self._case_split),
+            cost=cost,
+            reports=_reports(
+                self._records,
+                self._transcripts,
+                cases=self._cases,
+                evaluators=self._evaluators,
+                split=self._case_split,
+            ),
             rows=self._rows(views, finalists, report),
         )
         data = result.to_dict()
@@ -971,7 +1066,7 @@ class Optimizer:
                 final={c: (assessments[c].objective, i + 1) for i, c in enumerate(ranking)},
                 trial_counts={c: self._trial_count(c) for c in self._candidates},
                 failures={c: s.failures for c, s in self._train.items()},
-                metrics=[*criteria.registry.evaluators, *USAGE_METRICS],
+                metrics=[*criteria.registry.evaluators, *USAGE_METRICS, *(d.name for d in criteria.registry.derived)],
                 goal_metrics=list(criteria.goal_metrics),
                 constraints=[str(c) for c in criteria.constraints],
                 validation=report,
@@ -982,6 +1077,7 @@ class Optimizer:
             "case": _case_rows(
                 events,
                 self._records,
+                self._transcripts,
                 candidates=views,
                 split=self._case_split,
                 evaluators=[e.get_name() for e in self._evaluators],
@@ -1224,6 +1320,20 @@ class Optimizer:
             if r.split == split and r.status is TrialStatus.COMPLETED
         )
 
+    def _with_trajectories(
+        self,
+        records: Mapping[tuple[str, int], TrialRecord],
+        transcripts: Mapping[tuple[str, int], dict[str, str] | None],
+    ) -> dict[tuple[str, int], TrialRecord]:
+        """`records` (a candidate's, from `_records`), each with its trajectory read from its transcript."""
+        assert self._run is not None
+        return {
+            key: record
+            if (transcript := transcripts[key]) is None
+            else record.model_copy(update={"trajectory": self._run.load_transcript(transcript)})
+            for key, record in records.items()
+        }
+
     async def _step(
         self,
         step: Step,
@@ -1251,6 +1361,10 @@ class Optimizer:
         opened: _Draw | None = None  # an opener repeating a measured candidate: the round opens on it
         need = n
         recorded = self._recorded_draws(step, parent, n)
+        # Read back once for the whole step, only if a proposer reads them, from the records as the step starts.
+        held = {k: r for k, r in self._records[parent.id].items() if r.split == "train"}
+        transcripts = dict(self._transcripts[parent.id])
+        parent_trials = _ParentTrials(lambda: list(self._with_trajectories(held, transcripts).values()))
         drawn: list[list[_Draw]] = []  # per redraw, asked or replayed: the step's `draw` event
         for redraw in range(self._search.redraws + 1):
             if need <= 0 or opened is not None:
@@ -1259,7 +1373,9 @@ class Optimizer:
                 fill = self._fill(ranking)
                 drawn.append([self._merge(parent, patches, fill) for patches in recorded[redraw]])
             else:
-                drawn.append(await self._draw(step, parent, need, redraw, ranking, assessments, summaries))
+                drawn.append(
+                    await self._draw(step, parent, need, redraw, ranking, assessments, summaries, parent_trials)
+                )
             for draw in drawn[-1]:
                 if need <= 0:
                     # A replayed batch can hold more than the step still needs: the step is narrower on resume,
@@ -1469,18 +1585,20 @@ class Optimizer:
         ranking: list[str],
         assessments: Mapping[str, Assessment],
         summaries: list[CandidateSummary],
+        trials: Sequence[TrialRecord],
     ) -> list[_Draw]:
         """Up to `need` proposals on `parent`, each merging one patch of every block of the step.
 
         One block: its proposer asked once for `need` patches (a concurrent one: `need` calls at once). Several
         blocks: each slot built in turn, structural blocks first (each later block asked for 1 patch on the
         slot's values so far, so it sees the structure chosen for the slot), a block with no key active under
-        those values skipped; the slots drawn at once when any of the step's proposers is concurrent.
+        those values skipped; the slots drawn at once when any of the step's proposers is concurrent. Every
+        request gets `trials`, the parent's train trials.
         """
         fill = self._fill(ranking)
         if len(step.blocks) == 1:
             block = step.blocks[0]
-            patches = await self._ask(block, parent, parent, need, redraw, summaries)
+            patches = await self._ask(block, parent, parent, need, redraw, summaries, trials)
             return [self._merge(parent, {_block_name(block): p}, fill) for p in patches[:need]]
         order = sorted(step.blocks, key=lambda b: not self._is_structural(b))
         keys = dict((_block_name(b), k) for b, k in self._blocks)
@@ -1498,7 +1616,7 @@ class Optimizer:
             for block in order:
                 if not any(self._space.is_active(k, current.values) for k in keys[_block_name(block)]):
                     continue
-                got = await self._ask(block, parent, current, 1, redraw, summaries)
+                got = await self._ask(block, parent, current, 1, redraw, summaries, trials)
                 if not got:
                     continue
                 patches[_block_name(block)] = got[0]
@@ -1523,11 +1641,13 @@ class Optimizer:
         n: int,
         redraw: int,
         summaries: list[CandidateSummary],
+        trials: Sequence[TrialRecord],
     ) -> list[Patch]:
         """`block`'s patches for one request; a non-concurrent proposer proposes under the step's lock.
 
-        `parent` is the step's parent (its train trials and scores go in the request); `request_parent` is
-        what the proposer changes: the parent, or, inside a merged slot, the slot's values so far.
+        `parent` is the step's parent (its train scores go in the request, and `trials` are its train trials
+        with their trajectories); `request_parent` is what the proposer changes: the parent, or, inside a
+        merged slot, the slot's values so far.
 
         Raises:
             _ProposerFailed: The proposer raised, returned more than `n` patches, or a patch whose state isn't
@@ -1543,8 +1663,8 @@ class Optimizer:
                 raise ValueError(
                     f"a proposer may log only 'screened', 'proposer_retry', and 'proposer_usage' events, not {event!r}"
                 )
-            if event == "proposer_usage":  # spend on no returned patch: counted here, once
-                self._search_cost = self._search_cost + fields["usage"]
+            if event == "proposer_usage" and not isinstance(fields.get("usage"), Usage):
+                raise TypeError(f"a 'proposer_usage' event needs usage= a Usage, not {fields.get('usage')!r}")
             run.events.append(event, iteration=iteration, block=name, redraw=redraw, **fields)  # type: ignore[arg-type]
 
         train = list(self._case_split.train)
@@ -1555,7 +1675,7 @@ class Optimizer:
                 space=self._space,
                 keys=dict((_block_name(b), k) for b, k in self._blocks)[name],
                 parent=request_parent,
-                trials=[r for r in self._records[parent.id].values() if r.split == "train"],
+                trials=trials,
                 scores=self._train[parent.id],
                 inputs={c: cases[c].input for c in train},
                 fit=self._fit,
@@ -1610,7 +1730,6 @@ class Optimizer:
             usage = Usage.zero()
             for patch_usage in spent:
                 usage = usage + patch_usage
-            self._search_cost = self._search_cost + usage
             run.events.append("proposer_usage", iteration=iteration, block=name, redraw=redraw, usage=usage)
         return patches
 
@@ -1941,7 +2060,12 @@ class Optimizer:
         self._budget.spend(rollouts)
         scores = getattr(score(candidate.id, records, self._criteria, self._case_split), split)
         assert scores is not None  # every requested trial has a record on this split
-        self._records.setdefault(candidate.id, {}).update({(r.case_name, r.run_index): r for r in records})
+        held = self._records.setdefault(candidate.id, {})
+        transcripts = self._transcripts.setdefault(candidate.id, {})
+        for record in records:  # each was just saved or read from the run directory, so its index has it
+            key = (record.case_name, record.run_index)
+            held[key] = record.model_copy(update={"trajectory": None})
+            transcripts[key] = self._run.transcript(candidate.id, record.run_index, record.case_name)
         self._rollouts[(candidate.id, split)] = rollouts
         return scores
 
@@ -2036,6 +2160,20 @@ class Optimizer:
             else:
                 evaluator, error_type = next(iter(first.evaluator_errors.items()))
                 message += f"; first error ({first.case_name}): evaluator {evaluator} raised {error_type}"
+        # Why scoring dropped a goal value, for the metrics never measured if any, so a dropped value isn't silent.
+        explained = never or self._criteria.goal_metrics
+        taken_out = next(
+            (
+                (case, reason)
+                for case, by_run in scores.unavailable.items()
+                for reasons in by_run.values()
+                for metric, reason in reasons.items()
+                if metric in explained
+            ),
+            None,
+        )
+        if taken_out is not None:
+            message += f"; first goal value taken out ({taken_out[0]}): {taken_out[1]}"
         self._run.events.append("stop", reason="setup", message=message)
         raise RuntimeError(message)
 
@@ -2066,8 +2204,9 @@ class Optimizer:
         score model. Of those, the cases, the space, the objective, constraints, search, selection, and score
         model are compared with `run.json` (`ValueError` naming the field). The names of the factory (or
         `build_task`) and `rollout_fn` are compared too, with a warning when one changed (a module run as
-        `__main__` matches any module name); their code, `environment`, and the evaluators can't be compared and
-        are the caller's to keep. Everything else
+        `__main__` matches any module name); their code, `environment`, the evaluators, and `Derived` functions
+        can't be compared and are the caller's to keep (the saved trials' `Derived` values are computed again with
+        the functions passed). Everything else
         is read from `run.json`, never passed again: the split (with the seed it used), the final pick
         (`FinalPick.from_config`), `runs_per_candidate`, `agent_failure_score`, `feasibility_threshold`, seed,
         `proposals_per_iteration`, and `rerun_passes`. Only `budget`, `max_workers`, and `on_iteration` may differ
@@ -2084,8 +2223,8 @@ class Optimizer:
         `ProposerError` message gives the `Budget`).
         A killed search may get a larger `Budget`, which only moves where it stops; a `budget` that would let a
         stopped search go further warns that it can't. If you changed cases,
-        evaluators, judge settings, or agent code, start a new run instead: resuming would mix results from
-        the old and new setups.
+        evaluators, `Derived` metrics, judge settings, or agent code, start a new run instead: resuming would
+        mix results from the old and new setups.
 
         The killed iteration runs again on the proposals its `draw` event recorded, without asking the
         proposers, so the candidates it scored come back with their trials even from a proposer that answers
@@ -2306,6 +2445,31 @@ class ProposerError(RuntimeError):
 class _ProposerFailed(Exception):
     """A proposer raised (the `__cause__`; `args[0]` is the block's name); its `proposer_error` event is written,
     then `_run_search` raises `ProposerError`."""
+
+
+class _ParentTrials(Sequence[TrialRecord]):
+    """A step's parent's train trials, with their trajectories read from the run directory the first time
+    anything reads them (TPE and Thompson never do), once for every request of the step."""
+
+    def __init__(self, load: Callable[[], list[TrialRecord]]) -> None:
+        self._load = load
+        self._trials: list[TrialRecord] | None = None
+        self._lock = threading.Lock()  # Reflection reads them from worker threads, several at once
+
+    def _loaded(self) -> list[TrialRecord]:
+        with self._lock:
+            if self._trials is None:
+                self._trials = self._load()
+            return self._trials
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._loaded()[index]
+
+    def __len__(self) -> int:
+        return len(self._loaded())
+
+    def __iter__(self) -> Iterator[TrialRecord]:
+        return iter(self._loaded())
 
 
 @dataclass(frozen=True)

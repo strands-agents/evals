@@ -52,13 +52,13 @@ from .end_phase import FinalPick
 from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn
 from .execution.status import InfrastructureError
 from .optimizer import Optimizer, ProposerError
-from .result import CandidateView, Grain, OptimizationResult
+from .result import AgentSpend, CandidateView, Grain, OptimizationResult, RunCost, Spend
 from .score_model.bayesbench import BayesBenchModel
 from .score_model.design import design
 from .score_model.effects import effects
 from .score_model.protocols import Fit, FitData, MetricModel, ScoreModel
 from .score_model.ranking import Assessment, LowerBound, Mean, PickRule, p_met
-from .scoring.metrics import MetricRegistry
+from .scoring.metrics import Derived, MetricRegistry
 from .scoring.objectives import (
     AtLeast,
     AtMost,
@@ -82,6 +82,7 @@ from .setup.budget import Budget
 from .setup.splits import Split
 
 __all__ = [
+    "AgentSpend",
     "Alternate",
     "Assessment",
     "AtLeast",
@@ -100,6 +101,7 @@ __all__ = [
     "Component",
     "Constraint",
     "Criteria",
+    "Derived",
     "EnvironmentFn",
     "Estimate",
     "Evidence",
@@ -147,6 +149,7 @@ __all__ = [
     "Range",
     "Reflection",
     "RolloutFn",
+    "RunCost",
     "Schedule",
     "ScheduleContext",
     "ScoreModel",
@@ -155,6 +158,7 @@ __all__ = [
     "SelectionContext",
     "SkillLibrary",
     "Space",
+    "Spend",
     "Split",
     "SplitName",
     "Step",

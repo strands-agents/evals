@@ -25,6 +25,7 @@ from strands_evals.evaluators import (
     ToolCalled,
     TrajectoryEvaluator,
 )
+from strands_evals.evaluators._judge_tools import JudgeToolCallError
 from strands_evals.evaluators.skill_selection_accuracy_evaluator import SkillSelectionScore
 from strands_evals.experiment import is_throttling_error
 from strands_evals.providers.trace_provider import TraceProvider
@@ -1317,6 +1318,33 @@ def test_experiment_run_evaluations_wrapped_context_overflow_is_detected():
 
     assert report.detailed_results[0][0].could_not_evaluate is True
     assert report.test_passes[0] is False
+
+
+def test_experiment_run_evaluations_judge_stopped_for_missing_tools_is_not_applicable():
+    """A judge stopped for calling tools it doesn't have never judged, so its row is could-not-evaluate."""
+
+    class StrayingEvaluator(Evaluator[str, str]):
+        def evaluate(self, evaluation_case: EvaluationData[str, str]) -> list[EvaluationOutput]:
+            # As the judge agent raises it: Strands wraps the hook's error in EventLoopException.
+            try:
+                raise JudgeToolCallError("The judge called tools it doesn't have")
+            except JudgeToolCallError as e:
+                raise EventLoopException(e) from e
+
+    experiment = Experiment(
+        cases=[Case(name="t", input="x", expected_output="x")], evaluators=[MockEvaluator(), StrayingEvaluator()]
+    )
+
+    report = experiment.run_evaluations(lambda c: c.input)
+
+    rows_by_evaluator = {row["evaluator"]: i for i, row in enumerate(report.cases)}
+    straying = rows_by_evaluator["StrayingEvaluator"]
+    assert report.test_passes[straying] is False
+    assert "Could not evaluate: judge kept calling tools it doesn't have" in report.reasons[straying]
+    [row] = report.detailed_results[straying]
+    assert row.could_not_evaluate is True
+    assert row.metadata == {COULD_NOT_EVALUATE: "judge_called_missing_tools"}
+    assert report.overall_score == 1.0
 
 
 def test_experiment_run_evaluations_error_after_a_handled_overflow_is_still_a_failure():

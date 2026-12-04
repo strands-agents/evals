@@ -42,8 +42,9 @@ class CandidateScores(BaseModel):
         objective_by_case: Case name -> mean of that case's measured per-run objectives. For Reflection's
             per-case scores and the test report, never for ranking.
         metrics_by_case: Case name -> metric name -> that case's mean, for every metric with a value on that
-            case (each evaluator and every usage metric), so `measured_metrics()` can report tokens and seconds
-            next to the scores. Usage means cover completed and `agent_failure` runs, so a crash's cost counts.
+            case (each evaluator, usage, and `Derived` metric), so `measured_metrics()` can report tokens and
+            seconds next to the scores. Usage means cover completed and `agent_failure` runs, so a crash's cost
+            counts.
         unavailable: Case name -> run index -> metric -> why scoring took the value out (e.g. outside the
             evaluator's range).
         objective_by_run: Case name -> each run's objective (None = not measured); written to the `score`
@@ -54,8 +55,9 @@ class CandidateScores(BaseModel):
             cases. Without a usable fit the ranking starts from the same means and fills in the cases another
             assessed candidate has a value on and this one has none (`Assessment.objective`).
         is_eligible: Every case has at least one run that counts for every goal metric (an evaluator N/A on a
-            case doesn't count against it), and the objective (under `Pareto` every term) is measured. Only
-            eligible candidates are fitted, ranked as parents, or chosen as finalists.
+            case doesn't count against it, but a `Derived` metric that needs its score has no value there), and
+            the objective (under `Pareto` every term) is measured. Only eligible candidates are fitted, ranked
+            as parents, or chosen as finalists.
         failures: `agent_failure` trials on this split (each trial's last attempt); infrastructure and
             evaluator failures aren't counted.
     """
@@ -187,7 +189,7 @@ class ValidationReport(BaseModel):
         infeasible: Candidate id -> why it can't ship (a constraint not met on validation, not eligible
             there, or no validation trial of it completed).
         measured: Candidate id -> every metric measured on validation.
-        p_met: Candidate id -> constraint (as `run.json` writes it, e.g. "tokens <= 4000") -> P(met) under the
+        p_met: Candidate id -> constraint (as `constraints` lists it, e.g. "tokens <= 4000") -> P(met) under the
             validation fit, for each constraint the fit judged (its metric not flagged); `{}` when assessed by
             measured means, and in a report saved before it existed.
         problem: Why the validation fit wasn't used for every goal metric: "fewer than 2 eligible candidates",
@@ -196,6 +198,9 @@ class ValidationReport(BaseModel):
             None when the fit judged every goal metric.
         rule: The pick rule's config (`FinalPick.rule.config()`), e.g. `{"kind": "Mean"}`; None in a report
             saved before it existed.
+        constraints: Each constraint as the pick judged it, the keys of `p_met`, in declaration order: a bound set
+            from the baseline is set again from its validation mean (e.g. "H >= 0.55 (baseline 0.6 - 0.05)"); `[]`
+            in a report saved before it existed.
         reason: One sentence, e.g. "c3a1 highest on validation: 0.81 vs baseline 0.77".
     """
 
@@ -211,6 +216,7 @@ class ValidationReport(BaseModel):
     p_met: dict[str, dict[str, float]] = Field(default_factory=dict)
     problem: str | None
     rule: dict[str, Any] | None = None
+    constraints: list[str] = Field(default_factory=list)
     reason: str
 
     @property
