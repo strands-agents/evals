@@ -20,6 +20,7 @@ from strands_evals.optimization import (
     AtMost,
     BayesBenchModel,
     Block,
+    Derived,
     FinalPick,
     Float,
     Int,
@@ -171,6 +172,12 @@ split = Split(  # matched to the experiment's cases by name
 )
 objective = Maximize("Correct")
 constraints = [AtMost("tokens", 450)]
+cost = Derived("cost", lambda m: m["tokens"] / 1000, range=(0, None))
+derived = [cost]
+other_cost = Derived("cost", lambda m: m["tokens"] / 100)
+tokens_metric = Derived("tokens", lambda m: m["tokens"])  # named like a usage metric
+cost_constraints = [AtMost("cost", 1)]  # names the --derived metric by string
+other_cost_constraints = [AtMost(other_cost, 1)]
 
 ITERATIONS: list[int] = []
 
