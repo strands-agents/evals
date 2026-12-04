@@ -65,8 +65,7 @@ from .types.evaluation_report import EvaluationReport, ReportT
 from .types.trace import Session
 from .utils import is_throttling_error
 
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
 
 # Retry configuration for handling throttling
 _MAX_RETRY_ATTEMPTS = 6

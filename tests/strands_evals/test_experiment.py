@@ -1,6 +1,9 @@
 import asyncio
 import inspect
+import logging
 import random
+import subprocess
+import sys
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -2605,3 +2608,15 @@ async def test_run_evaluations_async_cancelled_stops_its_workers(mock_evaluator)
     await asyncio.sleep(0.3)
 
     assert finished == []
+
+
+def test_importing_strands_evals_leaves_the_root_logger_level_alone():
+    """Importing the library must not change the application's logging configuration."""
+    code = (
+        "import logging; logging.getLogger().setLevel(logging.ERROR); "
+        "import strands_evals; print(logging.getLogger().level)"
+    )
+
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+
+    assert result.stdout.strip() == str(logging.ERROR)
