@@ -63,11 +63,13 @@ class SkillCuration(Proposer):
     skill's `SKILL.md`), then writes its decisions in its working folder: `create/<name>/SKILL.md` for a new skill,
     `optimize/<name>/SKILL.md` for a revision (the whole file), `retire.txt` with one skill name per line, and a
     `manifest.json` saying why, which is kept in the patch's `state`. Leaving the library as it is is a decision too:
-    with a manifest and no edit the call proposes nothing. Only `SKILL.md` files are read back; any other file the
-    agent writes in a skill's folder is left out, so a revised skill keeps its other files and a new one holds only
-    its `SKILL.md`. Each edit is checked on its own (the skill's frontmatter, its name, its `size_cap`, and the
-    leakage screen `Reflection` uses). Edits that fail are sent back in the same conversation, naming each file and
-    why, up to `send_backs` times; one still failing is dropped with its reason while the others are kept.
+    with a manifest and no edit the call proposes nothing, and the step's redraws on the same parent propose nothing
+    again without asking the model (the evidence hasn't changed; after a resume, such a redraw asks once more). Only
+    `SKILL.md` files are read back; any other file the agent writes in a skill's folder is left out, so a revised
+    skill keeps its other files and a new one holds only its `SKILL.md`. Each edit is checked on its own (the skill's
+    frontmatter, its name, its `size_cap`, and the leakage screen `Reflection` uses). Edits that fail are sent back in
+    the same conversation, naming each file and why, up to `send_backs` times; one still failing is dropped with its
+    reason while the others are kept.
 
     The agent's tool is the shell `Reflection` uses, confined by the same path check to its own folders, with the same
     environment rules (`PATH`, the locale variables, and `shell_env`); it is not a sandbox. Its prompts are in
@@ -120,6 +122,8 @@ class SkillCuration(Proposer):
         self.success_threshold = success_threshold
         self.send_backs = send_backs
         self.refused: list[dict[str, Any]] = []
+        # (iteration, parent id, key) of each deliberate skip: a redraw on the same evidence decides the same.
+        self._skipped: set[tuple[int, str, str]] = set()
         self._shell_env = _checked_shell_env("SkillCuration", shell_env)
         self._warned = False
 
@@ -191,6 +195,8 @@ class SkillCuration(Proposer):
         when there is nothing to learn from, the agent decided to change nothing, or every edit was dropped), the
         agent's spend, what the patch's state records, and the rationale. An agent that raises logs its own spend as
         `proposer_usage` before the error propagates."""
+        if (request.iteration, request.parent.id, key) in self._skipped:
+            return None, Usage.zero(), {}, ""
         parent = dict(request.parent.values)
         held: dict[str, str] = json.loads(str(parent[key]))
         running: set[subprocess.Popen[bytes]] = set()
@@ -258,6 +264,8 @@ class SkillCuration(Proposer):
             self.refused.extend(refused)
             for reason in screened:
                 request.log("screened", key=key, reason=reason)
+        if value is None and not any(decisions.values()) and manifest is not None:
+            self._skipped.add((request.iteration, request.parent.id, key))
         if value is None and not any(decisions.values()) and manifest is None:
             warnings.warn(
                 f"SkillCuration's agent for {key} wrote neither decisions nor a manifest.json, so it changed nothing; "

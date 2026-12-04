@@ -290,3 +290,27 @@ async def test_only_the_failing_edit_is_named_and_the_good_one_kept(space):
     assert set(json.loads(patch.updates["skills"])) == {"billing", "triage"}
     assert all(set(r) == {"create Bad_Name"} for r in patch.state["skills"]["sent_back"])
     assert all("create/Bad_Name/SKILL.md" in m and "triage" not in m for m in sent(model))
+
+
+async def test_a_deliberate_skip_is_not_asked_again_on_a_redraw(space):
+    model = Recording([manifest(), "The library already covers it."])
+    curation = SkillCuration(model)
+    curation._warned = True
+    first = request(space)
+    assert await curation.propose(first) == [] and model.calls == 2
+    assert await curation.propose(first) == [] and model.calls == 2  # the redraw: no model call
+    later = request(space)
+    object.__setattr__(later, "iteration", 2)
+    with pytest.warns(UserWarning):  # the script's last turn writes no manifest this time
+        await curation.propose(later)
+    assert model.calls == 3  # a new step asks the model again
+
+
+async def test_a_call_whose_edits_were_all_dropped_is_asked_again(space):
+    model = Recording([write("create/refunds/SKILL.md", COPIED), manifest(), "Done."])
+    curation = SkillCuration(model, send_backs=0)
+    curation._warned = True
+    first = request(space)
+    assert await curation.propose(first) == [] and model.calls == 3
+    await curation.propose(first)
+    assert model.calls > 3  # not a deliberate skip, so a redraw tries again

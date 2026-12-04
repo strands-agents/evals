@@ -322,7 +322,7 @@ description: "Use when <trigger condition, in the traces' own words> — at the 
  "in observed cases X" and marked [inferred]. Never invent a policy or tool behaviour.>
 ```
 
-A skill must hold for any case: never name a case, an order, or any other id from the traces, and copy no more than a short phrase from a trace; say what the situation is instead. `Overview`, `When to Use` and `Workflow` are always present. Drop `Decision Heuristics`, `Common Mistakes` or `Domain Knowledge` only when the cluster gave you no evidence for them — an empty heading invites the next run to fill it with speculation.
+A skill must hold for any case: never name a case, an order, or any other id from the traces, and copy no more than a short phrase from a conversation; say what the situation is instead. A rule an evaluator's reason states may be stated in full. `Overview`, `When to Use` and `Workflow` are always present. Drop `Decision Heuristics`, `Common Mistakes` or `Domain Knowledge` only when the cluster gave you no evidence for them — an empty heading invites the next run to fill it with speculation.
 
 **Write the body out in full.** A skill that fits in 30 lines has almost certainly dropped the workflow detail that makes it usable: on this benchmark family the skills that measurably worked run **60-150 lines** each, carrying the full ordered procedure plus the mistakes table. Terseness is not a virtue here — every line must be concrete and trace-backed, and there are usually many such lines. Compress only when a body exceeds ~300 lines.
 
