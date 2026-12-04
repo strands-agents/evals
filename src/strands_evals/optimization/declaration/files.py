@@ -464,10 +464,11 @@ class DynamicSkillLibrary(_Marker):
     one the Agent Skills spec allows (lowercase letters, digits, and hyphens), as a strict
     `AgentSkills` requires; a baseline skill keeps the name it has. Entries that aren't skills are
     copied as they are, and no `FileText` or `JsonField` may declare a file inside the library, since
-    its value decides which skill folders it holds. `Space` treats it as a file marker on the
-    library's directory (`write`, `_canonical`, `_format_problem`), plus `_files_of` for the diff,
-    since the value spans several files.
+    its value decides which skill folders it holds.
     """
+
+    # To `Space` a file marker on the library's directory (`write`, `_canonical`, `_format_problem`), plus
+    # `_files_of` for the diff, since the value spans several files.
 
     def __init__(self, path: str | Path, *, size_cap: int | None = None, edit_instructions: str | None = None):
         """Declare the whole library, every skill's `SKILL.md` text, as one tunable value.
