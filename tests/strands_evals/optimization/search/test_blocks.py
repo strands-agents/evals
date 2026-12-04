@@ -11,6 +11,7 @@ from strands_evals.optimization import (
     TPE,
     Alternate,
     Block,
+    DynamicSkillLibrary,
     Float,
     Int,
     Joint,
@@ -20,7 +21,6 @@ from strands_evals.optimization import (
     Proposer,
     Reflection,
     Search,
-    SkillLibrary,
     Space,
     TextValue,
     Thompson,
@@ -184,13 +184,11 @@ class Curator(Fake):
 
 def _curated_space(tmp_path):
     (tmp_path / "skills").mkdir(exist_ok=True)
-    return Space(
-        {"skills": SkillLibrary(tmp_path / "skills", curate=True), "temperature": Float(0.0, 1.0, default=0.5)}
-    )
+    return Space({"skills": DynamicSkillLibrary(tmp_path / "skills"), "temperature": Float(0.0, 1.0, default=0.5)})
 
 
 def test_a_curated_library_has_no_default_block(tmp_path):
-    with pytest.raises(ValueError, match="skills is a SkillLibrary\\(curate=True\\), which no default block proposes"):
+    with pytest.raises(ValueError, match="skills is a DynamicSkillLibrary, which no default block proposes"):
         Search().resolve(_curated_space(tmp_path))
 
 

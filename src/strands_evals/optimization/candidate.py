@@ -135,7 +135,7 @@ def diff(space: Space, base: Candidate, other: Candidate, *, root: Path) -> str:
 
     File-backed values are hunks on their real files, headed `--- a/<path>` / `+++ b/<path>` with the
     path relative to `root` (a file outside it is headed by its absolute path, without `a/` / `b/`); a
-    `JsonField`'s hunk is on its whole file. A curated `SkillLibrary`'s `SKILL.md` files follow, each that
+    `JsonField`'s hunk is on its whole file. A `DynamicSkillLibrary`'s `SKILL.md` files follow, each that
     differs on its path in the declared directory: a created skill's is headed `--- /dev/null`, a removed
     skill's `+++ /dev/null` (its folder's other files go with it, unshown). Each changed non-file text
     value follows as a hunk headed `--- <key>` / `+++ <key>`. Not promised to apply with `git apply`:
@@ -177,7 +177,7 @@ def changed_values(space: Space, base: Candidate, other: Candidate) -> dict[str,
 
     Each changed key maps to `{"old": base value, "new": other value}`; a key active on one side only
     (a sub-key of a switched `choice()`) has only that side's entry, since None is a valid value.
-    Text and curated skill libraries never appear (see `diff`). Keys in declaration order.
+    Text and dynamic skill libraries never appear (see `diff`). Keys in declaration order.
 
     Args:
         space: Tells numbers and choices apart from text.

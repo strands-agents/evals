@@ -5,12 +5,12 @@ import pytest
 
 from strands_evals.optimization import (
     Candidate,
+    DynamicSkillLibrary,
     FileText,
     Float,
     Int,
     JsonField,
     OneOf,
-    SkillLibrary,
     Space,
     TextValue,
     choice,
@@ -338,7 +338,7 @@ def test_a_reformatted_json_value_is_the_same_candidate(tmp_path):
     assert diff(space, baseline, same, root=tmp_path) == ""
 
 
-# a curated SkillLibrary's diff
+# a DynamicSkillLibrary's diff
 
 
 def _skill(name, body="Do the thing.\n"):
@@ -351,7 +351,7 @@ def curated(tmp_path):
     for name in ("triage", "billing"):
         (library / name).mkdir(parents=True)
         (library / name / "SKILL.md").write_text(_skill(name), newline="")
-    space = Space({"skills": SkillLibrary(library, curate=True)})
+    space = Space({"skills": DynamicSkillLibrary(library)})
     return space, tmp_path
 
 

@@ -307,10 +307,10 @@ class JsonField(_Marker):
 
 
 class SkillLibrary(_Marker):
-    """A directory of skills, tuned one `SKILL.md` at a time or, with `curate=True`, as a whole.
+    """A directory of skills; each skill's `SKILL.md` text is editable.
 
-    The path is the folder the agent loads its skills from; the declared name is the factory's
-    parameter, which receives the candidate's copy of that folder (the original in the plain call):
+    The first argument is the path of the folder the agent loads its skills from, the same path
+    passed to `AgentSkills`; the declared name (`skills=` below) is the factory's parameter:
 
         skills/                    # SkillLibrary("skills")
           triage/SKILL.md          # key skills/triage/SKILL.md
@@ -318,24 +318,23 @@ class SkillLibrary(_Marker):
 
         @tunable(skills=SkillLibrary("skills"))
         def create_agent(skills: Path) -> Agent:
-            return Agent(plugins=[AgentSkills(skills=skills)])
+            return Agent(plugins=[AgentSkills(skills=skills)])  # the candidate's copy of skills/
 
-    A skill is a folder holding a `SKILL.md` (or `skill.md`) in the Agent Skills format
-    (agentskills.io): YAML frontmatter with a `name` and `description`, read as the Strands runtime
-    reads it. Its other files are copied, never edited; without `curate=True`, a `FileText` or
-    `JsonField` may declare one.
+    The skills are found as the Strands skills runtime finds them: the directory itself when it holds
+    a `SKILL.md` (or `skill.md`), else each subdirectory that does. Each `SKILL.md` is one text value,
+    keyed `<declared name>/<path relative to the library>`, e.g. `skills/triage/SKILL.md`. Other files
+    (references, scripts) are copied with the library but not edited; a `FileText` or `JsonField` may
+    declare one of them.
 
-    By default each `SKILL.md` is one text value keyed by its path, e.g. `skills/triage/SKILL.md`,
-    and a proposal must keep its `name`. With `curate=True` the library is one value, a JSON object
-    of folder name -> `SKILL.md` text, so a proposal can also add and remove skills: a revised skill
-    keeps its other files, a new one holds only its `SKILL.md`, and a skill is renamed by moving its
-    text to the new name, which drops its other files. Every name must equal its folder's, and a new
-    skill's must be one the Agent Skills spec allows (lowercase letters, digits, and hyphens), as a
-    strict `AgentSkills` requires; a baseline skill keeps the name it has. The factory is the same:
+    To tune only some skills of a library, name them: `SkillLibrary("skills", only=("triage",))`
+    tunes `skills/triage/SKILL.md` and copies the other skills as they are, never edited, so the
+    factory loads the library from the same path as without `only`.
 
-        @tunable(skills=SkillLibrary("skills", curate=True))   # one key, skills
-        def create_agent(skills: Path) -> Agent:
-            return Agent(plugins=[AgentSkills(skills=skills)])
+    A `SKILL.md` must open with a YAML frontmatter block (between `---` lines) holding a non-empty
+    `name` and `description`, parsed as the Strands skills runtime parses it, and a proposed text
+    must keep the baseline's `name`, so the skill keeps its identity. The factory receives the path of
+    this directory in the candidate's copy (the original directory in the plain call); the copy keeps
+    the directory's name, which the runtime checks against a skill's `name`.
     """
 
     def __init__(
@@ -345,19 +344,16 @@ class SkillLibrary(_Marker):
         only: list[str] | tuple[str, ...] | None = None,
         size_cap: int | None = None,
         edit_instructions: str | None = None,
-        curate: bool = False,
     ):
-        """Declare every skill's `SKILL.md` text as tunable, or only the named skills', or the whole library.
+        """Declare every skill's `SKILL.md` text as tunable, or only the named skills'.
 
         Args:
             path: The directory of skills, or one skill's directory; a relative path is taken from the
                 current working directory.
             only: The skills to tune, a list or tuple of directory names, e.g. `("triage", "billing")`;
                 None tunes every skill. The others are copied but not edited.
-            size_cap: Max characters per `SKILL.md`; None means `max(2000, 3 * len(baseline))` for each,
-                or with `curate=True` `max(10000, 3 * len(baseline))` (10000 for a new skill).
-            edit_instructions: Shown to the proposer next to every `SKILL.md`, or next to the library.
-            curate: Make the whole library one value, so skills can also be added and removed.
+            size_cap: Max characters per `SKILL.md`; None means `max(2000, 3 * len(baseline))` for each.
+            edit_instructions: Shown to the proposer next to every `SKILL.md`.
 
         Raises:
             FileNotFoundError: `path` is not a directory.
@@ -367,38 +363,18 @@ class SkillLibrary(_Marker):
                 would fail on it), the directory holds no skill, a tuned skill's directory or `SKILL.md`
                 is a symlink (its copy would write through to, or keep following, the original), a
                 tuned `SKILL.md` isn't UTF-8 or lacks the frontmatter above, or a tuned skill has the
-                same `name` as another skill (the runtime keeps only one). With `curate=True`: `curate`
-                isn't a bool, `only` is given, `path` is a single skill, a skill's folder or `SKILL.md`
-                is a symlink, or a skill breaks the rules above (an empty directory is accepted).
+                same `name` as another skill (the runtime keeps only one).
         """
         _check_positive_int("size_cap", size_cap)
         _check_str("edit_instructions", edit_instructions)
         if not isinstance(path, (str, Path)):
             raise TypeError(f"SkillLibrary path must be a str or Path, got {path!r}")
-        if not isinstance(curate, bool):
-            raise TypeError(f"SkillLibrary curate must be a bool, got {curate!r}")
-        self._curated: _CuratedLibrary | None = None  # the whole library's value, with curate=True
-        if curate:
-            if only is not None:
-                raise TypeError(
-                    "SkillLibrary: only= picks skills to tune one by one; curate=True tunes the whole library"
-                )
-            self.path = _existing_directory(path)
-            if _skill_file_in(self.path) is not None:
-                raise TypeError(
-                    f"SkillLibrary: {self.path} is a single skill; curate=True needs the directory that holds the "
-                    "skills"
-                )
-            self.size_cap = size_cap
-            self.edit_instructions = edit_instructions
-            self._curated = _CuratedLibrary(self.path, size_cap, edit_instructions)
-            return
         if only is not None and not (isinstance(only, (list, tuple)) and all(isinstance(name, str) for name in only)):
             raise TypeError(f"SkillLibrary only must be a list or tuple of skill names, got {only!r}")
         if only is not None and not only:
             raise TypeError("SkillLibrary only names no skill; pass None to tune every skill")
         selected = None if only is None else set(only)
-        self.path = _existing_directory(path)
+        self.path = _existing_directory(path, "SkillLibrary")
         self.size_cap = size_cap
         self.edit_instructions = edit_instructions
         root_file = _skill_file_in(self.path)
@@ -465,14 +441,57 @@ class SkillLibrary(_Marker):
                 )
 
 
-class _CuratedLibrary(_Marker):
-    """A `SkillLibrary(curate=True)`'s whole library as one value: its skills as JSON, folder name -> `SKILL.md`.
+class DynamicSkillLibrary(_Marker):
+    """A directory of skills tuned as a whole, so a proposal can also add and remove skills.
 
-    `Space` treats it as a file marker on the library's directory (`write`, `_canonical`, `_format_problem`),
-    plus `_files_of` for the diff, since the value spans several files.
+    The path is the folder the agent loads its skills from; the declared name is the factory's
+    parameter, which receives the candidate's copy of that folder (the original in the plain call).
+    The factory is the one a `SkillLibrary` takes:
+
+        skills/                    # DynamicSkillLibrary("skills"): one key, skills
+          triage/SKILL.md
+          billing/SKILL.md
+
+        @tunable(skills=DynamicSkillLibrary("skills"))
+        def create_agent(skills: Path) -> Agent:
+            return Agent(plugins=[AgentSkills(skills=skills)])
+
+    A skill is a direct subdirectory holding a `SKILL.md` (or `skill.md`) in the Agent Skills format
+    (agentskills.io), read as the Strands runtime reads it; a folder nested deeper is one of its files.
+    The value is a JSON object of folder name -> `SKILL.md` text: a revised skill keeps its other
+    files, a new one holds only its `SKILL.md`, and a skill is renamed by moving its text to the new
+    name, which drops its other files. Every name must equal its folder's, and a new skill's must be
+    one the Agent Skills spec allows (lowercase letters, digits, and hyphens), as a strict
+    `AgentSkills` requires; a baseline skill keeps the name it has. Entries that aren't skills are
+    copied as they are, and no `FileText` or `JsonField` may declare a file inside the library, since
+    its value decides which skill folders it holds. `Space` treats it as a file marker on the
+    library's directory (`write`, `_canonical`, `_format_problem`), plus `_files_of` for the diff,
+    since the value spans several files.
     """
 
-    def __init__(self, path: Path, size_cap: int | None, edit_instructions: str | None):
+    def __init__(self, path: str | Path, *, size_cap: int | None = None, edit_instructions: str | None = None):
+        """Declare the whole library, every skill's `SKILL.md` text, as one tunable value.
+
+        Args:
+            path: The directory that holds the skills (an empty one is accepted); a relative path is
+                taken from the current working directory.
+            size_cap: Max characters per `SKILL.md`; None means `max(10000, 3 * len(baseline))` for
+                each (10000 for a new skill).
+            edit_instructions: Shown to the proposer next to the library.
+
+        Raises:
+            FileNotFoundError: `path` is not a directory.
+            TypeError: `path` isn't a str or Path or is a single skill's directory, `size_cap` isn't a
+                positive integer, `edit_instructions` isn't a str, the directory or a folder in it can't
+                be read, a skill's folder or `SKILL.md` is a symlink (its copy would write through to
+                the original), or a skill's `SKILL.md` isn't UTF-8, lacks frontmatter with a `name`
+                and `description`, names another folder, or is over its size cap.
+        """
+        _check_positive_int("size_cap", size_cap)
+        _check_str("edit_instructions", edit_instructions)
+        path = _existing_directory(path, "DynamicSkillLibrary")
+        if _skill_file_in(path) is not None:
+            raise TypeError(f"DynamicSkillLibrary: {path} is a single skill; pass the directory that holds the skills")
         self.path = path  # the library's directory, which the candidate's copy holds
         self.copied = path
         self.size_cap = size_cap
@@ -488,10 +507,10 @@ class _CuratedLibrary(_Marker):
                 continue
             if child.is_symlink() or skill_file.is_symlink():
                 raise TypeError(
-                    f"SkillLibrary: {child if child.is_symlink() else skill_file} is a symlink; its copy would write "
-                    "through to the original, so replace it with what it links to"
+                    f"DynamicSkillLibrary: {child if child.is_symlink() else skill_file} is a symlink; its copy "
+                    "would write through to the original, so replace it with what it links to"
                 )
-            skills[child.name] = _read_text(skill_file, "SkillLibrary")
+            skills[child.name] = _read_text(skill_file, "DynamicSkillLibrary")
             self._skill_files[child.name] = skill_file.name
         self._baseline_skills = skills
         # Every other entry's name, lowercased like a skill's: a new skill can't take one (one folder on a
@@ -500,7 +519,7 @@ class _CuratedLibrary(_Marker):
         self.default = _skills_json(skills)
         problems = self._problems(skills)
         if problems:
-            raise TypeError(f"SkillLibrary: {path} can't be curated: " + "; ".join(problems))
+            raise TypeError(f"DynamicSkillLibrary: {path}: " + "; ".join(problems))
 
     def _parse(self, value: Any) -> dict[str, str]:
         """The skills a value holds, folder name -> `SKILL.md` text.
@@ -702,7 +721,7 @@ def _skill_name(text: str, *, strict: bool = False) -> str:
 
 
 def _skills_json(skills: dict[str, str]) -> str:
-    """A curated library's value: its skills as sorted, compact JSON (non-ASCII kept)."""
+    """A `DynamicSkillLibrary`'s value: its skills as sorted, compact JSON (non-ASCII kept)."""
     return json.dumps(skills, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -750,12 +769,14 @@ def _ignore_containing(destinations: tuple[Path, ...]) -> Any:
     return ignore
 
 
-def _existing_directory(path: str | Path) -> Path:
+def _existing_directory(path: str | Path, marker: str) -> Path:
     """`path` as an absolute, resolved path; raises `FileNotFoundError` unless it is a directory."""
+    if not isinstance(path, (str, Path)):
+        raise TypeError(f"{marker} path must be a str or Path, got {path!r}")
     resolved = Path(path).expanduser().resolve()
     if not resolved.is_dir():
         where = "" if Path(path).is_absolute() else f" (looked for {resolved}, from the working directory {Path.cwd()})"
-        raise FileNotFoundError(f"SkillLibrary: {path} is not a directory{where}")
+        raise FileNotFoundError(f"{marker}: {path} is not a directory{where}")
     return resolved
 
 

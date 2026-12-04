@@ -118,7 +118,7 @@ class _Design:
 
         Args:
             space: The declared space.
-            text_blocks: Block name -> its text and curated skill-library keys.
+            text_blocks: Block name -> its text and dynamic skill-library keys.
             candidates: The fitted candidates' values, in scoring order (the baseline first when it is
                 eligible).
             cases: The split's case names.

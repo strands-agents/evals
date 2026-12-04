@@ -493,13 +493,13 @@ class Search:
         `int`, `float`, and `one_of` keys, those under a choice's alternatives included -> `TPE()`
         ("numbers"). So `manager` goes to "structure" and `manager.window.window_size` to "numbers". A
         choice key with one option (a bare `component()`) goes to no block, since nothing can change it.
-        A curated `SkillLibrary` key has no default block: put it in a `Block` of your own.
+        A `DynamicSkillLibrary` key has no default block: put it in a `Block` of your own.
         Default blocks are appended after the user's blocks, in the order their first key is declared, so
         `Search()` is the default search. `Thompson` is never a default block.
 
         Every block gets a name: an unnamed one is named after the kind of keys it holds ("structure" for
         `choice()` selectors only, "numbers" for `int` / `float` / `one_of` only, "text" for text only,
-        "skills" for curated skill libraries only, else "block"); the default blocks after their kind. A
+        "skills" for dynamic skill libraries only, else "block"); the default blocks after their kind. A
         name already taken gets the next free number ("numbers 2", "numbers 3"), your named blocks first,
         then your unnamed ones in order, then the defaults. The returned blocks are copies holding the
         names (sharing your proposers); your blocks and schedule are not changed, so the same search
@@ -520,8 +520,8 @@ class Search:
                 `TPE`), naming the key and the block; or a `Nested` (given, or in `within`) whose
                 outer block is an unnamed `Block` not in this search, is outside its scope, or has keys that
                 exist only under a choice in one of its inner blocks; or, for the default schedule,
-                structural blocks whose choices depend on each other in a cycle; or a curated
-                `SkillLibrary` key in no block.
+                structural blocks whose choices depend on each other in a cycle; or a
+                `DynamicSkillLibrary` key in no block.
         """
         params = space.params()
         order = {info.key: i for i, info in enumerate(params)}
@@ -589,7 +589,7 @@ class Search:
                 continue
             if info.kind == "skills":
                 raise ValueError(
-                    f"{info.key} is a SkillLibrary(curate=True), which no default block proposes; put it in a "
+                    f"{info.key} is a DynamicSkillLibrary, which no default block proposes; put it in a "
                     "Block whose proposer's kinds include 'skills'"
                 )
             if info.kind == "text":

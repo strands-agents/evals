@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from strands_evals.optimization import (
+    DynamicSkillLibrary,
     FileText,
     Float,
     Int,
@@ -1237,7 +1238,7 @@ def test_a_failed_replace_keeps_the_old_file_and_leaves_no_temp_file(tmp_path, m
     assert [p.name for p in tmp_path.iterdir()] == ["a.txt"]
 
 
-# SkillLibrary(curate=True): the whole library as one value
+# DynamicSkillLibrary: the whole library as one value
 
 
 def _write_skill(library, name, description="Use when needed.", body="Do the thing.\n", *, file="SKILL.md"):
@@ -1246,7 +1247,7 @@ def _write_skill(library, name, description="Use when needed.", body="Do the thi
 
 
 def _curated(library, **kwargs):
-    return Space({"skills": SkillLibrary(library, curate=True, **kwargs)})
+    return Space({"skills": DynamicSkillLibrary(library, **kwargs)})
 
 
 def _with(space, **skills):
@@ -1323,32 +1324,33 @@ def test_a_skill_nested_deeper_is_one_of_its_folders_files(library):
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "match"),
+    ("args", "kwargs", "match"),
     [
-        ({"curate": "yes"}, "curate must be a bool"),
-        ({"curate": True, "only": ("triage",)}, "only= picks skills"),
+        ((3,), {}, "DynamicSkillLibrary path must be a str or Path"),
+        ((None,), {"size_cap": 0}, "size_cap"),
+        ((None,), {"edit_instructions": 3}, "edit_instructions"),
     ],
 )
-def test_curate_settings_are_checked(library, kwargs, match):
+def test_dynamic_skill_library_settings_are_checked(library, args, kwargs, match):
     with pytest.raises(TypeError, match=match):
-        SkillLibrary(library, **kwargs)
+        DynamicSkillLibrary(*(library if arg is None else arg for arg in args), **kwargs)
 
 
 def test_a_single_skill_cant_be_curated(library):
-    with pytest.raises(TypeError, match="single skill; curate=True needs the directory"):
-        SkillLibrary(library / "triage", curate=True)
+    with pytest.raises(TypeError, match="single skill; pass the directory that holds the skills"):
+        DynamicSkillLibrary(library / "triage")
 
 
 def test_a_missing_directory_cant_be_curated(tmp_path):
     with pytest.raises(FileNotFoundError, match="is not a directory"):
-        SkillLibrary(tmp_path / "nowhere", curate=True)
+        DynamicSkillLibrary(tmp_path / "nowhere")
 
 
 def test_a_symlinked_skill_cant_be_curated(tmp_path, library):
     _write_skill(tmp_path / "shared", "faq")
     (library / "faq").symlink_to(tmp_path / "shared" / "faq", target_is_directory=True)
     with pytest.raises(TypeError, match="is a symlink; its copy would write through"):
-        SkillLibrary(library, curate=True)
+        DynamicSkillLibrary(library)
 
 
 @pytest.mark.parametrize(
@@ -1363,7 +1365,7 @@ def test_a_symlinked_skill_cant_be_curated(tmp_path, library):
 def test_a_baseline_skill_breaking_the_rules_fails_at_declaration(library, write, size_cap, match):
     write(library)
     with pytest.raises(TypeError, match=match):
-        SkillLibrary(library, curate=True, size_cap=size_cap)
+        DynamicSkillLibrary(library, size_cap=size_cap)
 
 
 @pytest.mark.parametrize(
@@ -1383,27 +1385,25 @@ def test_a_proposed_library_is_checked_like_the_baseline(library, skills, match)
 
 
 def test_a_file_marker_inside_a_curated_library_is_a_type_error(library):
-    with pytest.raises(TypeError, match="inside the curated library"):
+    with pytest.raises(TypeError, match="inside the DynamicSkillLibrary"):
         Space(
             {
-                "skills": SkillLibrary(library, curate=True),
+                "skills": DynamicSkillLibrary(library),
                 "levels": FileText(library / "triage" / "references" / "levels.md"),
             }
         )
 
 
 def test_a_skill_library_inside_a_curated_one_is_a_type_error(library):
-    with pytest.raises(TypeError, match="inside the curated library"):
-        Space({"skills": SkillLibrary(library, curate=True), "triage": SkillLibrary(library / "triage")})
-    with pytest.raises(TypeError, match="inside the curated library"):
-        Space({"a": SkillLibrary(library, curate=True), "b": SkillLibrary(library, curate=True)})
+    with pytest.raises(TypeError, match="inside the DynamicSkillLibrary"):
+        Space({"skills": DynamicSkillLibrary(library), "triage": SkillLibrary(library / "triage")})
+    with pytest.raises(TypeError, match="inside the DynamicSkillLibrary"):
+        Space({"a": DynamicSkillLibrary(library), "b": DynamicSkillLibrary(library)})
 
 
 def test_a_file_marker_next_to_a_curated_library_shares_its_copy(tmp_path, library):
     (tmp_path / "prompt.md").write_text("You help.\n")
-    space = Space(
-        {"skills": SkillLibrary(library, curate=True), "prompt": FileText(tmp_path / "prompt.md", as_path=True)}
-    )
+    space = Space({"skills": DynamicSkillLibrary(library), "prompt": FileText(tmp_path / "prompt.md", as_path=True)})
     child = _with(space, billing=None)
     copy = space.create_candidate_copy(child.values, tmp_path / "copy")
     # The library sits inside the FileText's folder: the outer copy holds the value's skills.
@@ -1422,7 +1422,7 @@ def test_a_run_folder_inside_a_curated_library_is_left_out_of_its_copies(tmp_pat
 
 
 def test_bind_outside_a_run_copies_the_value(library):
-    @tunable(skills=SkillLibrary(library, curate=True))
+    @tunable(skills=DynamicSkillLibrary(library))
     def create_agent(skills):
         return skills
 

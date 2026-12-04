@@ -7,11 +7,11 @@ import pytest
 from strands_evals.optimization import (
     AtMost,
     Criteria,
+    DynamicSkillLibrary,
     Int,
     Maximize,
     MetricRegistry,
     OneOf,
-    SkillLibrary,
     TextValue,
     choice,
     component,
@@ -556,7 +556,7 @@ def test_the_design_lists_factors_inactive_levels_and_omitted_keys():
 def test_a_curated_skill_library_is_a_rewritten_factor_like_text(tmp_path):
     (tmp_path / "skills" / "triage").mkdir(parents=True)
     (tmp_path / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\n")
-    space = Space({"skills": SkillLibrary(tmp_path / "skills", curate=True), "k": Int(1, 9, default=3)})
+    space = Space({"skills": DynamicSkillLibrary(tmp_path / "skills"), "k": Int(1, 9, default=3)})
     baseline = space.param("skills").default
     candidates = {
         "c0": {"skills": baseline, "k": 3},

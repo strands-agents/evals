@@ -25,6 +25,7 @@ from strands_evals.optimization import (
     AtMost,
     Block,
     Budget,
+    DynamicSkillLibrary,
     Evidence,
     FileText,
     FinalPick,
@@ -46,7 +47,6 @@ from strands_evals.optimization import (
     Schedule,
     ScoreModel,
     Search,
-    SkillLibrary,
     Split,
     Step,
     TextValue,
@@ -3909,7 +3909,7 @@ async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path
     assert not [w for w in caught if "(baseline" in str(w.message)]
 
 
-# a curated SkillLibrary: the whole library as one value
+# a DynamicSkillLibrary: the whole library as one value
 
 
 class Curator(Proposer):
@@ -3931,7 +3931,7 @@ class Curator(Proposer):
 
 
 def _curated_factory(library):
-    @tunable(skills=SkillLibrary(library, curate=True))
+    @tunable(skills=DynamicSkillLibrary(library))
     def create(skills):
         return skills
 
@@ -4008,7 +4008,7 @@ async def test_build_task_gets_a_workspace_for_a_curated_library_alone(tmp_path)
     optimizer = Optimizer(
         _experiment(evaluators=[Temperature()]),
         build_task=build_task,
-        space={"skills": SkillLibrary(library, curate=True)},
+        space={"skills": DynamicSkillLibrary(library)},
         search=Search([Block(Curator(), "skills")]),
         budget=Budget(max_iterations=1),
         proposals_per_iteration=1,

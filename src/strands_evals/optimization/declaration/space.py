@@ -19,10 +19,10 @@ from typing_extensions import TypeAlias
 
 from ...types.optimization import Value, Values
 from .files import (
+    DynamicSkillLibrary,
     FileText,
     JsonField,
     SkillLibrary,
-    _CuratedLibrary,
     _folder_in_copy,
     _ignore_containing,
     _location_in_copy,
@@ -45,14 +45,24 @@ from .markers import (
 from .tools import ToolDescriptions
 
 Marker: TypeAlias = (
-    Int | Float | OneOf | TextValue | Component | Choice | FileText | JsonField | SkillLibrary | ToolDescriptions
+    Int
+    | Float
+    | OneOf
+    | TextValue
+    | Component
+    | Choice
+    | FileText
+    | JsonField
+    | SkillLibrary
+    | DynamicSkillLibrary
+    | ToolDescriptions
 )
 
 ParamKind = Literal["int", "float", "one_of", "choice", "text", "skills"]
 # Kinds whose value is text a proposer rewrites: the score model's "rewritten" factor, the diff, run.json's hashes.
 TEXT_LIKE_KINDS: frozenset[ParamKind] = frozenset({"text", "skills"})
-# A file-backed key's marker: one file's text, or a curated library's directory.
-_FileMarker: TypeAlias = FileText | JsonField | _SkillFile | _CuratedLibrary
+# A file-backed key's marker: one file's text, or a dynamic library's directory.
+_FileMarker: TypeAlias = FileText | JsonField | _SkillFile | DynamicSkillLibrary
 
 
 @dataclass(frozen=True)
@@ -117,8 +127,8 @@ class Space:
                 type, a marker with no default, a default that fails `validate` (e.g. a text
                 default over its size cap), two file markers on the same text (a `FileText`'s
                 or a skill's file declared again, or two `JsonField`s on one field or one inside
-                the other), or a file marker or another `SkillLibrary` inside a `SkillLibrary(curate=True)`
-                (its value decides which skill folders the directory holds).
+                the other), or a file marker or a skill library inside a `DynamicSkillLibrary` (its
+                value decides which skill folders the directory holds).
         """
         if not markers:
             raise TypeError("nothing to optimize: declare at least one marker")
@@ -134,8 +144,8 @@ class Space:
                 raise TypeError(f"{name}: {type(marker).__name__} is not a marker")
             self._markers[name] = marker
             files: dict[str, _FileMarker]
-            if isinstance(marker, SkillLibrary) and marker._curated is not None:
-                files = {name: marker._curated}
+            if isinstance(marker, DynamicSkillLibrary):
+                files = {name: marker}
             elif isinstance(marker, SkillLibrary):
                 files = {f"{name}/{relative}": member for relative, member in marker._members.items()}
             else:
@@ -149,21 +159,22 @@ class Space:
                     raise TypeError(f"invalid default: {problem}")
                 self._params[info.key] = info
         for key, library in self._files.items():
-            if not isinstance(library, _CuratedLibrary):
+            if not isinstance(library, DynamicSkillLibrary):
                 continue
             inside = [k for k, m in self._files.items() if k != key and m.path.is_relative_to(library.path)]
             if inside:
                 raise TypeError(
-                    f"{key}: {inside[0]} is inside the curated library {library.path}, whose value decides "
-                    "which skill folders it holds; declare it outside the library, or drop curate=True"
+                    f"{key}: {inside[0]} is inside the DynamicSkillLibrary {library.path}, whose value decides "
+                    "which skill folders it holds; declare it outside the library, or use a SkillLibrary"
                 )
         # Folders a candidate's copy holds (a SkillLibrary's whole directory); fixed by the declaration,
         # so every copy has one layout.
         self._copy_folders = _outer_folders(
-            m.copied if isinstance(m, (_SkillFile, _CuratedLibrary)) else m.path.parent for m in self._files.values()
+            m.copied if isinstance(m, (_SkillFile, DynamicSkillLibrary)) else m.path.parent
+            for m in self._files.values()
         )
         self._copies_files = any(
-            isinstance(m, (_SkillFile, _CuratedLibrary)) or (isinstance(m, FileText) and m.as_path)
+            isinstance(m, (_SkillFile, DynamicSkillLibrary)) or (isinstance(m, FileText) and m.as_path)
             for m in self._files.values()
         )
 
@@ -210,7 +221,7 @@ class Space:
         active. Unknown keys are kept, so `validate` reports them instead of a typo vanishing. A
         `Float` value of -0.0 becomes 0.0, and a `JsonField` value held as JSON text (an array, an
         object, or null) is rewritten as its JSON text is written to the file ("[1,2]" and "[1, 2]"
-        become one text), and a curated `SkillLibrary`'s value as sorted, compact JSON, so one agent
+        become one text), and a `DynamicSkillLibrary`'s value as sorted, compact JSON, so one agent
         gets one candidate id.
 
         Args:
@@ -271,7 +282,7 @@ class Space:
         - `FileText(as_path=True)`: the path of the file inside `workspace`, or the original path
           when `workspace` is None (the plain call).
         - `SkillLibrary`: the path of the directory inside `workspace`, or the original directory
-          when `workspace` is None. With `curate=True` the copy holds the value's skills.
+          when `workspace` is None. A `DynamicSkillLibrary`'s copy holds the value's skills.
         - `JsonChoice`: the chosen option decoded from its canonical JSON text, e.g. `["read"]`.
         - Any other marker: the value itself, e.g. `0.2` or the prompt text.
 
@@ -295,7 +306,7 @@ class Space:
             return alternative.build({arg: values[f"{name}.{label}.{arg}"] for arg in alternative.tunable})
         if isinstance(marker, ToolDescriptions):
             return marker.build({tool: cast(str, values[f"{name}.{tool}"]) for tool in marker.tools})
-        if isinstance(marker, SkillLibrary) or (isinstance(marker, FileText) and marker.as_path):
+        if isinstance(marker, (SkillLibrary, DynamicSkillLibrary)) or (isinstance(marker, FileText) and marker.as_path):
             return marker.path if workspace is None else workspace / _location_in_copy(self._copy_folders, marker.path)
         if isinstance(marker, JsonChoice):
             return json.loads(cast(str, values[name]))
@@ -397,7 +408,7 @@ class Space:
         """Each file-backed file's whole text under `values`, in memory, in declaration order.
 
         Every key on a file is rendered, changed or not, so two candidates' texts of one JSON file are
-        formatted alike and differ only where their values do. A curated `SkillLibrary` gives each of its
+        formatted alike and differ only where their values do. A `DynamicSkillLibrary` gives each of its
         value's `SKILL.md` files, so a skill one candidate has and the other lacks is a file on one side only.
         """
         texts: dict[Path, str] = {}
@@ -406,7 +417,7 @@ class Space:
                 continue
             marker, value = self._files[info.key], values[info.key]
             path = cast(FileSource, info.source).path
-            if isinstance(marker, _CuratedLibrary):
+            if isinstance(marker, DynamicSkillLibrary):
                 texts.update({path / relative: text for relative, text in marker._files_of(str(value)).items()})
                 continue
             text = texts.get(path, marker._original())
@@ -476,13 +487,13 @@ def _flatten(name: str, marker: Marker) -> list[ParamInfo]:
         if marker._typed is not None:
             return [_number(name, name, marker._typed, None, source)]
         return [_text(name, name, cast(str, marker.default), marker.size_cap, marker.edit_instructions, source)]
-    if isinstance(marker, SkillLibrary) and marker._curated is not None:
+    if isinstance(marker, DynamicSkillLibrary):
         return [
             ParamInfo(
                 name,
                 name,
                 "skills",
-                marker._curated.default,
+                marker.default,
                 size_cap=marker.size_cap,
                 edit_instructions=marker.edit_instructions,
                 source=FileSource(marker.path, None, True),
@@ -553,8 +564,8 @@ def _check_no_overlap(
     # folder are never symlinks), but a case-insensitive file system keeps the casing it was given, so paths
     # that differ are compared as files too.
     for other_key, other in declared.items():
-        if isinstance(marker, _CuratedLibrary) or isinstance(other, _CuratedLibrary):
-            continue  # a curated library's directory is checked by `Space.__init__`, after every marker
+        if isinstance(marker, DynamicSkillLibrary) or isinstance(other, DynamicSkillLibrary):
+            continue  # a dynamic library's directory is checked by `Space.__init__`, after every marker
         if other.path != marker.path and not os.path.samefile(other.path, marker.path):
             continue
         if isinstance(marker, JsonField) and isinstance(other, JsonField):
