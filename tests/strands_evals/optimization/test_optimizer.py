@@ -610,7 +610,7 @@ def test_run_does_not_warn_about_the_default_executor(tmp_path):
 async def test_run_async_warns_when_the_loops_default_executor_is_smaller_than_max_workers(tmp_path):
     optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(InfrastructureError("sandbox down")), rerun_passes=0)
     warning = (
-        r"default executor has \d+ threads but max_workers is 64: .*set_default_executor\(ThreadPoolExecutor\(512\)\)"
+        r"default executor has \d+ threads but max_workers is 64: .*set_default_executor\(ThreadPoolExecutor\(256\)\)"
     )
     with pytest.warns(UserWarning, match=warning), pytest.raises(RuntimeError, match="unmeasured"):
         await optimizer.run_async()
@@ -631,7 +631,7 @@ def test_run_async_does_not_warn_once_the_loop_has_max_workers_threads(tmp_path)
 
 
 def test_executor_sizes():
-    assert (_executor_threads(1), _executor_threads(64)) == (32, 512)  # 8 per trial, at least 32
+    assert [_executor_threads(n) for n in (1, 5, 32, 64)] == [32, 40, 256, 256]  # 8 per trial, 32 to 256
     small = ThreadPoolExecutor(max_workers=3)
     assert _loop_executor_threads(SimpleNamespace(_default_executor=small)) == 3
     # not created yet: asyncio will create ThreadPoolExecutor() with its default size

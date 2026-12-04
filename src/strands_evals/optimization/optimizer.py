@@ -488,7 +488,8 @@ class Optimizer:
 
         Runs on a new event loop in a worker thread. Strands runs each Bedrock model call (judges' included)
         and each sync tool call in a thread of the loop's default executor (`asyncio.to_thread`), and one
-        trial can use several at once, so that executor gets 8 threads per `max_workers`, at least 32.
+        trial can use several at once, so that executor gets 8 threads per `max_workers`, at least 32 and at most
+        256.
 
         A Ctrl-C cancels the run, waits for the cancellation to finish, then raises `KeyboardInterrupt`; a second
         Ctrl-C stops the wait, and the cancellation finishes in the background. Trials and proposer calls in flight
@@ -2440,15 +2441,17 @@ async def _gather_or_cancel(awaitables: Sequence[Any]) -> list[Any]:
 
 
 def _executor_threads(max_workers: int) -> int:
-    """The default executor size `run()` gives its loop: 8 threads per trial, at least 32.
+    """The default executor size `run()` gives its loop: 8 threads per trial, at least 32 and at most 256.
 
     `max_workers` is meant to limit the trials, so the executor shouldn't. One trial can use several threads at
     once (`Experiment` runs a case's evaluators together, and Strands runs one turn's tool calls together); 8 is
     chosen, not measured. A thread starts only when no idle one is free, so unused threads aren't created, except on
     Python 3.12: its workers count as idle only when they find the queue empty, so a long run can start every
     thread; they wait idle and are joined when the loop closes. 32 is the most asyncio's own default executor has.
+    256 keeps a high `max_workers` within the OS's thread limits (`ulimit -u`, which the user's other programs
+    share, and macOS's per-process cap), at the cost of trials waiting for a thread above 32 workers.
     """
-    return max(32, 8 * max_workers)
+    return min(256, max(32, 8 * max_workers))
 
 
 def _loop_executor_threads(loop: asyncio.AbstractEventLoop) -> int | None:
