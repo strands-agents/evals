@@ -581,6 +581,17 @@ class Criteria:
         pinned.constraints = tuple(c.at_baseline(means[c.metric]) if c.is_relative else c for c in self.constraints)
         return pinned
 
+    def derive(self, objective: Objective | None = None, constraints: Sequence[Constraint] | None = None) -> Criteria:
+        """New criteria with `objective` and `constraints` (None keeps these criteria's) on this registry and
+        settings, as a step's own criteria (`Step.criteria`) is built from `ScheduleContext.criteria`."""
+        return Criteria(
+            self.objective if objective is None else objective,
+            self.constraints if constraints is None else constraints,
+            self.registry,
+            agent_failure_score=self.agent_failure_score,
+            feasibility_threshold=self.feasibility_threshold,
+        )
+
     def _resolve_objective(self, objective: Objective | None) -> Objective:
         """The objective as the run uses it: the default filled in, metric names resolved, and checked.
 
