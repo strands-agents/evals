@@ -97,10 +97,10 @@ def test_an_unknown_metric_lists_the_derived_ones_too():
         MetricRegistry({}, [COST]).resolve("costs")
 
 
-@pytest.mark.parametrize("name", ["Stars", "tokens"])
-def test_a_derived_metric_named_like_a_measured_one_fails(name):
-    with pytest.raises(ValueError, match="named like an evaluator or usage metric"):
-        MetricRegistry({"Stars": (1, 5)}, [Derived(name, price)])
+@pytest.mark.parametrize("name", ["Stars", "Helpfulness", "tokens"])
+def test_a_derived_metric_named_like_a_measured_one_or_a_shorthand_fails(name):
+    with pytest.raises(ValueError, match="named like an evaluator"):
+        MetricRegistry({"Stars": (1, 5), "HelpfulnessEvaluator": (0, 1)}, [Derived(name, price)])
 
 
 def test_the_same_derived_metric_twice_registers_once_and_two_with_one_name_fail():
@@ -134,3 +134,8 @@ def test_a_derived_range_is_stored_as_floats_or_none(range_, stored):
 def test_a_bad_derived_metric_fails_at_construction(kwargs, error, match):
     with pytest.raises(error, match=match):
         Derived(**kwargs)
+
+
+def test_a_derived_range_is_keyword_only():
+    with pytest.raises(TypeError, match="positional"):
+        Derived("cost", price, (0, None))  # type: ignore[misc]

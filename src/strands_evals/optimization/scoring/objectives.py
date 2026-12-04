@@ -395,7 +395,8 @@ class Criteria:
         self._evaluator_weight = sum(t.weight for t in self._evaluator_terms)
         self.goal_metrics = tuple(dict.fromkeys([t.metric for t in self._terms] + [c.metric for c in self.constraints]))
         if isinstance(agent_failure_score, (int, float)):
-            for name in self.goal_metrics:
+            # A Derived metric may read any evaluator, so a crash must give each one a value.
+            for name in registry.evaluators if registry.derived else self.goal_metrics:
                 if name in registry.evaluators and not _in_range(agent_failure_score, registry.range(name)):
                     low, high = registry.range(name)
                     raise ValueError(
@@ -413,8 +414,10 @@ class Criteria:
 
         Under `agent_failure_score="worst"`: the range's low end when every goal on the metric is a `Maximize` or
         `AtLeast`, the high end when every one is a `Minimize` or `AtMost`; None when that end is unbounded,
-        the goals disagree, or no goal uses the metric. A number gives that number, or None for a metric no
-        goal uses whose range doesn't contain it (outside a goal metric's range, `Criteria` raises); None
+        the goals disagree, or no goal uses the metric (an evaluator no goal uses takes its low end once a
+        `Derived` metric is registered, since `fn` may read it). A number gives that number, or None for a metric
+        no goal uses whose range doesn't contain it (outside a goal metric's range, or any evaluator's once a
+        `Derived` metric is registered, `Criteria` raises); None
         gives None. Usage metrics always give None (a crash's usage is measured, not scored). A crashed run
         can't tell which evaluators would have found nothing to judge, so it scores an evaluator that
         another run of the case found N/A too. A `Derived` metric is computed from the crashed run's values
@@ -439,7 +442,8 @@ class Criteria:
             return score if _in_range(score, (low, high)) else None
         wants = {"max" if t.maximize else "min" for t in self._terms if t.metric == metric}
         wants |= {"max" if isinstance(c, AtLeast) else "min" for c in self.constraints if c.metric == metric}
-        if wants == {"max"}:
+        # An evaluator only a Derived reads has no goal direction; scores are higher-is-better, so its worst is low.
+        if wants == {"max"} or (not wants and self.registry.derived and not self.registry.is_derived(metric)):
             return low
         if wants == {"min"}:
             return high

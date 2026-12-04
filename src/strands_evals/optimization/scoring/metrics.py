@@ -57,7 +57,7 @@ class Derived:
 
     name: str
     fn: Callable[[Mapping[str, float]], float] = field(repr=False)
-    range: Range = (None, None)
+    range: Range = field(default=(None, None), kw_only=True)
 
     def __post_init__(self) -> None:
         """Check the name, the function, and the range; store the range's ends as floats or None.
@@ -98,7 +98,8 @@ class MetricRegistry:
 
         Raises:
             ValueError: An evaluator has the same name as a usage metric (e.g. `name="tokens"`), or a derived
-                metric the same name as an evaluator, a usage metric, or a different derived metric, so a
+                metric the same name as an evaluator (or its shorthand, `"Helpfulness"` for
+                `"HelpfulnessEvaluator"`), a usage metric, or a different derived metric, so a
                 goal naming it would be ambiguous; or a range has a NaN end or is empty (low >= high).
         """
         clashes = sorted(name for name in evaluators if name in USAGE_METRICS)
@@ -109,9 +110,11 @@ class MetricRegistry:
         }
         self._derived: dict[str, Derived] = {}
         for metric in derived:
-            if metric.name in self._ranges or metric.name in USAGE_METRICS:
+            # The shorthand clashes too: `resolve` would pick the Derived over "HelpfulnessEvaluator".
+            if metric.name in self._ranges or f"{metric.name}Evaluator" in self._ranges or metric.name in USAGE_METRICS:
                 raise ValueError(
-                    f"Derived metric {metric.name!r} is named like an evaluator or usage metric; give it another name"
+                    f"Derived metric {metric.name!r} is named like an evaluator (or its shorthand) or usage metric; "
+                    "give it another name"
                 )
             known = self._derived.setdefault(metric.name, metric)
             if known != metric:
