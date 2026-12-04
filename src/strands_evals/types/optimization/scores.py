@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .estimates import Estimate
 
@@ -19,6 +19,7 @@ def near(value: float, end: float) -> bool:
 
 LabelOutcome = Literal["feasible", "infeasible", "ineligible"]  # also the first three ObservationOutcomes
 LABEL_OUTCOMES: tuple[LabelOutcome, ...] = get_args(LabelOutcome)  # the same outcomes, to iterate over
+PickOutcome = Literal["top_finalist", "baseline_best", "no_feasible_finalist", "no_finalists"]  # how the pick ended
 
 
 class CaseSplit(BaseModel):
@@ -51,7 +52,8 @@ class CandidateScores(BaseModel):
         metrics_by_run: Case name -> metric name -> each run's value; what the score model fits (via
             `FitData.scores`).
         objective: The measured objective: `Criteria.objective_value` over each goal metric's mean across
-            cases; what the ranking uses without a fit.
+            cases. Without a usable fit the ranking starts from the same means and fills in the cases another
+            assessed candidate has a value on and this one has none (`Assessment.objective`).
         is_eligible: Every case has at least one run that counts for every goal metric (an evaluator N/A on a
             case doesn't count against it, but a `Derived` metric that needs its score has no value there), and
             the objective (under `Pareto` every term) is measured. Only eligible candidates are fitted, ranked
@@ -110,7 +112,9 @@ class PairedComparison(BaseModel):
     """A paired t-interval on the cases both candidates measured (candidate - reference).
 
     For a ratio, `mean_diff` holds the ratio of means. `ci_low` / `ci_high` are None with one shared case
-    (no interval from one difference).
+    (no interval from one difference). `candidate_mean` and `reference_mean` are each side's mean over the
+    same `n_cases` shared cases, so `mean_diff` is their difference (or ratio); None in a comparison saved
+    before they existed.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -119,6 +123,8 @@ class PairedComparison(BaseModel):
     ci_low: float | None
     ci_high: float | None
     n_cases: int
+    candidate_mean: float | None = None
+    reference_mean: float | None = None
 
 
 class CandidateLabel(BaseModel):
@@ -126,17 +132,26 @@ class CandidateLabel(BaseModel):
 
     `infeasible` means the ranking's feasibility says no (still a possible parent, ranked lower);
     `ineligible` means some train case, or the objective, is unmeasured (out of the fit and the parents until a re-run
-    succeeds). `estimates`, `p_met`, `is_from_fit`, and `measured` are the ranking's view at this step
-    as a snapshot, never read on resume.
+    succeeds). `estimates`, `p_met`, `adjusted_means`, `is_from_fit`, and `measured` are the ranking's view at
+    this step as a snapshot, never read on resume.
 
     Attributes:
         outcome: `feasible`, `infeasible`, or `ineligible`.
         reason: One sentence, e.g. "tokens <= 4000: P(met) 0.62 < 0.9".
         unmet_constraints: Each constraint not met, as the ranking assessed it, as a sentence (e.g. "tokens <= 4000:
-            P(met) 0.62 < 0.9"); unlike the per-constraint margins elsewhere named `violations`.
-        estimates: Per goal metric (`Assessment.estimates`); empty when `is_from_fit` is False.
-        p_met: Per constraint (`Assessment.p_met`); empty when `is_from_fit` is False.
-        is_from_fit: False when assessed by measured means.
+            P(met) 0.62 < 0.9"); unlike the per-constraint margins elsewhere named `violations`. For a constraint
+            judged by its mean (a flagged metric, or on measured means) the sentence's mean is the adjusted one
+            the ranking judged (`adjusted_means`), which can differ from the mean in `measured` for a candidate
+            with N/A cases that another assessed candidate was judged on.
+        estimates: Per goal metric the fit judged (`Assessment.estimates`; a flagged metric is left out);
+            empty when `is_from_fit` is False.
+        p_met: Per constraint the fit judged (`Assessment.p_met`); empty when `is_from_fit` is False.
+        adjusted_means: Per goal metric, the adjusted mean the ranking used (`Assessment.adjusted_means`): the
+            plain mean in `measured`, or with the N/A cases another assessed candidate was judged on filled in;
+            only the goal metrics the fit didn't judge (the flagged ones under a fit, every one on measured means),
+            so empty when the fit judged every one, when the candidate is ineligible, and in a label saved before
+            it existed.
+        is_from_fit: False when assessed by measured means alone.
         measured: Every metric measured on train, usage included; a metric with no value is left out.
     """
 
@@ -147,6 +162,7 @@ class CandidateLabel(BaseModel):
     unmet_constraints: list[str]
     estimates: dict[str, Estimate]
     p_met: dict[str, float]
+    adjusted_means: dict[str, float] = Field(default_factory=dict)
     is_from_fit: bool
     measured: dict[str, Measured]
 
@@ -158,15 +174,33 @@ class ValidationReport(BaseModel):
         champion_id: What ships; the baseline's id when nothing feasible beats it.
         front: Under a `Pareto` objective, the validated front (the baseline included when on it), in ranking
             order, so the champion is first unless the front is empty; `[]` otherwise.
-        objectives: Candidate id -> its validation objective under the validation fit, or by measured
-            validation means when `problem` is set; None when it isn't eligible on validation.
-        estimates: Candidate id -> goal metric -> the validation fit's estimate; empty when assessed by
-            measured means.
-        infeasible: Candidate id -> why it can't ship (a constraint not met on validation, or not
-            eligible there).
+        objectives: Candidate id -> its validation objective under the validation fit (a flagged metric's
+            measured mean instead), or by measured validation means (`Assessment.objective`) when `problem` is
+            set; None when it isn't eligible on validation or no validation trial of it completed. In the
+            pick's order: the baseline, then the finalists in search ranking order.
+        estimates: Candidate id -> goal metric -> the validation fit's estimate (a flagged metric is left out);
+            empty when assessed by measured means.
+        adjusted_means: Candidate id -> goal metric -> the adjusted validation mean the pick used for a metric
+            the validation fit didn't judge (`Assessment.adjusted_means`): the plain mean in `measured`, or with
+            the N/A cases another assessed candidate was judged on filled in; only the metrics the validation fit
+            didn't judge (a flagged one, or every one on measured means). Every assessed candidate, as in
+            `estimates`, so `{}` when the fit judged every metric (no candidate in a report saved before it
+            existed).
+        infeasible: Candidate id -> why it can't ship (a constraint not met on validation, not eligible
+            there, or no validation trial of it completed).
         measured: Candidate id -> every metric measured on validation.
-        problem: Why the validation fit wasn't used, e.g. "fewer than 2 eligible candidates" or
-            "the model raised: <Type>: <message>"; None when it was used.
+        p_met: Candidate id -> constraint (as `constraints` lists it, e.g. "tokens <= 4000") -> P(met) under the
+            validation fit, for each constraint the fit judged (its metric not flagged); `{}` when assessed by
+            measured means, and in a report saved before it existed.
+        problem: Why the validation fit wasn't used for every goal metric: "fewer than 2 eligible candidates",
+            "the model returned no fit", "the model raised: <Type>: <message>", "flagged: <metrics>" (every
+            goal metric flagged), or "flagged: <metrics> (by adjusted means; the other metrics by the fit)";
+            None when the fit judged every goal metric.
+        rule: The pick rule's config (`FinalPick.rule.config()`), e.g. `{"kind": "Mean"}`; None in a report
+            saved before it existed.
+        constraints: Each constraint as the pick judged it, the keys of `p_met`, in declaration order: a bound set
+            from the baseline is set again from its validation mean (e.g. "H >= 0.55 (baseline 0.6 - 0.05)"); `[]`
+            in a report saved before it existed.
         reason: One sentence, e.g. "c3a1 highest on validation: 0.81 vs baseline 0.77".
     """
 
@@ -176,10 +210,27 @@ class ValidationReport(BaseModel):
     front: list[str]
     objectives: dict[str, float | None]
     estimates: dict[str, dict[str, Estimate]]
+    adjusted_means: dict[str, dict[str, float]] = Field(default_factory=dict)
     infeasible: dict[str, str]
     measured: dict[str, dict[str, Measured]]
+    p_met: dict[str, dict[str, float]] = Field(default_factory=dict)
     problem: str | None
+    rule: dict[str, Any] | None = None
+    constraints: list[str] = Field(default_factory=list)
     reason: str
+
+    @property
+    def outcome(self) -> PickOutcome:
+        """How the pick ended, from `champion_id`, `objectives` (the baseline first), and `infeasible`:
+        `no_finalists` (the search gave none, so the baseline ships), `top_finalist` (a finalist ranks first
+        among the feasible candidates and ships), `baseline_best` (the baseline ranks first and ships), or
+        `no_feasible_finalist` (no finalist is feasible, so the baseline ships)."""
+        baseline, *finalists = self.objectives
+        if not finalists:
+            return "no_finalists"
+        if self.champion_id != baseline:
+            return "top_finalist"
+        return "baseline_best" if any(c not in self.infeasible for c in finalists) else "no_feasible_finalist"
 
 
 class TestReport(BaseModel):

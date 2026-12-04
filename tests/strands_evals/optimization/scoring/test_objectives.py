@@ -304,8 +304,8 @@ def test_a_crash_score_outside_the_range_of_an_evaluator_no_goal_uses_leaves_it_
 
 def test_a_mean_equal_to_the_bound_up_to_float_noise_is_met():
     criteria = Criteria(None, [AtMost("tokens", 0.3)], REGISTRY)
-    assert criteria.unmet_constraints({"a": {"tokens": 0.1 + 0.2}}) == []
-    assert criteria.unmet_constraints({"a": {"tokens": 0.31}}) == ["tokens <= 0.3: mean 0.31 violates by 0.01"]
+    assert criteria.unmet_constraints({"tokens": 0.1 + 0.2}) == []
+    assert criteria.unmet_constraints({"tokens": 0.31}) == ["tokens <= 0.3: mean 0.31 violates by 0.01"]
 
 
 def test_a_lone_objective_is_the_metric_oriented_higher_is_better():
@@ -386,12 +386,11 @@ def test_terms_are_oriented_raw_values_in_objective_order():
     assert Criteria(Minimize("tokens"), [], REGISTRY).terms({"tokens": 5.0}) == (-5.0,)
 
 
-def test_unmet_names_each_constraint_not_met_on_measured_means():
+def test_unmet_names_each_constraint_not_met_by_the_means():
     criteria = Criteria(
         None, [AtMost("tokens", 4000), AtLeast("Stars", 3), AtLeast("HelpfulnessEvaluator", 0.5)], REGISTRY
     )
-    by_case = {"a": {"tokens": 4100.0, "Stars": 4.0}, "b": {"tokens": 4320.0, "Stars": 3.0}}
-    assert criteria.unmet_constraints(by_case) == [
+    assert criteria.unmet_constraints({"tokens": 4210.0, "Stars": 3.5}) == [
         "tokens <= 4000: mean 4210 violates by 210",
         "HelpfulnessEvaluator >= 0.5: never measured",
     ]
@@ -449,6 +448,17 @@ def test_an_agent_failure_scores_the_worst_end_and_its_usage_counts():
     assert train.metrics_by_case["a"]["tokens"] == 50.0
     assert train.failures == 1
     assert train.is_eligible
+
+
+def test_a_crash_before_any_model_call_leaves_usage_unmeasured():
+    crashed = record("a", 0, status=TrialStatus.AGENT_FAILURE).model_copy(update={"usage": Usage.zero()})
+    records = [crashed, record("b", 0, scores={"HelpfulnessEvaluator": 1.0}, tokens=150)]
+    train = score("c1", records, CRITERIA, SPLITS).train
+    assert "tokens" not in train.metrics_by_case["a"]  # 0 measured nothing and would rank the crash cheapest
+    assert train.metrics_by_case["a"]["HelpfulnessEvaluator"] == 0.0
+    assert train.objective_by_run["a"] == [None]
+    assert train.failures == 1
+    assert not train.is_eligible
 
 
 def test_with_crash_score_none_an_agent_failure_is_missing_data():
@@ -676,6 +686,50 @@ def test_a_usage_value_that_is_not_finite_is_taken_out():
     assert "seconds" not in train.metrics_by_case["a"]
     assert train.objective == pytest.approx(-3.0)
     assert not train.is_eligible  # case a has no seconds
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({}, TypeError, "exactly one of bound, baseline_offset, baseline_ratio, got none"),
+        ({"bound": 1, "baseline_offset": 0.1}, TypeError, "got bound, baseline_offset"),
+        ({"baseline_offset": math.nan}, TypeError, "baseline_offset must be a finite number"),
+        ({"baseline_ratio": True}, TypeError, "baseline_ratio must be a finite number"),
+        ({"baseline_ratio": 0}, ValueError, "baseline_ratio must be > 0"),
+    ],
+)
+def test_a_constraint_takes_exactly_one_bound(kwargs, error, match):
+    with pytest.raises(error, match=match):
+        AtMost("tokens", **kwargs)
+
+
+def test_a_baseline_constraint_has_its_bound_once_set_from_the_baseline():
+    offset = AtLeast("Helpfulness", baseline_offset=-0.05)
+    ratio = AtMost("tokens", baseline_ratio=1.2)
+    assert offset.is_relative and ratio.is_relative and not AtMost("tokens", 4000).is_relative
+    assert (str(offset), str(ratio)) == ("Helpfulness >= baseline - 0.05", "tokens <= baseline * 1.2")
+    with pytest.raises(RuntimeError, match="hasn't been measured yet"):
+        _ = offset.bound
+    assert offset.at_baseline(0.7).bound == pytest.approx(0.65)
+    assert ratio.at_baseline(1500.0).bound == pytest.approx(1800.0)
+    assert str(ratio.at_baseline(1500.0)) == "tokens <= 1800 (baseline 1500 * 1.2)"
+    assert str(AtLeast("Stars", baseline_offset=0.5).at_baseline(3.0)) == "Stars >= 3.5 (baseline 3 + 0.5)"
+    fixed = AtMost("tokens", 4000)
+    assert fixed.at_baseline(1500.0) is fixed and str(fixed) == "tokens <= 4000"
+
+
+def test_criteria_set_baseline_bounds_from_the_baselines_means():
+    criteria = Criteria(
+        Maximize("Helpfulness"), [AtLeast("Helpfulness", baseline_offset=-0.05), AtMost("tokens", 4000)], REGISTRY
+    )
+    assert criteria.has_baseline_constraints
+    assert criteria.constraints[0].metric == "HelpfulnessEvaluator"  # resolved, still relative
+    pinned = criteria.at_baseline({"HelpfulnessEvaluator": 0.7, "tokens": 900.0})
+    assert not pinned.has_baseline_constraints and criteria.has_baseline_constraints  # a copy
+    assert [c.bound for c in pinned.constraints] == [pytest.approx(0.65), 4000.0]
+    assert pinned.unmet_constraints({"HelpfulnessEvaluator": 0.6, "tokens": 900.0}) == [
+        "HelpfulnessEvaluator >= 0.65 (baseline 0.7 - 0.05): mean 0.6 violates by 0.05"
+    ]
 
 
 # --- derived metrics ---

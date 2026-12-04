@@ -8,7 +8,9 @@ import pytest
 from strands_evals.mappers import GenericGenAISessionMapper, detect_otel_mapper
 from strands_evals.types.trace import (
     AgentInvocationSpan,
+    AssistantMessage,
     InferenceSpan,
+    ToolCallContent,
     ToolExecutionSpan,
 )
 
@@ -1589,3 +1591,24 @@ class TestUnconvertedSpanReparenting:
         spans = session.traces[0].spans
         assert len(spans) == 1
         assert spans[0].span_info.parent_span_id is None
+
+
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [
+        ('{"order_id": "4001"}', {"order_id": "4001"}),
+        ("not json", {"input": "not json"}),
+        ('["a"]', {"input": ["a"]}),
+        ("null", {}),
+        (None, {}),
+        ("0", {"input": 0}),
+    ],
+)
+def test_tool_call_arguments_written_as_a_string_are_read(arguments, expected):
+    messages = GenericGenAISessionMapper()._convert_message_list(
+        [{"role": "assistant", "parts": [{"type": "tool_call", "id": "t1", "name": "lookup", "arguments": arguments}]}]
+    )
+
+    assert messages == [
+        AssistantMessage(content=[ToolCallContent(name="lookup", arguments=expected, tool_call_id="t1")])
+    ]

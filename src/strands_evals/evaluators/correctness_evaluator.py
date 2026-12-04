@@ -7,6 +7,7 @@ from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.trace import EvaluationLevel, TraceLevelInput
+from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.correctness import get_reference_template, get_template
 
@@ -102,7 +103,9 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
     def _evaluate_basic(self, parsed_input: TraceLevelInput) -> list[EvaluationOutput]:
         """Evaluate correctness using the basic 3-level prompt."""
         prompt = self._format_prompt(parsed_input)
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, callback_handler=None)
+        evaluator_agent = Agent(
+            model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+        )
         result = evaluator_agent(prompt, structured_output_model=CorrectnessRating)
         rating = cast(CorrectnessRating, result.structured_output)
         normalized_score = self._score_mapping[rating.score]
@@ -122,7 +125,12 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
     ) -> list[EvaluationOutput]:
         """Evaluate correctness using reference-based prompt."""
         prompt = self._format_reference_prompt(parsed_input, evaluation_case)
-        evaluator_agent = Agent(model=self.model, system_prompt=self.reference_system_prompt, callback_handler=None)
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.reference_system_prompt,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = evaluator_agent(prompt, structured_output_model=CorrectnessReferenceRating)
         rating = cast(CorrectnessReferenceRating, result.structured_output)
         normalized_score = self._reference_score_mapping[rating.verdict]

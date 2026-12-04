@@ -1,4 +1,4 @@
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
@@ -81,7 +81,7 @@ def test_trajectory_evaluator_evaluate_with_full_data(mock_agent_class, evaluati
 
     # Verify Agent creation
     mock_agent_class.assert_called_once_with(
-        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None
+        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None, plugins=[ANY]
     )
 
     # Verify agent call
@@ -200,7 +200,7 @@ async def test_trajectory_evaluator_evaluate_async_with_full_data(mock_agent_cla
 
     # Verify Agent creation
     mock_agent_class.assert_called_once_with(
-        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None
+        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None, plugins=[ANY]
     )
 
     assert len(result) == 1
@@ -220,7 +220,7 @@ async def test_trajectory_evaluator_evaluate_async_without_inputs(mock_agent_cla
 
     # Verify Agent creation
     mock_agent_class.assert_called_once_with(
-        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None
+        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None, plugins=[ANY]
     )
 
     assert len(result) == 1
@@ -309,5 +309,6 @@ def test_trajectory_evaluator_evaluate_passes_custom_tools_to_agent(mock_agent_c
         system_prompt=evaluator.system_prompt,
         tools=[exact_match_scorer, in_order_match_scorer, any_order_match_scorer, verify_step],
         callback_handler=None,
+        plugins=[ANY],
     )
     assert result[0].score == 0.9
