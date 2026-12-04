@@ -34,7 +34,7 @@ import strands_harness
 import strands_harness.agent
 from strands_harness.defaults import DEFAULT_MEMORY_DIR
 
-from ..optimization import Marker, SkillLibrary, TextValue, TunableFactory, tunable
+from ..optimization import DynamicSkillLibrary, Marker, SkillLibrary, TextValue, TunableFactory, tunable
 from ..optimization.execution import node
 from ..optimization.execution.status import InfrastructureError
 from ._entrypoint import EntryPointError, _looks_like_path, import_attr
@@ -267,7 +267,8 @@ def _declare(
                 value = value[0]
             if not isinstance(value, str) or value.startswith(("http://", "https://")):
                 raise ValueError("--tune skills: the agent's skills must be one local folder path (or a list of one)")
-            library = SkillLibrary(Path(value).expanduser().resolve(), curate=options == CURATE)
+            folder = Path(value).expanduser().resolve()
+            library = DynamicSkillLibrary(folder) if options == CURATE else SkillLibrary(folder)
             markers[name], kind = library, "skills"
         elif isinstance(options, list):
             markers[name], kind = _choice(text, "the agent's", options, value), "choice"

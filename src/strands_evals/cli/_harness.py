@@ -31,7 +31,18 @@ from strands_harness import (
 from strands_harness.defaults import DEFAULT_MEMORY_DIR
 
 from ..case import Case
-from ..optimization import BuildContext, Float, Int, JsonChoice, JsonField, Marker, OneOf, RolloutFn, SkillLibrary
+from ..optimization import (
+    BuildContext,
+    DynamicSkillLibrary,
+    Float,
+    Int,
+    JsonChoice,
+    JsonField,
+    Marker,
+    OneOf,
+    RolloutFn,
+    SkillLibrary,
+)
 from ..optimization.declaration.markers import _canonical_json
 from ..optimization.execution.rollout import _call
 
@@ -125,10 +136,8 @@ def declare(
             if not isinstance(skills, str) or skills.startswith(("http://", "https://")):
                 raise ValueError("--tune skills: the config's skills must be one local folder path")
             folder = Path(skills).expanduser()
-            markers[name], kind = (
-                SkillLibrary(folder if folder.is_absolute() else config_path.parent / folder, curate=options == CURATE),
-                "skills",
-            )
+            folder = folder if folder.is_absolute() else config_path.parent / folder
+            markers[name], kind = (DynamicSkillLibrary(folder) if options == CURATE else SkillLibrary(folder)), "skills"
         elif isinstance(options, list):
             value = _get(current, path, text)
             marker = _choice(text, "the config's", options, value)
@@ -323,7 +332,7 @@ def _range(path: str, raw: str) -> _Range:
     return _Range("int" if kind == "int" else "float", lo, hi)
 
 
-# `--tune skills=curate`: the skills folder as one curated library (`SkillLibrary(curate=True)`).
+# `--tune skills=curate`: the skills folder as one value (`DynamicSkillLibrary`), so skills can be added and removed.
 CURATE = "curate"
 
 

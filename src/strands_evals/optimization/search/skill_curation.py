@@ -55,7 +55,7 @@ _SKILL_FILE = "SKILL.md"
 
 
 class SkillCuration(Proposer):
-    """An agentic proposer for a curated skill library (`SkillLibrary(curate=True)`): it creates, revises, and
+    """An agentic proposer for a `DynamicSkillLibrary`, a skill library as one value: it creates, revises, and
     retires skills, or leaves the library as it is.
 
     An agent reads the parent's train conversations (a traces folder with `DIGEST.md`, as `Reflection` writes it:
@@ -76,7 +76,7 @@ class SkillCuration(Proposer):
     Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows).
     """
 
-    kinds: ClassVar[frozenset[ParamKind]] = frozenset({"skill_library"})
+    kinds: ClassVar[frozenset[ParamKind]] = frozenset({"skills"})
 
     def __init__(
         self,

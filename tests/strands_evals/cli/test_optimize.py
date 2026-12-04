@@ -1382,9 +1382,9 @@ def test_tune_skills_curate_declares_the_whole_library(tmp_path):
     (tmp_path / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
     path = _write_config(tmp_path, skills="skills")
     markers, tuned = _harness.declare(path, ["skills=curate"], tune_instructions=False)
-    assert markers["skills"]._curated is not None and [t.kind for t in tuned] == ["skills"]
+    assert type(markers["skills"]).__name__ == "DynamicSkillLibrary" and [t.kind for t in tuned] == ["skills"]
     per_skill, _ = _harness.declare(path, ["skills"], tune_instructions=False)
-    assert per_skill["skills"]._curated is None
+    assert type(per_skill["skills"]).__name__ == "SkillLibrary"
 
 
 def test_only_skills_can_be_curated(experiment_path, tmp_path, capsys):

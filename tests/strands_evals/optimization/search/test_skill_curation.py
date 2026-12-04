@@ -7,7 +7,7 @@ import warnings
 
 import pytest
 
-from strands_evals.optimization import Criteria, Maximize, Search, SkillCuration, SkillLibrary, Space
+from strands_evals.optimization import Criteria, DynamicSkillLibrary, Maximize, Search, SkillCuration, Space
 from strands_evals.optimization.candidate import Candidate
 from strands_evals.optimization.search.proposer import ProposalRequest
 from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
@@ -28,7 +28,7 @@ def space(tmp_path):
         (library / name).mkdir(parents=True)
         (library / name / "SKILL.md").write_text(skill_text(name))
     (library / "triage" / "levels.md").write_text("P0 to P3\n")
-    return Space({"skills": SkillLibrary(library, curate=True)})
+    return Space({"skills": DynamicSkillLibrary(library)})
 
 
 @pytest.fixture(autouse=True)
@@ -188,7 +188,7 @@ async def test_the_curator_sees_the_whole_parent_library_and_its_limits(tmp_path
     (library / "triage").mkdir(parents=True)
     (library / "triage" / "SKILL.md").write_text(skill_text("triage"))
     (library / "triage" / "levels.md").write_text("P0 to P3\n")
-    space = Space({"skills": SkillLibrary(library, curate=True, edit_instructions="Keep skills short.")})
+    space = Space({"skills": DynamicSkillLibrary(library, edit_instructions="Keep skills short.")})
     model = Recording([ToolUse("shell", {"command": "cat ../skills/triage/levels.md"}), manifest(), "Done."])
     await curate(space, [], model=model)
     message = model.sent[0][0]["content"][0]["text"]
@@ -203,7 +203,7 @@ async def test_an_explicit_size_cap_is_the_limit_the_curator_is_told(tmp_path):
     library = tmp_path / "skills"
     (library / "triage").mkdir(parents=True)
     (library / "triage" / "SKILL.md").write_text(skill_text("triage"))
-    space = Space({"skills": SkillLibrary(library, curate=True, size_cap=3000)})
+    space = Space({"skills": DynamicSkillLibrary(library, size_cap=3000)})
     model = Recording([manifest(), "Done."])
     await curate(space, [], model=model)
     assert "holds at most 3,000 characters;" in model.sent[0][0]["content"][0]["text"]
