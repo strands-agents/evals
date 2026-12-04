@@ -17,9 +17,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from strands import Agent
-from strands.context_manager import Offload
-from strands.hooks.events import AfterToolCallEvent
 from strands.models.model import Model
+from strands.types.content import Message
 from strands.types.exceptions import MaxTokensReachedException
 
 from ...types.optimization import Observation, Patch, TrialStatus, Usage, Value
@@ -34,18 +33,16 @@ from .reflection import (
     _DIGEST_FILE,
     _RATIONALE_CHARS,
     _agent_usage,
-    _cap_tool_output,
     _checked_shell_env,
     _confined_shell,
     _digest_text,
     _kill_group,
     _leak,
     _message_text,
+    _proposer_agent,
     _proposer_model,
     _proposer_model_id,
     _rewards,
-    _ShortenToolResultsOnOverflow,
-    _TransientRetry,
     _write_traces,
 )
 
@@ -63,8 +60,9 @@ class SkillCuration(Proposer):
     skill's `SKILL.md`), then writes its decisions in its working folder: `create/<name>/SKILL.md` for a new skill,
     `optimize/<name>/SKILL.md` for a revision (the whole file), `retire.txt` with one skill name per line, and a
     `manifest.json` saying why, which is kept in the patch's `state`. Leaving the library as it is is a decision too:
-    with a manifest and no edit the call proposes nothing, and the step's redraws on the same parent propose nothing
-    again without asking the model (the evidence hasn't changed; after a resume, such a redraw asks once more). Only
+    with a manifest and no edit (or only edits that change nothing) the call proposes nothing, and the step's redraws
+    on the same parent propose nothing again without asking the model (the evidence hasn't changed; after a resume,
+    such a redraw asks once more). Only
     `SKILL.md` files are read back; any other file the agent writes in a skill's folder is left out, so a revised
     skill keeps its other files and a new one holds only its `SKILL.md`. Each edit is checked on its own (the skill's
     frontmatter, its name, its `size_cap`, and the leakage screen `Reflection` uses). Edits that fail are sent back in
@@ -222,40 +220,24 @@ class SkillCuration(Proposer):
                 edit_instructions=request.space.param(key).edit_instructions or "",
             )
             refused: list[dict[str, Any]] = []
-            agent = Agent(
-                model=_proposer_model(self.model),
-                system_prompt=SYSTEM_PROMPT,
-                tools=[
-                    _confined_shell(work, [traces, skills, work], refused, root, running, shell_env=self._shell_env)
-                ],
-                # As `Reflection`'s: elide old messages at 85% of the window, the task message never removed.
-                context_manager={
-                    "strategies": [
-                        Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
-                        _ShortenToolResultsOnOverflow(),
-                    ],
-                    "archive": False,
-                },
-                retry_strategy=_TransientRetry(
-                    lambda error: request.log(
-                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
-                    )
-                ),
-                callback_handler=None,
+            agent = _proposer_agent(
+                _proposer_model(self.model),
+                SYSTEM_PROMPT,
+                [_confined_shell(work, [traces, skills, work], refused, root, running, shell_env=self._shell_env)],
+                request,
             )
-            agent.add_hook(_cap_tool_output, AfterToolCallEvent)
             started = time.monotonic()
             cut_offs = [0]
             sent_back: list[dict[str, str]] = []
             try:
-                rationale = await _send(agent, message, cut_offs)
+                rationale = await _send(agent, message, cut_offs, pin=False)
                 while True:
                     decisions, manifest = _read_decisions(work)
                     value, applied, dropped, screened = await asyncio.to_thread(_apply, request, key, held, decisions)
                     if not dropped or len(sent_back) == self.send_backs:
                         break
                     sent_back.append(dict(dropped))
-                    await _send(agent, SEND_BACK.format(problems=_problem_lines(dropped)), cut_offs)
+                    await _send(agent, SEND_BACK.format(problems=_problem_lines(dropped)), cut_offs, pin=True)
             except Exception:  # a cancellation (not an `Exception`) propagates with no event
                 self.refused.extend(refused)
                 request.log("proposer_usage", usage=_agent_usage(agent, time.monotonic() - started, self._model_id()))
@@ -264,7 +246,7 @@ class SkillCuration(Proposer):
             self.refused.extend(refused)
             for reason in screened:
                 request.log("screened", key=key, reason=reason)
-        if value is None and not any(decisions.values()) and manifest is not None:
+        if value is None and not dropped and manifest is not None:  # a deliberate skip: no edit, or none that changes
             self._skipped.add((request.iteration, request.parent.id, key))
         if value is None and not any(decisions.values()) and manifest is None:
             warnings.warn(
@@ -294,17 +276,21 @@ class SkillCuration(Proposer):
         return {"model": self._model_id(), "success_threshold": self.success_threshold, "send_backs": self.send_backs}
 
 
-async def _send(agent: Agent, text: str, cut_offs: list[int]) -> str:
+async def _send(agent: Agent, text: str, cut_offs: list[int], *, pin: bool) -> str:
     """Send `text` in the agent's conversation; a reply cut at the output limit is sent back with `CUT_OFF`, up to
     `_CUT_OFF_RETRIES` times over the whole conversation (`cut_offs[0]` counts them). Returns the final reply's text,
     capped at `_RATIONALE_CHARS` (`_FALLBACK_RATIONALE` when it has none).
+
+    A message after the task (`pin`) is pinned, so the context strategy keeps it while the agent is still answering it;
+    the task message, the first, is never removed anyway.
 
     Raises:
         MaxTokensReachedException: A reply was cut after `_CUT_OFF_RETRIES` send-backs.
     """
     while True:
+        message: Message = {"role": "user", "content": [{"text": text}], "metadata": {"custom": {"pinned": True}}}
         try:
-            result = await agent.invoke_async(text)
+            result = await agent.invoke_async([message] if pin else text)
             return (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
         except MaxTokensReachedException as error:
             if cut_offs[0] == _CUT_OFF_RETRIES:
@@ -313,7 +299,7 @@ async def _send(agent: Agent, text: str, cut_offs: list[int]) -> str:
                     "conversation; give SkillCuration a Model built with a higher max_tokens"
                 ) from error
             cut_offs[0] += 1
-            text = CUT_OFF
+            text, pin = CUT_OFF, True
 
 
 def _problem_lines(dropped: Mapping[str, str]) -> str:
@@ -354,7 +340,7 @@ def _size_limit(request: ProposalRequest, key: str) -> str:
     cap = request.space.param(key).size_cap
     if cap is not None:
         return f"{cap:,} characters"
-    return "10,000 characters, or three times a deployed skill's current length when that is more"
+    return "10,000 characters, or three times a deployed skill's original length when that is more"
 
 
 def _skill_index(skills: str, held: Mapping[str, str]) -> str:
@@ -376,7 +362,8 @@ def _skill_index(skills: str, held: Mapping[str, str]) -> str:
 def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any]:
     """The agent's decisions and its manifest, read from its working folder.
 
-    `create/<name>/SKILL.md` (or `deploy/`) and `optimize/<name>/SKILL.md` (or `update/`) give name -> text;
+    `create/<name>/SKILL.md` and `optimize/<name>/SKILL.md` give name -> text. `update/` is read as `optimize/`, since
+    the prompt calls the operation `update`, and `deploy/` as `create/`, an older name for it;
     `retire.txt` gives one name per line (as text ""). Only `SKILL.md` files are read. The manifest is its parsed
     JSON when it parses, else its text, cut at `_MANIFEST_CHARS`; None when there is none.
     """

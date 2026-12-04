@@ -6,6 +6,7 @@ import tempfile
 import warnings
 
 import pytest
+from strands import Agent
 
 from strands_evals.optimization import Criteria, DynamicSkillLibrary, Maximize, Search, SkillCuration, Space
 from strands_evals.optimization.candidate import Candidate
@@ -201,7 +202,7 @@ async def test_the_curator_sees_the_whole_parent_library_and_its_limits(tmp_path
     await curate(space, [], model=model)
     message = model.sent[0][0]["content"][0]["text"]
     assert "- **Instructions** — Keep skills short.\n" in message
-    assert "at most 10,000 characters, or three times a deployed skill's current length" in message
+    assert "at most 10,000 characters, or three times a deployed skill's original length" in message
     assert "lowercase letters, digits, and hyphens" in message
     results = [b["toolResult"] for m in model.sent[1] for b in m["content"] if "toolResult" in b]
     assert "P0 to P3" in json.dumps(results)  # a skill's other files are in the curator's view
@@ -314,3 +315,31 @@ async def test_a_call_whose_edits_were_all_dropped_is_asked_again(space):
     assert await curation.propose(first) == [] and model.calls == 3
     await curation.propose(first)
     assert model.calls > 3  # not a deliberate skip, so a redraw tries again
+
+
+async def test_send_backs_are_pinned_and_the_task_message_is_not(space, monkeypatch):
+    sent_prompts = []
+    invoke = Agent.invoke_async
+
+    async def recording(self, prompt=None, **kwargs):
+        sent_prompts.append(prompt)
+        return await invoke(self, prompt, **kwargs)
+
+    monkeypatch.setattr(Agent, "invoke_async", recording)
+    await curate(space, [write("create/refunds/SKILL.md", COPIED), manifest(), "Done.", "Kept it."])
+    task, *backs = sent_prompts
+    assert isinstance(task, str) and len(backs) == 2  # the task message as text, unpinned
+    for prompt in backs:
+        (message,) = prompt
+        assert message["metadata"]["custom"]["pinned"] is True
+        assert message["content"][0]["text"].startswith("Some of your edits")
+
+
+async def test_an_edit_that_changes_nothing_with_a_manifest_is_a_deliberate_skip(space):
+    model = Recording([write("optimize/triage/SKILL.md", skill_text("triage")), manifest(), "Nothing to change."])
+    curation = SkillCuration(model)
+    curation._warned = True
+    first = request(space)
+    assert await curation.propose(first) == []
+    calls = model.calls
+    assert await curation.propose(first) == [] and model.calls == calls  # the redraw: no model call

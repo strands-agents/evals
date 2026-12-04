@@ -326,34 +326,15 @@ class Reflection(Proposer):
             refused: list[dict[str, Any]] = []
             rejected: list[dict[str, str]] = []
             submitted: dict[str, str] = {}
-            agent = Agent(
-                model=self._model(),
-                system_prompt=prompt + SUBMIT_INSTRUCTIONS,
-                tools=[
+            agent = _proposer_agent(
+                self._model(),
+                prompt + SUBMIT_INSTRUCTIONS,
+                [
                     _confined_shell(work, [traces, versions, work], refused, root, running, shell_env=self._shell_env),
                     _submit_tool(work, submitted, parent, rejected, caps),
                 ],
-                # At 85% of the model's context window the messages between the first few and the last ones (the
-                # last 4 at least) are elided; the first message, the task, is never removed, nor is a pinned
-                # send-back (except by the SDK's last-resort truncation, when even the last messages don't fit).
-                # Tool outputs stay whole unless the provider rejects a request as too large, nothing calls a model
-                # (so `usage` is the whole spend), and with no archive there is no retrieval tool: the agent rereads a
-                # file through its shell.
-                context_manager={
-                    "strategies": [
-                        Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
-                        _ShortenToolResultsOnOverflow(),
-                    ],
-                    "archive": False,
-                },
-                retry_strategy=_TransientRetry(
-                    lambda error: request.log(
-                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
-                    )
-                ),
-                callback_handler=None,
+                request,
             )
-            agent.add_hook(_cap_tool_output, AfterToolCallEvent)
             started = time.monotonic()
             try:
                 params, rationale, revised = await self._converse(agent, message, submitted, caps, rejected)
@@ -503,6 +484,36 @@ def _checked_shell_env(owner: str, shell_env: Mapping[str, str] | None) -> dict[
     if "PATH" in env and shutil.which("bash", path=env["PATH"]) is None:
         raise ValueError(f"{owner}(shell_env=...) has a PATH with no bash on it: the shell runs each command in bash")
     return env
+
+
+def _proposer_agent(model: Model, system_prompt: str, tools: list[Any], request: ProposalRequest) -> Agent:
+    """A proposer's agent: `model`, `system_prompt`, and `tools`, with no output streamed and tool output capped.
+
+    At 85% of the model's context window the messages between the first few and the last ones (the last 4 at least)
+    are elided; the first message, the task, is never removed, nor is a pinned send-back (except by the SDK's
+    last-resort truncation, when even the last messages don't fit). Tool outputs stay whole unless the provider rejects
+    a request as too large, nothing calls a model (so `usage` is the whole spend), and with no archive there is no
+    retrieval tool: the agent rereads a file through its shell. A transient model error is retried in the same
+    conversation (`_TransientRetry`), each retry logged as `proposer_retry`.
+    """
+    agent = Agent(
+        model=model,
+        system_prompt=system_prompt,
+        tools=tools,
+        context_manager={
+            "strategies": [
+                Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
+                _ShortenToolResultsOnOverflow(),
+            ],
+            "archive": False,
+        },
+        retry_strategy=_TransientRetry(
+            lambda error: request.log("proposer_retry", error_type=type(error).__name__, error=str(error)[:2000])
+        ),
+        callback_handler=None,
+    )
+    agent.add_hook(_cap_tool_output, AfterToolCallEvent)
+    return agent
 
 
 def _proposer_model(model: Model | str | None) -> Model:

@@ -597,15 +597,15 @@ class Search:
             else:
                 defaults.setdefault("numbers", []).append(info.key)
         for group, keys in defaults.items():
-            proposer: Proposer = (
-                Reflection()
-                if group == "text"
-                else SkillCuration()
-                if group == "skills"
-                else TPE(n_startup_trials=2)
-                if group == "structure"
-                else TPE()
-            )
+            proposer: Proposer
+            if group == "text":
+                proposer = Reflection()
+            elif group == "skills":
+                proposer = SkillCuration()
+            elif group == "structure":
+                proposer = TPE(n_startup_trials=2)
+            else:
+                proposer = TPE()
             name = unique(group)
             logger.info(
                 "block=<%s>, proposer=<%s>, keys=<%s> | added a default block", name, type(proposer).__name__, keys

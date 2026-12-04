@@ -118,7 +118,7 @@ _TASK_HEAD = r"""Your system instructions carry the three-pass method (`## Analy
 
 ## Inputs
 
-- **Traces** — `{{ traces_folder }}`, one JSON per task attempt.
+- **Traces** — `{{ traces_folder }}`, one JSON per task attempt, and `DIGEST.md` beside them: every case that did not succeed, with each conversation's reward, how it ended, and the evaluators' reasons (a place to start; your census still reads the JSON files).
 - **Output** — `{{ output_folder }}`, everything you produce.
 {{ edit_instructions }}"""
 
@@ -401,7 +401,7 @@ def task_message(
         output_folder: Where the curator writes its findings, its edits, and its manifest.
         skill_folder: The parent's library as a folder, read-only; "" when it has no skill.
         skill_index: Each deployed skill's name, path, and frontmatter, one block per skill.
-        size_limit: Each SKILL.md's limit in words, e.g. "10,000 characters".
+        size_limit: Each SKILL.md's limit, as prose, e.g. "10,000 characters".
         edit_instructions: The library's `edit_instructions`, shown as a line of the inputs; "" shows none.
     """
     values = {
