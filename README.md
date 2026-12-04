@@ -335,7 +335,7 @@ The package ships skills for coding agents (source in [`.agents/skills/`](.agent
 | --- | --- |
 | [`strands-evals`](.agents/skills/strands-evals/SKILL.md) | Write evaluations: cases and experiments, evaluators, simulators, failure diagnosis, chaos testing, red teaming, and experiment generation. |
 | [`session-converter`](.agents/skills/session-converter/SKILL.md) | Turn past agent conversations (local harness sessions or traces) into an experiment JSON file. |
-| [`optimize`](.agents/skills/optimize/SKILL.md) | Set up, review, and run `strands-evals optimize` on a strands-harness agent (`agent.py` or `agent.ts`), then report the result. |
+| [`optimize`](.agents/skills/optimize/SKILL.md) | Set up, review, and run `strands-evals optimize` on a strands-harness agent (`agent.py` or `agent.ts`), or a Python agent built with another framework that reports its model calls to OpenTelemetry, then report the result. |
 
 The skills ship inside the `strands-agents-evals` package. Install them into your coding assistant with the [`skills` CLI](https://github.com/vercel-labs/skills), run from the environment where you installed the package:
 
