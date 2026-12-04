@@ -56,9 +56,9 @@ const FIELD_GUIDE = {
   input: ['What your task receives: the prompt or request sent to the agent.', 'Required. Text, or whatever your task accepts.', 'how-evaluation-works/#what-an-evaluation-is-made-of'],
   expected_output: ['The answer you expect. Evaluators that compare outputs read it.', 'Text. Leave it empty and an output evaluator reports not applicable.', 'evaluators/output_evaluator/'],
   expected_assertion: ['A plain-language statement of what success looks like, for a judge to check.', 'One or more sentences. Used by assertion-based evaluators such as GoalSuccessRateEvaluator.', 'evaluators/goal_success_rate_evaluator/'],
-  expected_trajectory: ['The steps you expect the agent to take, such as the tools it calls, in order.', 'A list of tool names, or recorded calls. Leave it empty and a trajectory evaluator reports not applicable.', 'evaluators/trajectory_evaluator/'],
-  expected_interactions: ['The expected exchange between agents or components, for multi-agent systems.', 'A JSON list with one entry per interaction.', 'evaluators/interactions_evaluator/'],
-  expected_environment_state: ['The state you expect the environment to be in afterwards.', 'A JSON list of named states, checked by StateEquals.', 'evaluators/deterministic_evaluators/#environment-state-evaluators'],
+  expected_trajectory: ['The steps you expect the agent to take, such as the tools it calls, in order.', 'A list of tool names, such as ["search", "calculator"], or recorded calls. Leave it empty and a trajectory evaluator reports not applicable.', 'evaluators/trajectory_evaluator/'],
+  expected_interactions: ['The expected exchange between agents or components, for multi-agent systems.', 'A JSON list with one entry per interaction, such as [{"node_name": "planner", "dependencies": [], "messages": ["..."]}].', 'evaluators/interactions_evaluator/'],
+  expected_environment_state: ['The state you expect the environment to be in afterwards.', 'A JSON list of named states, checked by StateEquals, such as [{"name": "files", "state": {"report.md": "exists"}}].', 'evaluators/deterministic_evaluators/#environment-state-evaluators'],
   metadata: ['Free-form keys that travel with the case, for filtering and grouping.', 'Any keys. A value that reads as JSON is stored as that type; quote it to keep it text. status: draft marks a case for the review pass.', 'how-to/experiment_management/#using-metadata-for-organization'],
 };
 
