@@ -343,3 +343,15 @@ async def test_an_edit_that_changes_nothing_with_a_manifest_is_a_deliberate_skip
     assert await curation.propose(first) == []
     calls = model.calls
     assert await curation.propose(first) == [] and model.calls == calls  # the redraw: no model call
+
+
+async def test_update_is_read_as_optimize_and_no_other_folder_is_read(space):
+    turns = [
+        write("update/triage/SKILL.md", skill_text("triage", "Sort by severity first.\n")),
+        write("deploy/refunds/SKILL.md", skill_text("refunds")),  # not a folder the prompt names: ignored
+        manifest(),
+        "Done.",
+    ]
+    (patch,), _ = await curate(space, turns)
+    assert set(json.loads(patch.updates["skills"])) == {"billing", "triage"}
+    assert patch.state["skills"]["applied"] == {"retire": [], "optimize": ["triage"], "create": []}

@@ -362,13 +362,13 @@ def _skill_index(skills: str, held: Mapping[str, str]) -> str:
 def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any]:
     """The agent's decisions and its manifest, read from its working folder.
 
-    `create/<name>/SKILL.md` and `optimize/<name>/SKILL.md` give name -> text. `update/` is read as `optimize/`, since
-    the prompt calls the operation `update`, and `deploy/` as `create/`, an older name for it;
-    `retire.txt` gives one name per line (as text ""). Only `SKILL.md` files are read. The manifest is its parsed
+    `create/<name>/SKILL.md` and `optimize/<name>/SKILL.md` give name -> text (`update/` is read as `optimize/`, since
+    the prompt calls the operation `update`); `retire.txt` gives one name per line (as text ""). Only `SKILL.md` files
+    are read. The manifest is its parsed
     JSON when it parses, else its text, cut at `_MANIFEST_CHARS`; None when there is none.
     """
     decisions: dict[str, dict[str, str]] = {"retire": {}, "optimize": {}, "create": {}}
-    for kind, folders in (("create", ("create", "deploy")), ("optimize", ("optimize", "update"))):
+    for kind, folders in (("create", ("create",)), ("optimize", ("optimize", "update"))):
         for folder in folders:
             base = os.path.join(work, folder)
             if not os.path.isdir(base):
