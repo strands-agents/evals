@@ -192,6 +192,7 @@ strands-evals/
 │   │
 │   ├── mappers/                              # Session providers -> Session type
 │   │   ├── session_mapper.py                 # Base interface
+│   │   ├── atif_session_mapper.py
 │   │   ├── cloudwatch_session_mapper.py
 │   │   ├── cloudwatch_parser.py
 │   │   ├── langchain_otel_session_mapper.py
