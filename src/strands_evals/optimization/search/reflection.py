@@ -1330,16 +1330,7 @@ def _guard(
     value `space.validate` refuses (over its `size_cap`, a `SKILL.md` that changes its `name`, invalid JSON) is
     dropped; a value that leaks a shown train trial (`_leak`) is dropped.
     """
-    shown = [
-        t
-        for t in request.trials
-        if t.split == "train" and t.status in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE)
-    ]
-    names = sorted({t.case_name for t in shown})
-    sources = [str(request.inputs.get(name, "")) for name in names]
-    for t in shown:
-        sources.append("" if t.output is None else str(t.output))
-        sources += _message_text(t.trajectory)
+    names, sources = _shown_sources(request)
     updates: dict[str, str] = {}
     dropped: dict[str, str] = {}
     screened: list[str] = []
@@ -1361,6 +1352,23 @@ def _guard(
             continue
         updates[key] = value
     return updates, dropped, screened
+
+
+def _shown_sources(request: ProposalRequest) -> tuple[list[str], list[str]]:
+    """What the leakage screen checks a proposed text against: the shown train trials' case names, sorted, and every
+    text the agent was shown from them (each case's input, each trial's output and every message of its conversation;
+    the evaluators' reasons are not among them). Trials that completed or failed only: the others were never shown."""
+    shown = [
+        t
+        for t in request.trials
+        if t.split == "train" and t.status in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE)
+    ]
+    names = sorted({t.case_name for t in shown})
+    sources = [str(request.inputs.get(name, "")) for name in names]
+    for t in shown:
+        sources.append("" if t.output is None else str(t.output))
+        sources += _message_text(t.trajectory)
+    return names, sources
 
 
 def _message_text(trajectory: Any) -> list[str]:

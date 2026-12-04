@@ -88,7 +88,7 @@ async def test_created_revised_and_retired_skills_become_one_new_value(space, te
     turns = [
         write("create/refunds/SKILL.md", skill_text("refunds")),
         write("create/refunds/run.sh", "echo never copied\n"),  # only SKILL.md is read back
-        write("optimize/triage/SKILL.md", revised),
+        write("update/triage/SKILL.md", revised),
         write("retire.txt", "billing\n"),
         manifest(why="refunds kept failing"),
         "Created refunds, revised triage, retired billing.",
@@ -96,7 +96,7 @@ async def test_created_revised_and_retired_skills_become_one_new_value(space, te
     (patch,), events = await curate(space, turns)
     assert json.loads(patch.updates["skills"]) == {"refunds": skill_text("refunds"), "triage": revised}
     state = patch.state["skills"]
-    assert state["applied"] == {"retire": ["billing"], "optimize": ["triage"], "create": ["refunds"]}
+    assert state["applied"] == {"retire": ["billing"], "update": ["triage"], "create": ["refunds"]}
     assert state["dropped"] == {} and state["trials"] == 2 and state["manifest"]["why"] == "refunds kept failing"
     assert patch.rationale == "Created refunds, revised triage, retired billing."
     assert patch.usage.models == ["scripted-model"] and events == []
@@ -136,7 +136,7 @@ async def test_a_bad_edit_is_dropped_and_the_others_kept(space):
     turns = [
         write("create/refunds/SKILL.md", skill_text("refunds")),
         write("create/Bad_Name/SKILL.md", skill_text("Bad_Name")),
-        write("optimize/triage/SKILL.md", skill_text("other")),  # its name must stay its folder's
+        write("update/triage/SKILL.md", skill_text("other")),  # its name must stay its folder's
         write("retire.txt", "nowhere\n"),
         manifest(),
         "Done.",
@@ -144,8 +144,8 @@ async def test_a_bad_edit_is_dropped_and_the_others_kept(space):
     (patch,), _ = await curate(space, turns)
     assert set(json.loads(patch.updates["skills"])) == {"billing", "refunds", "triage"}
     dropped = patch.state["skills"]["dropped"]
-    assert set(dropped) == {"create Bad_Name", "optimize triage", "retire nowhere"}
-    assert "lowercase" in dropped["create Bad_Name"] and "folder name" in dropped["optimize triage"]
+    assert set(dropped) == {"create Bad_Name", "update triage", "retire nowhere"}
+    assert "lowercase" in dropped["create Bad_Name"] and "folder name" in dropped["update triage"]
     assert dropped["retire nowhere"] == "the library holds no such skill"
 
 
@@ -159,7 +159,7 @@ async def test_a_skill_copying_a_shown_output_is_screened(space):
 
 
 async def test_an_edit_that_changes_nothing_proposes_nothing(space):
-    patches, _ = await curate(space, [write("optimize/triage/SKILL.md", skill_text("triage")), manifest(), "Done."])
+    patches, _ = await curate(space, [write("update/triage/SKILL.md", skill_text("triage")), manifest(), "Done."])
     assert patches == []
 
 
@@ -280,7 +280,7 @@ async def test_clean_edits_are_never_sent_back(space):
 async def test_only_the_failing_edit_is_named_and_the_good_one_kept(space):
     model = Recording(
         [
-            write("optimize/triage/SKILL.md", skill_text("triage", "Sort by severity first.\n")),
+            write("update/triage/SKILL.md", skill_text("triage", "Sort by severity first.\n")),
             write("create/Bad_Name/SKILL.md", skill_text("Bad_Name")),
             manifest(),
             "Done.",
@@ -336,7 +336,7 @@ async def test_send_backs_are_pinned_and_the_task_message_is_not(space, monkeypa
 
 
 async def test_an_edit_that_changes_nothing_with_a_manifest_is_a_deliberate_skip(space):
-    model = Recording([write("optimize/triage/SKILL.md", skill_text("triage")), manifest(), "Nothing to change."])
+    model = Recording([write("update/triage/SKILL.md", skill_text("triage")), manifest(), "Nothing to change."])
     curation = SkillCuration(model)
     curation._warned = True
     first = request(space)
@@ -345,13 +345,76 @@ async def test_an_edit_that_changes_nothing_with_a_manifest_is_a_deliberate_skip
     assert await curation.propose(first) == [] and model.calls == calls  # the redraw: no model call
 
 
-async def test_update_is_read_as_optimize_and_no_other_folder_is_read(space):
-    turns = [
-        write("update/triage/SKILL.md", skill_text("triage", "Sort by severity first.\n")),
-        write("deploy/refunds/SKILL.md", skill_text("refunds")),  # not a folder the prompt names: ignored
-        manifest(),
-        "Done.",
-    ]
-    (patch,), _ = await curate(space, turns)
-    assert set(json.loads(patch.updates["skills"])) == {"billing", "triage"}
-    assert patch.state["skills"]["applied"] == {"retire": [], "optimize": ["triage"], "create": []}
+@pytest.mark.parametrize(
+    ("path", "text", "where", "fix"),
+    [
+        ("create/refunds/README.md", "notes\n", "create/refunds", "no SKILL.md in it"),
+        (
+            "create/refunds.md",
+            "notes\n",
+            "create/refunds.md",
+            "a file; write each skill as create/<skill-name>/SKILL.md",
+        ),
+        ("update/triage/skill.md", "notes\n", "update/triage", "name the skill's file SKILL.md, in capitals"),
+        ("optimize/triage/SKILL.md", "notes\n", "optimize/", "not a folder that is read"),
+        ("retire.json", '["billing"]\n', "retire.json", "write the skills to retire in retire.txt"),
+    ],
+)
+async def test_what_isnt_read_is_sent_back_not_taken_for_a_skip(space, path, text, where, fix):
+    model = Recording([write(path, text), manifest(), "Done.", "Fixed?"])
+    patches, events = await curate(space, [], model=model)
+    assert patches == []
+    (back, _) = sent(model)  # sent back twice, then dropped
+    assert f"- {where}: {fix}" in back
+    assert [e for e, _ in events] == ["proposer_usage"]  # not a deliberate skip: a redraw would ask again
+
+
+async def test_a_misplaced_skill_fixed_on_the_send_back_is_kept(space):
+    revised = skill_text("triage", "Sort by severity first.\n")
+    model = Recording(
+        [
+            write("optimize/triage/SKILL.md", revised),
+            manifest(),
+            "Done.",
+            write("update/triage/SKILL.md", revised),
+            "Moved.",
+        ]
+    )
+    (patch,), _ = await curate(space, [], model=model)
+    assert json.loads(patch.updates["skills"])["triage"] == revised
+    assert list(patch.state["skills"]["sent_back"][0]) == ["file optimize/"]
+
+
+async def test_an_update_of_a_skill_the_library_doesnt_hold_creates_it(space):
+    (patch,), _ = await curate(space, [write("update/refunds/SKILL.md", skill_text("refunds")), manifest(), "Done."])
+    assert "refunds" in json.loads(patch.updates["skills"])
+    assert patch.state["skills"]["applied"] == {"retire": [], "update": [], "create": ["refunds"]}
+
+
+async def test_a_new_skill_named_like_a_held_one_is_an_update(space):
+    revised = skill_text("triage", "Sort by severity first.\n")
+    (patch,), _ = await curate(space, [write("create/triage/SKILL.md", revised), manifest(), "Done."])
+    assert patch.state["skills"]["applied"] == {"retire": [], "update": ["triage"], "create": []}
+
+
+async def test_a_skill_retired_and_revised_in_one_curation_is_sent_back(space):
+    revised = skill_text("triage", "Sort by severity first.\n")
+    model = Recording(
+        [write("retire.txt", "triage\n"), write("update/triage/SKILL.md", revised), manifest(), "Done.", "?"]
+    )
+    patches, _ = await curate(space, [], model=model)
+    assert patches == []
+    (back, _) = sent(model)
+    assert "- your line for it in retire.txt: retired and revised in this same curation; keep one" in back
+    assert "- update/triage/SKILL.md: retired and revised in this same curation; keep one" in back
+
+
+async def test_a_skill_stored_as_skill_md_is_shown_as_skill_md_in_capitals(tmp_path):
+    library = tmp_path / "skills"
+    (library / "billing").mkdir(parents=True)
+    (library / "billing" / "skill.md").write_text(skill_text("billing"))
+    space = Space({"skills": DynamicSkillLibrary(library)})
+    model = Recording([ToolUse("shell", {"command": "ls ../skills/billing"}), manifest(), "Done."])
+    await curate(space, [], model=model)
+    results = json.dumps([b["toolResult"] for m in model.sent[1] for b in m["content"] if "toolResult" in b])
+    assert "SKILL.md" in results and "skill.md" not in results

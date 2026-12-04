@@ -279,7 +279,7 @@ One folder per edited skill, each holding a complete SKILL.md. These names are t
 | op | write |
 |---|---|
 | `create` | `{{ output_folder }}/create/<skill-name>/SKILL.md` |
-| `update` | `{{ output_folder }}/optimize/<skill-name>/SKILL.md` — the COMPLETE file, replacing the deployed one |
+| `update` | `{{ output_folder }}/update/<skill-name>/SKILL.md` — the COMPLETE file, replacing the deployed one |
 | `retire` | the skill's name on a line of its own in `{{ output_folder }}/retire.txt` |
 | `skip` | nothing |
 
@@ -363,7 +363,7 @@ for f in glob.glob('{{ output_folder }}/findings/*.json'):
     for k in ('root_cause_label','trigger_signal','lens','trigger_match','content_covers','needed_guidance'):
         if d.get(k) in (None,''): print('missing',k,'in',f); bad=1
 print('findings ok' if not bad else 'FIX THE ABOVE')"
-for d in "{{ output_folder }}"/create/*/ "{{ output_folder }}"/optimize/*/; do
+for d in "{{ output_folder }}"/create/*/ "{{ output_folder }}"/update/*/; do
     [ -d "$d" ] || continue
     n=$(basename "${d%/}"); f="${d%/}/SKILL.md"
     grep -q "^name: *$n$" "$f" && echo "ok   $n" || echo "MISMATCH $n vs its frontmatter"
@@ -373,7 +373,7 @@ python3 -c "import json;json.load(open('{{ output_folder }}/manifest.json'));pri
 rm -f "{{ output_folder }}/_census.py" "{{ output_folder }}/_traj.py"
 ```
 
-The findings count must equal the census row count — a trace with no finding was never analyzed. Fix anything reported, then stop. If you made no edits, leave `create/`, `optimize/`, and `retire.txt` absent; `findings/` and the manifest carry the result."""
+The findings count must equal the census row count — a trace with no finding was never analyzed. Fix anything reported, then stop. If you made no edits, leave `create/`, `update/`, and `retire.txt` absent; `findings/` and the manifest carry the result."""
 
 # An edit the checks refused, sent back in the same conversation (`SkillCuration`); `{problems}` is one line per
 # edit, naming its file and why.

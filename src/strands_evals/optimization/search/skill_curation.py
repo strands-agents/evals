@@ -21,7 +21,7 @@ from strands.models.model import Model
 from strands.types.content import Message
 from strands.types.exceptions import MaxTokensReachedException
 
-from ...types.optimization import Observation, Patch, TrialStatus, Usage, Value
+from ...types.optimization import Observation, Patch, Usage, Value
 from ..declaration.files import _ignore_containing
 from ..declaration.space import ParamKind
 from ..prompt_templates.reflection.reflection_v0 import CUT_OFF
@@ -38,11 +38,11 @@ from .reflection import (
     _digest_text,
     _kill_group,
     _leak,
-    _message_text,
     _proposer_agent,
     _proposer_model,
     _proposer_model_id,
     _rewards,
+    _shown_sources,
     _write_traces,
 )
 
@@ -58,7 +58,7 @@ class SkillCuration(Proposer):
     An agent reads the parent's train conversations (a traces folder with `DIGEST.md`, as `Reflection` writes it:
     of each case only its input, no expected field or metadata) and the parent's library (a folder holding each
     skill's `SKILL.md`), then writes its decisions in its working folder: `create/<name>/SKILL.md` for a new skill,
-    `optimize/<name>/SKILL.md` for a revision (the whole file), `retire.txt` with one skill name per line, and a
+    `update/<name>/SKILL.md` for a revision (the whole file), `retire.txt` with one skill name per line, and a
     `manifest.json` saying why, which is kept in the patch's `state`. Leaving the library as it is is a decision too:
     with a manifest and no edit (or only edits that change nothing) the call proposes nothing, and the step's redraws
     on the same parent propose nothing again without asking the model (the evidence hasn't changed; after a resume,
@@ -232,8 +232,10 @@ class SkillCuration(Proposer):
             try:
                 rationale = await _send(agent, message, cut_offs, pin=False)
                 while True:
-                    decisions, manifest = _read_decisions(work)
-                    value, applied, dropped, screened = await asyncio.to_thread(_apply, request, key, held, decisions)
+                    decisions, manifest, unread = _read_decisions(work)
+                    value, applied, dropped, screened = await asyncio.to_thread(
+                        _apply, request, key, held, decisions, unread
+                    )
                     if not dropped or len(sent_back) == self.send_backs:
                         break
                     sent_back.append(dict(dropped))
@@ -307,7 +309,12 @@ def _problem_lines(dropped: Mapping[str, str]) -> str:
     lines = []
     for label, reason in dropped.items():
         kind, name = label.split(" ", 1)
-        where = "your line for it in retire.txt" if kind == "retire" else f"{kind}/{name}/{_SKILL_FILE}"
+        if kind == "retire":
+            where = "your line for it in retire.txt"
+        elif kind == "file":
+            where = name
+        else:
+            where = f"{kind}/{name}/{_SKILL_FILE}"
         lines.append(f"- {where}: {reason}")
     return "\n".join(lines)
 
@@ -317,7 +324,8 @@ def _write_evidence(
 ) -> int:
     """Write the parent's train trials (one file each, plus `DIGEST.md`) into `traces`, and the parent's library into
     `skills`: the declared directory with the parent's value applied, its skills' other files (references, scripts)
-    included, as a candidate's copy holds it. The number of trials written, 0 when there is nothing to learn from.
+    included, as a candidate's copy holds it, each skill's file named `SKILL.md` as the prompt reads it. The number
+    of trials written, 0 when there is nothing to learn from.
 
     Train data only: each trace holds the case's input from `request.inputs`, never its expected output or metadata.
     """
@@ -332,6 +340,10 @@ def _write_evidence(
     target = Path(skills)
     shutil.copytree(library.path, target, symlinks=True, dirs_exist_ok=True, ignore=_ignore_containing((target,)))
     library.write(str(request.parent.values[key]), target)
+    for child in target.iterdir():  # the prompt reads <name>/SKILL.md; a skill stored as skill.md is shown as SKILL.md
+        names = set(os.listdir(child)) if child.is_dir() and not child.is_symlink() else set()
+        if "skill.md" in names and _SKILL_FILE not in names:
+            os.rename(child / "skill.md", child / _SKILL_FILE)
     return len(rewards)
 
 
@@ -359,25 +371,45 @@ def _skill_index(skills: str, held: Mapping[str, str]) -> str:
     return "\n\n".join(blocks)
 
 
-def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any]:
-    """The agent's decisions and its manifest, read from its working folder.
+def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str, str]]:
+    """The agent's decisions, its manifest, and what it wrote that isn't a decision the prompt describes.
 
-    `create/<name>/SKILL.md` and `optimize/<name>/SKILL.md` give name -> text (`update/` is read as `optimize/`, since
-    the prompt calls the operation `update`); `retire.txt` gives one name per line (as text ""). Only `SKILL.md` files
-    are read. The manifest is its parsed
-    JSON when it parses, else its text, cut at `_MANIFEST_CHARS`; None when there is none.
+    Decisions: `create/<name>/SKILL.md` and `update/<name>/SKILL.md` give name -> text, and `retire.txt` one name per
+    line (as text ""). The manifest is its parsed JSON when it parses, else its text, cut at `_MANIFEST_CHARS`; None
+    when there is none. What isn't read, `file <path relative to work>` -> how to fix it, so it can be sent back:
+    a file in `create/` or `update/` where a skill's folder belongs, a skill's folder with no `SKILL.md` (or with a
+    `skill.md`), a folder other than `create/`, `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a
+    skill written at the top), and a `retire.*` other than `retire.txt`.
     """
-    decisions: dict[str, dict[str, str]] = {"retire": {}, "optimize": {}, "create": {}}
-    for kind, folders in (("create", ("create",)), ("optimize", ("optimize", "update"))):
-        for folder in folders:
-            base = os.path.join(work, folder)
-            if not os.path.isdir(base):
+    decisions: dict[str, dict[str, str]] = {"retire": {}, "update": {}, "create": {}}
+    unread: dict[str, str] = {}
+    for kind in ("create", "update"):
+        base = os.path.join(work, kind)
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            folder = os.path.join(base, name)
+            if not os.path.isdir(folder):
+                unread[f"file {kind}/{name}"] = f"a file; write each skill as {kind}/<skill-name>/{_SKILL_FILE}"
                 continue
-            for name in sorted(os.listdir(base)):
-                file = os.path.join(base, name, _SKILL_FILE)
-                if os.path.isfile(file):
-                    with open(file, encoding="utf-8", errors="replace") as f:
-                        decisions[kind].setdefault(name, f.read())
+            files = set(os.listdir(folder))
+            if _SKILL_FILE in files:
+                with open(os.path.join(folder, _SKILL_FILE), encoding="utf-8", errors="replace") as f:
+                    decisions[kind][name] = f.read()
+            elif any(f.lower() == _SKILL_FILE.lower() for f in files):
+                unread[f"file {kind}/{name}"] = f"name the skill's file {_SKILL_FILE}, in capitals"
+            else:
+                unread[f"file {kind}/{name}"] = f"no {_SKILL_FILE} in it"
+    for name in sorted(os.listdir(work)):
+        path = os.path.join(work, name)
+        if os.path.isdir(path) and name not in ("create", "update", "findings"):
+            inside = [os.path.join(path, _SKILL_FILE), *(os.path.join(path, c, _SKILL_FILE) for c in os.listdir(path))]
+            if any(os.path.isfile(f) for f in inside):
+                unread[f"file {name}/"] = (
+                    "not a folder that is read: write new skills in create/, revised ones in update/"
+                )
+        elif name.startswith("retire") and name != "retire.txt":
+            unread[f"file {name}"] = "write the skills to retire in retire.txt, one name per line"
     retire = os.path.join(work, "retire.txt")
     if os.path.isfile(retire):
         with open(retire, encoding="utf-8", errors="replace") as f:
@@ -391,38 +423,45 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any]:
             manifest = json.loads(text) if len(text) <= _MANIFEST_CHARS else text[:_MANIFEST_CHARS]
         except ValueError:
             manifest = text[:_MANIFEST_CHARS]
-    return decisions, manifest
+    return decisions, manifest, unread
 
 
 def _apply(
-    request: ProposalRequest, key: str, held: Mapping[str, str], decisions: Mapping[str, Mapping[str, str]]
+    request: ProposalRequest,
+    key: str,
+    held: Mapping[str, str],
+    decisions: Mapping[str, Mapping[str, str]],
+    unread: Mapping[str, str],
 ) -> tuple[Value | None, dict[str, list[str]], dict[str, str], list[str]]:
     """The new value of `key` (None when nothing changes), the edits applied and those dropped with why, and the
     leakage screen's reasons (for the caller to log as `screened`; this runs in a worker thread).
 
-    Edits are applied one by one, retirements first, then revisions, then new skills, each checked against the value
-    so far with `space.validate` (frontmatter, name, `size_cap`) and the leakage screen; one that fails is dropped
-    and the others kept. A retirement of a skill the library doesn't hold is dropped; a new skill that names one it
-    holds is a revision.
+    What `_read_decisions` couldn't read is dropped first, as is every edit of a skill the curation both retires and
+    revises, or both creates and updates. The rest are applied one by one, retirements first, then updates, then new
+    skills, each checked against the value so far with `space.validate` (frontmatter, name, `size_cap`) and the
+    leakage screen; one that fails is dropped and the others kept. A retirement of a skill the library doesn't hold
+    is dropped; an update of one it doesn't hold is a new skill, and a new skill named like one it holds is an update
+    (`applied` records what happened).
     """
-    shown = [
-        t
-        for t in request.trials
-        if t.split == "train" and t.status in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE)
-    ]
-    names = sorted({t.case_name for t in shown})
-    sources = [str(request.inputs.get(name, "")) for name in names]
-    for t in shown:
-        sources.append("" if t.output is None else str(t.output))
-        sources += _message_text(t.trajectory)
+    names, sources = _shown_sources(request)
     current = dict(held)
-    applied: dict[str, list[str]] = {"retire": [], "optimize": [], "create": []}
-    dropped: dict[str, str] = {}
+    applied: dict[str, list[str]] = {"retire": [], "update": [], "create": []}
+    dropped: dict[str, str] = dict(unread)
     screened: list[str] = []
     parent = dict(request.parent.values)
-    for kind in ("retire", "optimize", "create"):
+    retire, update, create = (set(decisions.get(k, {})) for k in ("retire", "update", "create"))
+    for name in sorted(retire & (update | create)):
+        for kind in ("retire", "update", "create"):
+            if name in decisions.get(kind, {}):
+                dropped[f"{kind} {name}"] = "retired and revised in this same curation; keep one"
+    for name in sorted((update & create) - retire):
+        for kind in ("update", "create"):
+            dropped[f"{kind} {name}"] = "both created and updated in this curation; keep one"
+    for kind in ("retire", "update", "create"):
         for name, text in decisions.get(kind, {}).items():
             label = f"{kind} {name}"
+            if label in dropped:
+                continue
             if kind == "retire":
                 if name not in current:
                     dropped[label] = "the library holds no such skill"
@@ -443,8 +482,8 @@ def _apply(
             except ValueError as error:
                 dropped[label] = str(error)
                 continue
+            applied["retire" if kind == "retire" else "update" if name in current else "create"].append(name)
             current = trial
-            applied[kind].append(name)
     if current == dict(held):
         return None, applied, dropped, screened
     return json.dumps(current, sort_keys=True, separators=(",", ":"), ensure_ascii=False), applied, dropped, screened
