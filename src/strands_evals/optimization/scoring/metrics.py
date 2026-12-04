@@ -32,20 +32,14 @@ class Derived:
     m.get("cache_write_tokens", 0), range=(0, None))`; a cost in dollars weights each token kind by its price
     the same way.
 
-    `fn` reads a run's values by metric name: each evaluator's score (by `get_name()`) and each usage
-    metric, not other derived metrics. A value the run doesn't have (an evaluator that found nothing to
-    judge or raised, a score taken out as out of range, a cache count the provider never reported) raises
-    `KeyError` and is not `in` it, so `m.get(name, default)` gives the default; use that only where a default
-    is right, such as a cache count. When `fn` reads a value the run doesn't have, or raises an
-    `ArithmeticError` (e.g. a division by zero; a `math` domain error is a `ValueError` and propagates), the
-    run has no value of the metric and the reason is kept in `CandidateScores.unavailable`; the case's mean
-    comes from its other runs, and a case with no value on any run makes the candidate ineligible. On an
-    `agent_failure` run `fn` reads the evaluator scores `agent_failure_score` gives them; if it still can't
-    give a value, the run takes the metric's worst end for its goals under `agent_failure_score="worst"`, as
-    an evaluator's would (none when that end is unbounded), and no value otherwise. Reading or testing (`in`)
-    a name that is not an evaluator or usage metric raises `ValueError`, returning anything but a number
-    raises `TypeError`, and any other exception from `fn` propagates; each stops the run. `fn` should be a
-    pure function of its input: on resume, it computes the metric again from the saved trials.
+    `fn` reads one run's values by name: each evaluator's score (by `get_name()`) and each usage metric, not
+    other derived metrics. A value the run lacks raises `KeyError`, so `m.get(name, default)` works where a
+    default is right (a cache count); that, or an `ArithmeticError`, leaves the run without a value, with the
+    reason in `CandidateScores.unavailable`. On an `agent_failure` run `fn` reads the scores
+    `agent_failure_score` gives; if it still can't give a value, the run takes the metric's worst end under
+    `"worst"` (none when unbounded). A name that isn't an evaluator or usage metric raises `ValueError`, a
+    non-number return raises `TypeError`, and any other exception propagates; each stops the run. Keep `fn`
+    pure: resume computes it again from the saved trials.
 
     Attributes:
         name: The metric's name, unique among the run's evaluators, usage metrics, and derived metrics.

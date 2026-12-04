@@ -977,8 +977,7 @@ def _oriented(term: _Term, value: float) -> float:
 
 
 def _metric_name(target: MetricTarget) -> str:
-    """A metric name from a name, an evaluator instance (`get_name()`), an evaluator class (`get_type_name()`), or a
-    `Derived` metric (its `name`)."""
+    """A metric name from a name, an evaluator (`get_name()`), its class (`get_type_name()`), or a `Derived`."""
     if isinstance(target, str):
         return target
     if isinstance(target, Derived):
