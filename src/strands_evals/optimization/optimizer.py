@@ -543,7 +543,7 @@ class Optimizer:
                 "give the loop a larger one, e.g. "
                 f"loop.set_default_executor(ThreadPoolExecutor({_executor_threads(self._max_workers)}))",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=1,  # here: `run_async` is a coroutine, so the frame above it is the event loop's
             )
         try:
             await self._start()
