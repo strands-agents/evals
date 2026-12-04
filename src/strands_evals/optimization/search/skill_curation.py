@@ -26,7 +26,7 @@ from ...types.optimization import Observation, Patch, TrialStatus, Usage, Value
 from ..declaration.files import _ignore_containing
 from ..declaration.space import ParamKind
 from ..prompt_templates.reflection.reflection_v0 import CUT_OFF
-from ..prompt_templates.skill_curation.skill_curation_v0 import SYSTEM_PROMPT, task_message
+from ..prompt_templates.skill_curation.skill_curation_v0 import SEND_BACK, SYSTEM_PROMPT, task_message
 from .proposer import ProposalRequest, Proposer
 from .reflection import (
     _CUT_OFF_RETRIES,
@@ -66,7 +66,8 @@ class SkillCuration(Proposer):
     with a manifest and no edit the call proposes nothing. Only `SKILL.md` files are read back; any other file the
     agent writes in a skill's folder is left out, so a revised skill keeps its other files and a new one holds only
     its `SKILL.md`. Each edit is checked on its own (the skill's frontmatter, its name, its `size_cap`, and the
-    leakage screen `Reflection` uses), and one that fails is dropped with its reason while the others are kept.
+    leakage screen `Reflection` uses). Edits that fail are sent back in the same conversation, naming each file and
+    why, up to `send_backs` times; one still failing is dropped with its reason while the others are kept.
 
     The agent's tool is the shell `Reflection` uses, confined by the same path check to its own folders, with the same
     environment rules (`PATH`, the locale variables, and `shell_env`); it is not a sandbox. Its prompts are in
@@ -83,6 +84,7 @@ class SkillCuration(Proposer):
         model: Model | str | None = None,
         *,
         success_threshold: float | None = 0.5,
+        send_backs: int = 2,
         shell_env: Mapping[str, str] | None = None,
     ):
         """Configure the curator agent.
@@ -91,12 +93,15 @@ class SkillCuration(Proposer):
             model: The curator's model; None means Claude Sonnet 5.5 on Bedrock
                 (`global.anthropic.claude-sonnet-5-5`) at temperature 1.0, as `Reflection`'s.
             success_threshold: Reward a trial needs to count as a success in `DIGEST.md`; None splits by rank.
+            send_backs: How many times edits that fail a check are sent back, in the same conversation, to be
+                fixed; 0 drops them at once.
             shell_env: Variables added to the shell's environment, as `Reflection(shell_env=...)`.
 
         Raises:
             TypeError: `model` is not a `Model`, a model id, or None, `success_threshold` is not a number or
-                None, or `shell_env` is not a mapping of strings to strings.
-            ValueError: `success_threshold` is outside [0, 1], or `shell_env` can't be passed (see `Reflection`).
+                None, `send_backs` is not an integer, or `shell_env` is not a mapping of strings to strings.
+            ValueError: `success_threshold` is outside [0, 1], `send_backs` is below 0, or `shell_env` can't be
+                passed (see `Reflection`).
         """
         if model is not None and not isinstance(model, (Model, str)):
             raise TypeError(f"SkillCuration(model=...) takes a Model, a model id, or None, not {model!r}")
@@ -107,8 +112,13 @@ class SkillCuration(Proposer):
                 )
             if not math.isfinite(success_threshold) or not 0 <= success_threshold <= 1:
                 raise ValueError(f"SkillCuration(success_threshold=...) must be in [0, 1], not {success_threshold!r}")
+        if not isinstance(send_backs, int) or isinstance(send_backs, bool):
+            raise TypeError(f"SkillCuration(send_backs=...) must be an integer, not {send_backs!r}")
+        if send_backs < 0:
+            raise ValueError(f"SkillCuration(send_backs=...) must be 0 or more, not {send_backs!r}")
         self.model = model
         self.success_threshold = success_threshold
+        self.send_backs = send_backs
         self.refused: list[dict[str, Any]] = []
         self._shell_env = _checked_shell_env("SkillCuration", shell_env)
         self._warned = False
@@ -229,16 +239,23 @@ class SkillCuration(Proposer):
             )
             agent.add_hook(_cap_tool_output, AfterToolCallEvent)
             started = time.monotonic()
+            cut_offs = [0]
+            sent_back: list[dict[str, str]] = []
             try:
-                rationale = await _converse(agent, message)
+                rationale = await _send(agent, message, cut_offs)
+                while True:
+                    decisions, manifest = _read_decisions(work)
+                    value, applied, dropped, screened = await asyncio.to_thread(_apply, request, key, held, decisions)
+                    if not dropped or len(sent_back) == self.send_backs:
+                        break
+                    sent_back.append(dict(dropped))
+                    await _send(agent, SEND_BACK.format(problems=_problem_lines(dropped)), cut_offs)
             except Exception:  # a cancellation (not an `Exception`) propagates with no event
                 self.refused.extend(refused)
                 request.log("proposer_usage", usage=_agent_usage(agent, time.monotonic() - started, self._model_id()))
                 raise
             usage = _agent_usage(agent, time.monotonic() - started, self._model_id())
             self.refused.extend(refused)
-            decisions, manifest = _read_decisions(work)
-            value, applied, dropped, screened = await asyncio.to_thread(_apply, request, key, held, decisions)
             for reason in screened:
                 request.log("screened", key=key, reason=reason)
         if value is None and not any(decisions.values()) and manifest is None:
@@ -252,6 +269,7 @@ class SkillCuration(Proposer):
             "trials": trials,
             "applied": applied,
             "dropped": dropped,
+            "sent_back": sent_back,
             "refused": refused[:10],
             "manifest": manifest,
         }
@@ -264,30 +282,40 @@ class SkillCuration(Proposer):
         """Nothing to keep: each call reads the parent's conversations and library afresh."""
 
     def config(self) -> dict[str, Any]:
-        """Model id and `success_threshold`. `shell_env` is left out (its values may be secrets)."""
-        return {"model": self._model_id(), "success_threshold": self.success_threshold}
+        """Model id, `success_threshold`, and `send_backs`. `shell_env` is left out (its values may be secrets)."""
+        return {"model": self._model_id(), "success_threshold": self.success_threshold, "send_backs": self.send_backs}
 
 
-async def _converse(agent: Agent, message: str) -> str:
-    """Send the task message; a reply cut at the output limit is sent back with `CUT_OFF`, up to `_CUT_OFF_RETRIES`
-    times. Returns the final reply's text, capped at `_RATIONALE_CHARS` (`_FALLBACK_RATIONALE` when it has none).
+async def _send(agent: Agent, text: str, cut_offs: list[int]) -> str:
+    """Send `text` in the agent's conversation; a reply cut at the output limit is sent back with `CUT_OFF`, up to
+    `_CUT_OFF_RETRIES` times over the whole conversation (`cut_offs[0]` counts them). Returns the final reply's text,
+    capped at `_RATIONALE_CHARS` (`_FALLBACK_RATIONALE` when it has none).
 
     Raises:
         MaxTokensReachedException: A reply was cut after `_CUT_OFF_RETRIES` send-backs.
     """
-    text, cut_offs = message, 0
     while True:
         try:
             result = await agent.invoke_async(text)
             return (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
         except MaxTokensReachedException as error:
-            if cut_offs == _CUT_OFF_RETRIES:
+            if cut_offs[0] == _CUT_OFF_RETRIES:
                 raise MaxTokensReachedException(
-                    f"the agent's reply was cut at the model's output limit {cut_offs + 1} times in one conversation; "
-                    "give SkillCuration a Model built with a higher max_tokens"
+                    f"the agent's reply was cut at the model's output limit {cut_offs[0] + 1} times in one "
+                    "conversation; give SkillCuration a Model built with a higher max_tokens"
                 ) from error
-            cut_offs += 1
+            cut_offs[0] += 1
             text = CUT_OFF
+
+
+def _problem_lines(dropped: Mapping[str, str]) -> str:
+    """One line per refused edit for `SEND_BACK`: the file to fix, and why it was refused."""
+    lines = []
+    for label, reason in dropped.items():
+        kind, name = label.split(" ", 1)
+        where = "your line for it in retire.txt" if kind == "retire" else f"{kind}/{name}/{_SKILL_FILE}"
+        lines.append(f"- {where}: {reason}")
+    return "\n".join(lines)
 
 
 def _write_evidence(

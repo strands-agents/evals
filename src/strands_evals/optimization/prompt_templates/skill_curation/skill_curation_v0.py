@@ -315,14 +315,14 @@ description: "Use when <trigger condition, in the traces' own words> — at the 
 ## Common Mistakes to Avoid
 | Agent might think... | But actually... | Instead... |
 |---|---|---|
-| <the false belief, quoted from a `failure`> | <what the trace shows> | <the correct action> |
+| <the false belief, paraphrased in a few words from a `failure`> | <what the trace shows> | <the correct action> |
 
 ## Domain Knowledge
 <`domain_facts_verifiable` stated as fact; `domain_facts_inferred` as "prefer X" /
  "in observed cases X" and marked [inferred]. Never invent a policy or tool behaviour.>
 ```
 
-`Overview`, `When to Use` and `Workflow` are always present. Drop `Decision Heuristics`, `Common Mistakes` or `Domain Knowledge` only when the cluster gave you no evidence for them — an empty heading invites the next run to fill it with speculation.
+A skill must hold for any case: never name a case, an order, or any other id from the traces, and copy no more than a short phrase from a trace; say what the situation is instead. `Overview`, `When to Use` and `Workflow` are always present. Drop `Decision Heuristics`, `Common Mistakes` or `Domain Knowledge` only when the cluster gave you no evidence for them — an empty heading invites the next run to fill it with speculation.
 
 **Write the body out in full.** A skill that fits in 30 lines has almost certainly dropped the workflow detail that makes it usable: on this benchmark family the skills that measurably worked run **60-150 lines** each, carrying the full ordered procedure plus the mistakes table. Terseness is not a virtue here — every line must be concrete and trace-backed, and there are usually many such lines. Compress only when a body exceeds ~300 lines.
 
@@ -374,6 +374,13 @@ rm -f "{{ output_folder }}/_census.py" "{{ output_folder }}/_traj.py"
 ```
 
 The findings count must equal the census row count — a trace with no finding was never analyzed. Fix anything reported, then stop. If you made no edits, leave `create/`, `optimize/`, and `retire.txt` absent; `findings/` and the manifest carry the result."""
+
+# An edit the checks refused, sent back in the same conversation (`SkillCuration`); `{problems}` is one line per
+# edit, naming its file and why.
+SEND_BACK = (
+    "Some of your edits can't be used as written. Fix each one below in place, in your output folder, keeping the rest "
+    "of your work as it is, then stop:\n{problems}"
+)
 
 _PLACEHOLDER = re.compile(r"\{\{ (\w+) \}\}")
 

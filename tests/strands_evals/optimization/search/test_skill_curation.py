@@ -74,8 +74,8 @@ def manifest(**fields):
     return write("manifest.json", json.dumps({"clusters": [], "edits": [], **fields}) + "\n")
 
 
-async def curate(space, turns, *, model=None):
-    curation = SkillCuration(model or ScriptedModel(turns))
+async def curate(space, turns, *, model=None, **kwargs):
+    curation = SkillCuration(model or ScriptedModel(turns), **kwargs)
     curation._warned = True
     events = []
     patches = await curation.propose(request(space, events=events))
@@ -174,7 +174,15 @@ def test_settings_are_checked_and_config_holds_the_model_and_threshold():
         SkillCuration(success_threshold=2)
     with pytest.raises(TypeError, match="SkillCuration\\(shell_env"):
         SkillCuration(shell_env={"A": 1})
-    assert SkillCuration().config() == {"model": "global.anthropic.claude-sonnet-5-5", "success_threshold": 0.5}
+    with pytest.raises(TypeError, match="send_backs"):
+        SkillCuration(send_backs=1.5)
+    with pytest.raises(ValueError, match="send_backs"):
+        SkillCuration(send_backs=-1)
+    assert SkillCuration().config() == {
+        "model": "global.anthropic.claude-sonnet-5-5",
+        "success_threshold": 0.5,
+        "send_backs": 2,
+    }
 
 
 async def test_the_first_proposal_warns_that_the_shell_is_not_a_sandbox(space):
@@ -207,3 +215,78 @@ async def test_an_explicit_size_cap_is_the_limit_the_curator_is_told(tmp_path):
     model = Recording([manifest(), "Done."])
     await curate(space, [], model=model)
     assert "holds at most 3,000 characters;" in model.sent[0][0]["content"][0]["text"]
+
+
+COPIED = skill_text("refunds", "Say: I could not find the order you asked about, sorry.\n")
+FIXED = skill_text("refunds", "Say the order was not found, and ask for its number.\n")
+
+
+def sent(model):
+    """The user messages the agent was sent after the task message: the send-backs."""
+    texts = [m["content"][0].get("text", "") for m in model.sent[-1] if m["role"] == "user" and m["content"]]
+    return [t for t in texts if t.startswith("Some of your edits")]
+
+
+async def test_a_screened_edit_is_sent_back_and_its_fix_kept(space):
+    model = Recording(
+        [
+            write("create/refunds/SKILL.md", COPIED),
+            manifest(),
+            "Done.",
+            write("create/refunds/SKILL.md", FIXED),
+            "Fixed.",
+        ]
+    )
+    (patch,), events = await curate(space, [], model=model)
+    assert json.loads(patch.updates["skills"])["refunds"] == FIXED
+    state = patch.state["skills"]
+    assert state["dropped"] == {} and len(state["sent_back"]) == 1
+    assert "verbatim" in state["sent_back"][0]["create refunds"]
+    (message,) = sent(model)
+    assert "- create/refunds/SKILL.md: copies 40 characters from a shown trial verbatim" in message
+    assert patch.rationale == "Done." and [e for e, _ in events] == []  # nothing screened in the end
+
+
+async def test_a_case_name_is_sent_back_too(space):
+    named = skill_text("refunds", "As in order-123, ask for the order number.\n")
+    model = Recording(
+        [write("create/refunds/SKILL.md", named), manifest(), "Done.", write("create/refunds/SKILL.md", FIXED), "Ok."]
+    )
+    (patch,), _ = await curate(space, [], model=model)
+    assert json.loads(patch.updates["skills"])["refunds"] == FIXED
+    assert "adds the name of a shown case, 'order-123'" in patch.state["skills"]["sent_back"][0]["create refunds"]
+
+
+async def test_an_edit_still_failing_after_the_send_backs_is_dropped(space):
+    model = Recording([write("create/refunds/SKILL.md", COPIED), manifest(), "Done.", "I kept it."])
+    patches, events = await curate(space, [], model=model)
+    assert patches == [] and len(sent(model)) == 2
+    assert [e for e, _ in events] == ["screened", "proposer_usage"]  # screened once, when finally dropped
+
+
+async def test_send_backs_0_drops_at_once(space):
+    model = Recording([write("create/refunds/SKILL.md", COPIED), manifest(), "Done."])
+    patches, _ = await curate(space, [], model=model, send_backs=0)
+    assert patches == [] and sent(model) == [] and model.calls == 3
+
+
+async def test_clean_edits_are_never_sent_back(space):
+    model = Recording([write("create/refunds/SKILL.md", FIXED), manifest(), "Done."])
+    (patch,), _ = await curate(space, [], model=model)
+    assert model.calls == 3 and patch.state["skills"]["sent_back"] == []
+
+
+async def test_only_the_failing_edit_is_named_and_the_good_one_kept(space):
+    model = Recording(
+        [
+            write("optimize/triage/SKILL.md", skill_text("triage", "Sort by severity first.\n")),
+            write("create/Bad_Name/SKILL.md", skill_text("Bad_Name")),
+            manifest(),
+            "Done.",
+            "Still done.",
+        ]
+    )
+    (patch,), _ = await curate(space, [], model=model)
+    assert set(json.loads(patch.updates["skills"])) == {"billing", "triage"}
+    assert all(set(r) == {"create Bad_Name"} for r in patch.state["skills"]["sent_back"])
+    assert all("create/Bad_Name/SKILL.md" in m and "triage" not in m for m in sent(model))
