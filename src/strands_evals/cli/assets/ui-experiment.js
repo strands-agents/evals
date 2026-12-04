@@ -203,7 +203,7 @@ const FIELDS = [
     hint: 'A natural-language claim a judge can check.' },
   { k: 'expected_trajectory', l: 'Expected trajectory', t: 'steps' },
   { k: 'expected_interactions', l: 'Expected interactions', t: 'json' },
-  { k: 'expected_environment_state', l: 'Expected env state', t: 'json' },
+  { k: 'expected_environment_state', l: 'Expected environment state', t: 'json' },
   { k: 'metadata', l: 'Metadata', t: 'meta',
     hint: 'Free-form keys that travel with the case: status, synthetic, source ids, grouping tags.' },
 ];

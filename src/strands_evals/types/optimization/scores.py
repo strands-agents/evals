@@ -39,8 +39,9 @@ class CandidateScores(BaseModel):
     infrastructure and evaluator failures are missing until a re-run succeeds.
 
     Attributes:
-        objective_by_case: Case name -> mean of that case's measured per-run objectives. For Reflection's
-            per-case scores and the test report, never for ranking.
+        objective_by_case: Case name -> mean of that case's measured per-run objectives; left out when a crashed
+            run counts toward its metrics but has no objective. For Reflection's per-case scores and the test
+            report, never for ranking.
         metrics_by_case: Case name -> metric name -> that case's mean, for every metric with a value on that
             case (each evaluator, usage, and `Derived` metric), so `measured_metrics()` can report tokens and
             seconds next to the scores. Usage means cover completed and `agent_failure` runs, so a crash's cost

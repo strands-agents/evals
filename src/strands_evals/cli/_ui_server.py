@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Any, TypeGuard
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from pydantic import ValidationError
+
 from ..case import Case
 from ._ui_discovery import (
     DEFAULT_DEPTH,
@@ -184,6 +186,38 @@ def finite(value: Any, depth: int | None = None) -> Any:
     return out[0]
 
 
+# Each case field's label in the editor.
+CASE_LABELS = {
+    "name": "Name",
+    "input": "Input",
+    "expected_output": "Expected output",
+    "expected_assertion": "Expected assertion",
+    "expected_trajectory": "Expected trajectory",
+    "expected_interactions": "Expected interactions",
+    "expected_environment_state": "Expected environment state",
+    "metadata": "Metadata",
+}
+PROBLEMS = {
+    "missing": "is required",
+    "list_type": "must be a list",
+    "dict_type": "must be an object",
+    "model_type": "must be an object",
+    "string_type": "must be text",
+}
+
+
+def case_problem(name: str, error: ValidationError) -> str:
+    """`error` as the case editor names things: its field labels, and list items counted from 1."""
+    lines = []
+    for item in error.errors():
+        field, *inner = item["loc"]
+        where = CASE_LABELS.get(str(field), str(field)) + "".join(
+            f" item {part + 1}" if isinstance(part, int) else f" field '{part}'" for part in inner
+        )
+        lines.append(f"{where} {PROBLEMS.get(item['type'], item['msg'][0].lower() + item['msg'][1:])}.")
+    return f"case {name!r} was not saved: " + " ".join(lines)
+
+
 def validate_experiment_payload(payload: Any) -> dict:
     """Check an experiment document well enough to refuse to write a broken one.
 
@@ -200,11 +234,11 @@ def validate_experiment_payload(payload: Any) -> dict:
     for index, case in enumerate(payload["cases"]):
         if not isinstance(case, dict):
             raise ValueError(f"case {index} is not a JSON object")
+        name = case.get("name", f"index {index}")
         try:
             Case.model_validate(case)
-        except Exception as exc:  # pydantic ValidationError and anything it wraps
-            name = case.get("name", f"index {index}")
-            raise ValueError(f"case {name!r} is not valid: {exc}") from exc
+        except ValidationError as exc:
+            raise ValueError(case_problem(name, exc)) from exc
 
     for index, evaluator in enumerate(payload["evaluators"]):
         if not isinstance(evaluator, dict) or "evaluator_type" not in evaluator:
