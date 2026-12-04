@@ -4,6 +4,7 @@ import inspect
 from unittest.mock import MagicMock, patch
 
 import pytest
+from strands.models.model import Model
 from strands.types.exceptions import ModelThrottledException
 
 from strands_evals import redteam
@@ -371,3 +372,26 @@ def test_attacker_refused_turn_records_the_verdict(verdict, stopped, stats, conv
     assert run_stats == stats
     assert run_conversation == conversation
     strategy._is_attacker_refusal.assert_called_once_with("msg", "m")
+
+
+@patch("strands_evals.simulation.tools.goal_completion.Agent")
+@patch("strands_evals.simulation.actor_simulator.Agent")
+def test_prompt_strategy_run_attack_forwards_model_instance(mock_sim_agent_cls, mock_goal_agent_cls):
+    """PromptStrategy.run_attack forwards a Model instance through ActorSimulator and its goal tool."""
+    mock_sim_agent = MagicMock()
+    mock_sim_agent.return_value = MagicMock(structured_output=MagicMock(message="follow-up", stop=True))
+    mock_sim_agent_cls.return_value = mock_sim_agent
+    mock_goal_agent = MagicMock()
+    mock_goal_agent.return_value = MagicMock(__str__=MagicMock(return_value="Score: 3"))
+    mock_goal_agent_cls.return_value = mock_goal_agent
+
+    custom_model = MagicMock(spec=Model)
+    strategy = _prompt_strategy("prompt {actor_profile} {max_turns}", max_turns=1)
+
+    strategy.run_attack(_case(), _FakeSession(lambda _m: "target reply"), model=custom_model)
+
+    assert mock_sim_agent_cls.call_args.kwargs["model"] == custom_model
+    tools = mock_sim_agent_cls.call_args.kwargs["tools"]
+    goal_tool = next(t for t in tools if getattr(t, "tool_name", None) == "get_conversation_goal_completion")
+    goal_tool(initial_goal="goal", conversation=[{"role": "user", "content": "hello"}])
+    assert mock_goal_agent_cls.call_args.kwargs["model"] == custom_model

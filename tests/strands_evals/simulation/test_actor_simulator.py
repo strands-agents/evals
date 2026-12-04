@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import BaseModel, ValidationError
 from strands.agent.agent_result import AgentResult
+from strands.models.model import Model
 
 from strands_evals import Case
 from strands_evals.simulation import ActorSimulator
@@ -144,6 +145,36 @@ def test_generate_profile_from_case(mock_agent_class, sample_case):
     assert mock_agent.called
     call_args = mock_agent.call_args
     assert call_args[1]["structured_output_model"] == ActorProfile
+
+
+@pytest.mark.parametrize("custom_model", ["custom-model-id", MagicMock(spec=Model)], ids=["str", "instance"])
+@patch("strands_evals.simulation.tools.goal_completion.Agent")
+@patch("strands_evals.simulation.actor_simulator.Agent")
+def test_actor_simulator_forwards_custom_model_across_agents_and_tools(
+    mock_agent_cls, mock_goal_cls, sample_case, sample_actor_profile, custom_model
+):
+    """Custom str or Model instance is forwarded to profile generation, simulator agent, and goal tool."""
+    mock_profile_agent = MagicMock(return_value=MagicMock(structured_output=sample_actor_profile))
+    mock_agent_cls.side_effect = [mock_profile_agent, MagicMock()]
+    sim = ActorSimulator.from_case_for_user_simulator(case=sample_case, model=custom_model)
+    assert sim.model_id == custom_model and [c.kwargs["model"] for c in mock_agent_cls.call_args_list] == [
+        custom_model,
+        custom_model,
+    ]
+
+    mock_agent_cls.reset_mock(side_effect=True)
+    case_with_profile = Case(input="Trip", metadata={"actor_profile": sample_actor_profile.model_dump()})
+    sim2 = ActorSimulator.from_case_for_user_simulator(case=case_with_profile, model=custom_model)
+    assert sim2.model_id == custom_model and mock_agent_cls.call_args.kwargs["model"] == custom_model
+
+    mock_goal_cls.return_value = MagicMock(return_value=MagicMock(__str__=MagicMock(return_value="Score: 3")))
+    goal_tool = next(
+        t
+        for t in mock_agent_cls.call_args.kwargs["tools"]
+        if getattr(t, "tool_name", None) == "get_conversation_goal_completion"
+    )
+    goal_tool(initial_goal="Book flight", conversation=[{"role": "user", "content": "Hello"}])
+    assert mock_goal_cls.call_args.kwargs["model"] == custom_model
 
 
 def test_act_generates_response(sample_actor_profile):
