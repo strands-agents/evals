@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import logging
 
 from strands import Agent, tool
+from strands.models.model import Model
+from strands.tools.decorator import DecoratedFunctionTool
 from typing_extensions import Any
 
 from strands_evals.simulation.prompt_templates.goal_completion import GOAL_COMPLETION_PROMPT
@@ -8,34 +12,51 @@ from strands_evals.simulation.prompt_templates.goal_completion import GOAL_COMPL
 logger = logging.getLogger(__name__)
 
 
-@tool
-def get_conversation_goal_completion(initial_goal: str, conversation: list[dict[str, str]]) -> str:
-    """
-    Evaluate conversation goal completion using a 3-point assessment scale.
-
-    Analyzes the conversation against the actor's initial goal and provides a score
-    with justification.
+def _create_goal_completion_tool(
+    model: Model | str | None = None,
+) -> DecoratedFunctionTool[[str, list[dict[str, str]]], str]:
+    """Create a goal-completion tool bound to the given model.
 
     Args:
-        initial_goal: The actor's original goal or objective.
-        conversation: List of conversation turns, each with 'role' and 'content' keys.
+        model: Model provider instance or model identifier string. Uses Strands default if None.
 
     Returns:
-        Assessment string with score (1-3) and brief justification.
-
-    Raises:
-        ValueError: If the conversation format is invalid.
+        A `get_conversation_goal_completion` tool that evaluates goal completion with `model`.
     """
-    # Format conversation for the prompt
-    conversation_text = _format_conversation_for_assessment(conversation)
 
-    # Create the assessment prompt
-    prompt = GOAL_COMPLETION_PROMPT.format(initial_goal=initial_goal, conversation=conversation_text)
+    @tool
+    def get_conversation_goal_completion(initial_goal: str, conversation: list[dict[str, str]]) -> str:
+        """
+        Evaluate conversation goal completion using a 3-point assessment scale.
 
-    goal_completion_agent = Agent(callback_handler=None)
-    response = goal_completion_agent(prompt)
-    logger.info("Successfully completed goal completion assessment")
-    return str(response)
+        Analyzes the conversation against the actor's initial goal and provides a score
+        with justification.
+
+        Args:
+            initial_goal: The actor's original goal or objective.
+            conversation: List of conversation turns, each with 'role' and 'content' keys.
+
+        Returns:
+            Assessment string with score (1-3) and brief justification.
+
+        Raises:
+            ValueError: If the conversation format is invalid.
+        """
+        # Format conversation for the prompt
+        conversation_text = _format_conversation_for_assessment(conversation)
+
+        # Create the assessment prompt
+        prompt = GOAL_COMPLETION_PROMPT.format(initial_goal=initial_goal, conversation=conversation_text)
+
+        goal_completion_agent = Agent(model=model, callback_handler=None)
+        response = goal_completion_agent(prompt)
+        logger.info("Successfully completed goal completion assessment")
+        return str(response)
+
+    return get_conversation_goal_completion
+
+
+get_conversation_goal_completion = _create_goal_completion_tool()
 
 
 def _format_conversation_for_assessment(conversation: list[dict[str, Any]]) -> str:
