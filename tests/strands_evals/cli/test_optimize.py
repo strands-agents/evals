@@ -597,6 +597,54 @@ def test_a_path_form_hook_resolves_against_the_run_files_folder(experiment_path,
 
 
 @pytest.mark.parametrize(
+    ("spec", "expected_file", "expected_attr"),
+    [
+        ("agent.ts:customAgent", "agent.ts", "customAgent"),
+        ("agent.mjs:handler", "agent.mjs", "handler"),
+        ("./nested/agent.js:myAgent", str(Path("nested") / "agent.js"), "myAgent"),
+    ],
+)
+def test_a_node_agent_file_with_attr_resolves_against_the_run_files_folder(
+    tmp_path, monkeypatch, spec, expected_file, expected_attr
+):
+    from strands_evals.cli._optimize import apply_run_file
+    from strands_evals.cli.main import _build_parser
+
+    body = f'experiment = "experiment.json"\nagent = "{spec}"\n'
+    run_file = _write_run_file(tmp_path, body)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    parser = _build_parser()
+    args = parser.parse_args(["optimize", "run", str(run_file)])
+    apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == f"{tmp_path / expected_file}:{expected_attr}"
+
+
+def test_agent_section_factory_with_ts_attr_and_dotted_module_resolution(tmp_path, monkeypatch):
+    from strands_evals.cli._optimize import apply_run_file
+    from strands_evals.cli.main import _build_parser
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    parser = _build_parser()
+
+    ts_run = tmp_path / "ts_run.toml"
+    ts_run.write_text('experiment = "experiment.json"\n[agent]\nfactory = "agent.ts:customAgent"\n')
+    args_ts = parser.parse_args(["optimize", "run", str(ts_run)])
+    apply_run_file(ts_run, args_ts.run_parser, args_ts)
+    assert args_ts.agent == f"{tmp_path / 'agent.ts'}:customAgent"
+
+    mod_run = tmp_path / "mod_run.toml"
+    mod_run.write_text('experiment = "experiment.json"\nagent = "pkg.module:factory"\n')
+    args_mod = parser.parse_args(["optimize", "run", str(mod_run)])
+    apply_run_file(mod_run, args_mod.run_parser, args_mod)
+    assert args_mod.agent == "pkg.module:factory"
+
+
+@pytest.mark.parametrize(
     ("body", "message"),
     [
         (RUN_FILE + "json = true\n", "unknown key 'json'"),
