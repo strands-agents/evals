@@ -149,6 +149,24 @@ def test_interactions_evaluator_evaluate_without_inputs(mock_agent_class, evalua
     assert "<Trajectory>" not in prompt
 
 
+@patch("strands_evals.evaluators.interactions_evaluator.Agent")
+def test_interactions_evaluator_evaluate_includes_falsy_expected_output_in_final_prompt(mock_agent_class, mock_agent):
+    mock_agent_class.return_value = mock_agent
+    evaluator = InteractionsEvaluator(rubric="Check whether the refund decision matches the reference")
+    evaluation_data = EvaluationData(
+        input="Is this order eligible for a refund?",
+        actual_output=True,
+        expected_output=False,
+        actual_interactions=[{"node_name": "lookup"}, {"node_name": "decision"}],
+    )
+
+    evaluator.evaluate(evaluation_data)
+
+    first_call, final_call = mock_agent.call_args_list
+    assert "<ExpectedOutput>" not in first_call.args[0]
+    assert "<ExpectedOutput>False</ExpectedOutput>" in final_call.args[0]
+
+
 def test_interactions_evaluator_evaluate_missing_interactions():
     """Test evaluation raises exception when interactions are missing"""
     evaluator = InteractionsEvaluator(rubric="Test rubric")

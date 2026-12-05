@@ -149,7 +149,7 @@ class InteractionsEvaluator(Evaluator[InputT, OutputT]):
         if is_last:  # only include the actual output of the whole interaction in the last interaction
             if evaluation_case.actual_output:
                 evaluation_prompt += f"<Output>{evaluation_case.actual_output}</Output>\n"
-            if evaluation_case.expected_output:
+            if evaluation_case.expected_output is not None:
                 evaluation_prompt += f"<ExpectedOutput>{evaluation_case.expected_output}</ExpectedOutput>\n"
 
         if self.interaction_description:
