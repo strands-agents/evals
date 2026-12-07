@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 
 import pytest
 from pydantic import ValidationError
@@ -498,3 +498,55 @@ class TestMessageRoleRoundTrip:
     def test_message_rejects_mismatched_role(self, message_cls, wrong_role):
         with pytest.raises(ValidationError):
             message_cls(role=wrong_role, content=[TextContent(text="x")])
+
+
+class _BrokenTzInfo(tzinfo):
+    def utcoffset(self, dt):
+        raise ValueError("broken utcoffset")
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        return "BROKEN"
+
+
+@pytest.mark.parametrize(
+    ("start_time", "end_time"),
+    [
+        (
+            datetime.max.replace(tzinfo=timezone(timedelta(hours=-5))),
+            datetime(2024, 1, 1, tzinfo=timezone.utc),
+        ),
+        (
+            datetime.min.replace(tzinfo=timezone(timedelta(hours=5))),
+            datetime(2024, 6, 15, 17, 0, tzinfo=timezone(timedelta(hours=5))),
+        ),
+    ],
+)
+def test_span_info_serializes_boundary_instants_without_overflow(start_time: datetime, end_time: datetime):
+    """SpanInfo.model_dump(mode='json') must not raise OverflowError for boundary instants."""
+    span_info = SpanInfo(
+        trace_id="t",
+        span_id="s",
+        session_id="sess",
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+    dumped = span_info.model_dump(mode="json")
+    restored = SpanInfo.model_validate_json(span_info.model_dump_json())
+
+    assert isinstance(dumped["start_time"], str)
+    assert isinstance(dumped["end_time"], str)
+    assert restored.start_time == start_time
+    assert restored.end_time == end_time
+
+
+def test_span_info_serializes_with_broken_tzinfo_fallback():
+    """SpanInfo falls back safely if tzinfo.utcoffset raises ValueError."""
+    broken_dt = datetime(2024, 6, 15, 12, 0, 0, tzinfo=_BrokenTzInfo())
+    span_info = SpanInfo(session_id="sess", start_time=broken_dt, end_time=broken_dt)
+
+    dumped = span_info.model_dump(mode="json")
+    assert dumped["start_time"] == "2024-06-15T12:00:00.000000Z"
