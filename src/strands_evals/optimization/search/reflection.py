@@ -47,6 +47,8 @@ from ...types.trace import (
     InferenceSpan,
     Session,
     ToolCallContent,
+    ToolExecutionSpan,
+    ToolResult,
     ToolResultContent,
     _to_aware_utc,
 )
@@ -990,8 +992,8 @@ def _write_traces(
     folder: str, request: ProposalRequest, rewards: Sequence[tuple[TrialRecord, float, dict[str, Any]]]
 ) -> list[dict[str, Any]]:
     """One JSON file per trial (`rollout_0000.json`, ...): its reward, how it ended (`output`), its messages once
-    (`response.messages`), and its task (case name, run, and input: no expected field or metadata). Returns each trial's
-    row for the digest."""
+    (`response.messages`), and its task (case name, repetition counted from 1, and input: no expected field or
+    metadata). Returns each trial's row for the digest."""
     rows = []
     for i, (trial, reward, metadata) in enumerate(rewards):
         messages = _messages(trial.trajectory)
@@ -1004,7 +1006,7 @@ def _write_traces(
             "task_id": name,
             "task": {
                 "name": trial.case_name,
-                "repetition": trial.run_index,
+                "repetition": trial.run_index + 1,
                 "input": request.inputs.get(trial.case_name),
             },
             "metrics": {"reward": reward, "metadata": metadata},
@@ -1022,7 +1024,7 @@ def _write_traces(
             {
                 "file": f"{name}.json",
                 "case": trial.case_name,
-                "repetition": trial.run_index,
+                "repetition": trial.run_index + 1,
                 "reward": float(reward),
                 "status": metadata["status"],
                 "error": metadata["error"],
@@ -1039,15 +1041,16 @@ def _write_traces(
 def _messages(trajectory: Any) -> list[Any]:
     """The trial's conversation as Strands messages (`{"role", "content": [{"text"} | {"toolUse"} | {"toolResult"}]}`):
     for each agent invocation in the trial, in the order they started, the messages of its last model call (what it
-    sent, then what it answered). A trajectory that isn't a `Session` (a rollout's own list) is kept as is. Spans
-    marked as not the candidate's (`CANDIDATE_SPAN_KEY` False: a simulated user, an agent the benchmark built) are
-    left out. A `Session` with no marks (a `build_task` task, a factory that built something it couldn't tag, a
-    record saved before the marks) is read whole.
+    sent, then what it answered), then the results of the tool calls that answer makes, when the agent ran them but
+    made no further model call (a harness that stops the agent once the task is done). A trajectory that isn't a
+    `Session` (a rollout's own list) is kept as is. Spans marked as not the candidate's (`CANDIDATE_SPAN_KEY` False:
+    a simulated user, an agent the benchmark built) are left out. A `Session` with no marks (a `build_task` task, a
+    factory that built something it couldn't tag, a record saved before the marks) is read whole.
 
-    A model call belongs to the agent invocation its parent spans lead to; when they lead to none, to the innermost
-    invocation whose time contains it; model calls under no invocation form one conversation, placed first. An
-    invocation whose conversation is the start of a later one's (the same agent invoked again, its history carried
-    over) is left out, so a multi-turn rollout's messages appear once.
+    A model call or tool call belongs to the agent invocation its parent spans lead to; when they lead to none, to
+    the innermost invocation whose time contains it; calls under no invocation form one conversation, placed first.
+    An invocation whose conversation is the start of a later one's (the same agent invoked again, its history
+    carried over) is left out, so a multi-turn rollout's messages appear once.
 
     Messages are read by `role`, never by class: a reloaded assistant message can come back as a `UserMessage` with
     role "assistant".
@@ -1064,8 +1067,9 @@ def _messages(trajectory: Any) -> list[Any]:
         index = {id(a): i for i, a in enumerate(agents)}
         by_id = {s.span_info.span_id: s for s in spans if s.span_info.span_id}
         last: dict[int, InferenceSpan] = {}  # agent's index -> its last model call
+        tools: dict[int, list[ToolExecutionSpan]] = {}  # agent's index -> its tool calls
         for span in spans:
-            if not isinstance(span, InferenceSpan):
+            if not isinstance(span, (InferenceSpan, ToolExecutionSpan)):
                 continue
             owner, current, seen = None, cast(Any, span), set()
             while (parent := current.span_info.parent_span_id) in by_id and parent not in seen:
@@ -1083,6 +1087,9 @@ def _messages(trajectory: Any) -> list[Any]:
                 ]
                 # The innermost.
                 owner = max(inside, key=lambda i: _to_aware_utc(agents[i].span_info.start_time)) if inside else -1
+            if isinstance(span, ToolExecutionSpan):
+                tools.setdefault(owner, []).append(span)
+                continue
             held = last.get(owner)
             if held is None or _to_aware_utc(span.span_info.end_time) >= _to_aware_utc(held.span_info.end_time):
                 last[owner] = span
@@ -1098,19 +1105,12 @@ def _messages(trajectory: Any) -> list[Any]:
                             {"toolUse": {"toolUseId": item.tool_call_id, "name": item.name, "input": item.arguments}}
                         )
                     elif isinstance(item, ToolResultContent):
-                        content.append(
-                            {
-                                "toolResult": {
-                                    "toolUseId": item.tool_call_id,
-                                    "status": "error" if item.error else "success",
-                                    "content": [{"text": item.content}],
-                                }
-                            }
-                        )
+                        content.append(_tool_result_block(item))
                     else:
                         content.append({"text": item.text})
                 role = getattr(message.role, "value", message.role)
                 conversation.append({"role": role, "content": content})
+            conversation += _trailing_results(conversation, tools.get(owner, []))
             conversations.append(conversation)
     return [
         message
@@ -1118,6 +1118,34 @@ def _messages(trajectory: Any) -> list[Any]:
         if not any(later[: len(conversation)] == conversation for later in conversations[i + 1 :])
         for message in conversation
     ]
+
+
+def _tool_result_block(result: ToolResult) -> dict[str, Any]:
+    """A tool's result as a Strands `toolResult` block. One form for a result read from a model call's input and one
+    read from the tool's own span, so a conversation ending on the latter is still the start of its continuation."""
+    return {
+        "toolResult": {
+            "toolUseId": result.tool_call_id,
+            "status": "error" if result.error else "success",
+            "content": [{"text": result.content}],
+        }
+    }
+
+
+def _trailing_results(conversation: list[dict[str, Any]], tools: Sequence[ToolExecutionSpan]) -> list[dict[str, Any]]:
+    """The results of the tool calls `conversation`'s last message makes, read from the agent's tool spans `tools`,
+    as the one user message Strands would have sent next; [] when it makes none, or none was run.
+
+    No model call holds them: the agent made no further call after running the tools (a benchmark's harness that
+    stops it once the task is done), so a won game's trace would end on the move that won it, without the result.
+    Matched by tool call id, in the order the calls are made.
+    """
+    if not conversation or conversation[-1]["role"] != "assistant":
+        return []
+    pending = [b["toolUse"]["toolUseId"] for b in conversation[-1]["content"] if b.get("toolUse", {}).get("toolUseId")]
+    results = {s.tool_call.tool_call_id: s.tool_result for s in tools if s.tool_call.tool_call_id in pending}
+    content = [_tool_result_block(results[call_id]) for call_id in pending if call_id in results]
+    return [{"role": "user", "content": content}] if content else []
 
 
 def _short(text: Any, limit: int) -> str:

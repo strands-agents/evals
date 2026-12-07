@@ -49,7 +49,10 @@ from strands_evals.types.trace import (
     Session,
     SpanInfo,
     TextContent,
+    ToolCall,
     ToolCallContent,
+    ToolExecutionSpan,
+    ToolResult,
     ToolResultContent,
     Trace,
     UserMessage,
@@ -317,7 +320,7 @@ def test_trace_files_hold_the_trial_and_never_the_expected_output(folders):
         data = json.load(f)
     assert data["reward"] == 0.8
     assert data["output"] == "answer"
-    assert data["task"] == {"name": "a", "repetition": 0, "input": "question a"}
+    assert data["task"] == {"name": "a", "repetition": 1, "input": "question a"}  # counted from 1, as a reader expects
     assert data["task_id"] == "rollout_0000"
     assert data["eval_result"] == {"reward": 0.8}
     assert data["metrics"]["metadata"]["reasons"] == {"Score": "ok"}
@@ -515,6 +518,117 @@ def test_reflection_reads_only_train_trials(folders):
 def test_messages_keep_a_rollouts_own_list_and_read_none_as_empty():
     assert _messages([{"role": "user", "content": []}]) == [{"role": "user", "content": []}]
     assert _messages(None) == []
+
+
+def _tool(start, end, call_id, name, result, parent="a", error=None):
+    return _span(
+        ToolExecutionSpan,
+        start,
+        end,
+        parent=parent,
+        tool_call=ToolCall(name=name, arguments={}, tool_call_id=call_id),
+        tool_result=ToolResult(content=result, error=error, tool_call_id=call_id),
+    )
+
+
+def _tool_use(call_id, name):
+    return AssistantMessage(content=[ToolCallContent(name=name, arguments={}, tool_call_id=call_id)])
+
+
+def _tool_results(*results):
+    return UserMessage(content=[ToolResultContent(content=text, tool_call_id=call_id) for call_id, text in results])
+
+
+def test_messages_end_with_the_results_of_the_last_replys_tool_calls_when_no_model_call_followed():
+    """An agent stopped right after its tool calls (a harness that ends the game once it is won) made no further
+    model call, so the results are read from the tool spans: in the calls' order, and only those that ran."""
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(InferenceSpan, 1, 2, parent="a", messages=[*_says("go"), _tool_use("1", "act")]),
+        _tool(2, 3, "1", "act", "You go to shelf 1."),
+        _span(
+            InferenceSpan,
+            3,
+            4,
+            parent="a",
+            messages=[
+                *_says("go"),
+                _tool_use("1", "act"),
+                _tool_results(("1", "You go to shelf 1.")),
+                AssistantMessage(
+                    content=[
+                        ToolCallContent(name="act", arguments={}, tool_call_id="2"),
+                        ToolCallContent(name="look", arguments={}, tool_call_id="3"),
+                        ToolCallContent(name="act", arguments={}, tool_call_id="4"),  # never ran: the game ended
+                    ]
+                ),
+            ],
+        ),
+        _tool(4, 6, "3", "look", "A shelf.", error="failed"),  # finished before 2's, and errored
+        _tool(4, 5, "2", "act", "You move mug 1 to shelf."),
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    messages = _messages(trajectory)
+    assert len(messages) == 5
+    assert messages[-1] == {
+        "role": "user",
+        "content": [
+            {"toolResult": {"toolUseId": "2", "status": "success", "content": [{"text": "You move mug 1 to shelf."}]}},
+            {"toolResult": {"toolUseId": "3", "status": "error", "content": [{"text": "A shelf."}]}},
+        ],
+    }
+
+
+def test_messages_add_no_results_to_a_reply_that_is_text_or_whose_calls_a_later_model_call_saw():
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(InferenceSpan, 1, 2, parent="a", messages=[*_says("go"), _tool_use("1", "act")]),
+        _tool(2, 3, "1", "act", "You go to shelf 1."),
+        _span(
+            InferenceSpan,
+            3,
+            4,
+            parent="a",
+            messages=[*_says("go"), _tool_use("1", "act"), _tool_results(("1", "You go to shelf 1.")), *_says("Done.")],
+        ),
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    messages = _messages(trajectory)
+    assert len(messages) == 4 and messages[-1] == {"role": "user", "content": [{"text": "Done."}]}
+
+
+def test_messages_of_an_agent_invoked_again_after_trailing_results_appear_once():
+    """The first invocation's conversation, its trailing results included, starts the second's: kept once."""
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(InferenceSpan, 1, 2, parent="a", messages=[*_says("go"), _tool_use("1", "act")]),
+        _tool(2, 3, "1", "act", "You go to shelf 1.", parent="a"),
+        _span(AgentInvocationSpan, 20, 30, span_id="b"),
+        _span(
+            InferenceSpan,
+            21,
+            22,
+            parent="b",
+            messages=[*_says("go"), _tool_use("1", "act"), _tool_results(("1", "You go to shelf 1.")), *_says("again")],
+        ),
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    assert [m["role"] for m in _messages(trajectory)] == ["user", "assistant", "user", "user"]
+
+
+def test_messages_give_each_agents_trailing_results_to_that_agent():
+    """A tool span belongs to the invocation its parent leads to, so B's result never ends A's conversation."""
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(AgentInvocationSpan, 1, 9, span_id="b"),
+        _span(InferenceSpan, 2, 3, parent="a", messages=[*_says("A"), _tool_use("1", "act")]),
+        _span(InferenceSpan, 2, 3, parent="b", messages=[*_says("B"), _tool_use("1", "act")]),  # the same id, by chance
+        _tool(4, 5, "1", "act", "B's result", parent="b"),
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    messages = _messages(trajectory)
+    assert [m["content"][0].get("text") for m in messages[:2]] == ["A", None]
+    assert len(messages) == 5 and messages[-1]["content"][0]["toolResult"]["content"] == [{"text": "B's result"}]
 
 
 def test_digest_lists_failing_cases_first_then_passing():
