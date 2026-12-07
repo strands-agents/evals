@@ -1144,8 +1144,10 @@ def _trailing_results(conversation: list[dict[str, Any]], tools: Sequence[ToolEx
     stops it once the task is done), so a won game's trace would end on the move that won it, without the result.
     Matched by tool call id, in the order the calls are made. A tool span with no text and no error is left out: an
     interrupted tool (`tool_context.interrupt`, `handoff_to_user`) ends its span with no result, which the mapper
-    reads as an empty success. The text is the tool's own result, which may differ from what the model would have
-    been sent (a hook such as `ContextOffloader` can rewrite it, and the span keeps the original).
+    reads as an empty success; a tool that returned "" is left out with it. The text is the tool's own result, which
+    may differ from what the model would have been sent: a hook such as `ContextOffloader` can rewrite it, and the
+    span keeps the original; under the default conventions the mapper keeps one block of a span's output (#725 reads
+    them all).
     """
     if not conversation or conversation[-1]["role"] != "assistant":
         return []
