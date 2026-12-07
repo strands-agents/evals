@@ -524,7 +524,10 @@ def _add_run(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentPa
     )
     settings.add_argument("--max-workers", type=int, default=None, metavar="N", help="parallel trials (default: 4)")
     settings.add_argument(
-        "--reflection-model", metavar="MODEL_ID", default=None, help="the model rewriting text values"
+        "--reflection-model",
+        metavar="MODEL_ID",
+        default=None,
+        help="the model rewriting text values and curating dynamic skill libraries",
     )
     settings.add_argument("--base-dir", metavar="DIR", default=None, help="parent of run folders")
     settings.add_argument("--name", default=None, help="prefix of the run folder's name")

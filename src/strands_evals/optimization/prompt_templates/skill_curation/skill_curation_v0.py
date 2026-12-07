@@ -139,7 +139,7 @@ Where the three observables sit inside each trace file:
 
 | observable | path in the JSON |
 |---|---|
-| reward | `reward`, else `eval_result.reward`. **Absent** when the attempt errored before scoring |
+| reward | `reward`; 0 when the attempt errored, with `metrics.metadata.status` = `agent_failure` and `metrics.metadata.error` saying why |
 | skills loaded | `response.messages[].content[].toolUse` with `name == "skills"` → `input.skill_name` |
 | trajectory | `response.messages[].content[]` blocks: `{text}`, `{toolUse:{name,input}}`, `{toolResult:{status,content}}` |
 
@@ -155,8 +155,9 @@ import json,sys,os
 d=json.load(open(sys.argv[1]))
 r=d.get('reward')
 if r is None and isinstance(d.get('eval_result'),dict): r=d['eval_result'].get('reward')
-err=(d.get('error') or '').replace('\t',' ')[:60]
-bucket='errored' if r is None else ('pass' if r>=1.0 else ('fail' if r<=0.0 else 'partial'))
+meta=(d.get('metrics') or {}).get('metadata') or {}
+err=(meta.get('error') or '').replace('\t',' ')[:60]
+bucket='errored' if r is None or meta.get('status')=='agent_failure' else ('pass' if r>=1.0 else ('fail' if r<=0.0 else 'partial'))
 msgs=d.get('response',{}).get('messages',[]) if isinstance(d.get('response'),dict) else []
 tools=0; skills=set()
 for m in msgs:
@@ -174,7 +175,8 @@ f=sys.argv[1]; lim=int(sys.argv[2]) if len(sys.argv)>2 else 300
 d=json.load(open(f))
 r=d.get('reward')
 if r is None and isinstance(d.get('eval_result'),dict): r=d['eval_result'].get('reward')
-print(f"### {os.path.basename(f)} reward={r} error={(d.get('error') or 'none')[:80]}")
+meta=(d.get('metrics') or {}).get('metadata') or {}
+print(f"### {os.path.basename(f)} reward={r} error={(meta.get('error') or 'none')[:80]}")
 msgs=d.get('response',{}).get('messages',[]) if isinstance(d.get('response'),dict) else []
 for i,m in enumerate(msgs):
     for b in (m.get('content',[]) if isinstance(m.get('content'),list) else []):
@@ -204,7 +206,7 @@ n,b["errored"],b["pass"],b["partial"],b["fail"],(k?s/k:0)}' "{{ output_folder }}
 cut -f5 "{{ output_folder }}/census.tsv" | tr ',' '\n' | sort | uniq -c | sort -rn
 ```
 
-Three readings of that output before you go further. The folder is a **deliberately failure-enriched sample** drawn from a larger rollout, so its pass rate is NOT the agent's true rate — use the counts to rank causes against each other, never to report performance. A trace bucketed `errored` never scored; read its error column and support no edit from it unless the trajectory shows the agent caused the stall. A deployed skill with a near-zero count in the last table never fires, so it can only be a trigger defect.
+Three readings of that output before you go further. The folder holds every train conversation of this version, a small sample — use the counts to rank causes against each other, never to report performance. A trace bucketed `errored` is one where the agent crashed (its reward is 0); read its error column and support no edit from it unless the trajectory shows the agent caused the stall. A deployed skill with a near-zero count in the last table never fires, so it can only be a trigger defect.
 
 Reading one trace for a Pass-A finding — shape first, then the words that explain it:
 

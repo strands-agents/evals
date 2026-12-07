@@ -44,6 +44,7 @@ from ..optimization import (
     ScoreModel,
     Search,
     Selection,
+    SkillCuration,
     Space,
     Split,
     TunableFactory,
@@ -342,19 +343,28 @@ def build_objective(inputs: Inputs) -> Objective | None:
 
 
 def build_search(space: Space, inputs: Inputs) -> Search | None:
-    """`--search`'s `Search`; else the default search, with `Reflection(model=...)` on the text keys when
-    `--reflection-model` is given."""
+    """`--search`'s `Search`; else the default search, with `Reflection(model=...)` on the text keys and
+    `SkillCuration(model=...)` on the dynamic skill libraries when `--reflection-model` is given."""
     if inputs.search is not None:
         if inputs.reflection_model is not None:
-            raise ValueError("--search and --reflection-model: set the model in the search's Reflection(model=...)")
+            raise ValueError(
+                "--search and --reflection-model: set the model in the search's Reflection(model=...) or "
+                "SkillCuration(model=...)"
+            )
         return load_hook(inputs.search, "--search", Search, "a Search")  # type: ignore[no-any-return]
     reflection_model = inputs.reflection_model
     if reflection_model is None:
         return None
-    names = list(dict.fromkeys(info.name for info in space.params() if info.kind == "text"))
-    if not names:
-        raise ValueError("--reflection-model is set, but nothing tuned is text")
-    return Search([Block(Reflection(model=reflection_model), *names)])
+    text = list(dict.fromkeys(info.name for info in space.params() if info.kind == "text"))
+    skills = list(dict.fromkeys(info.name for info in space.params() if info.kind == "skills"))
+    if not text and not skills:
+        raise ValueError("--reflection-model is set, but nothing tuned is text or a dynamic skill library")
+    blocks: list[Block] = []
+    if text:
+        blocks.append(Block(Reflection(model=reflection_model), *text))
+    if skills:
+        blocks.append(Block(SkillCuration(model=reflection_model), *skills))
+    return Search(blocks)
 
 
 def agent_arguments(inputs: Inputs) -> dict[str, Any]:
@@ -544,8 +554,8 @@ def apply_run_file(path: Path, parser: argparse.ArgumentParser, args: argparse.N
     `--agent`, then `build_task`, `space`, `config`, `tune`, `tune_instructions`, `rollout`, `environment`).
     `objective`, `constraint`, and `tune` take the flag's strings or named `[key.NAME]` tables (not one `[key]`,
     `[[key]]`, or inline tables); a table's fields are `{maximize | minimize = METRIC, weight?, scale?}`,
-    `{metric = METRIC, at_most | at_least = X}`, `{path = PATH, choices? | int? | float?}`, and each becomes the
-    flag's spec. A
+    `{metric = METRIC, at_most | at_least = X}`, `{path = PATH, choices? | int? | float? | dynamic?}`, and each
+    becomes the flag's spec. A
     flag on the command line replaces the file's value (for a repeatable flag, its whole list). A route flag on the
     command line
     (`--agent`, `--build-task` / `--space`, `--config`) chooses the route: the file's agent keys that don't fit it
@@ -789,7 +799,7 @@ _TOML_HINTS = (
 _TABLES: dict[str, tuple[str, ...]] = {
     "objective": ("maximize", "minimize", "weight", "scale"),
     "constraint": ("metric", "at_most", "at_least"),
-    "tune": ("path", "choices", "int", "float"),
+    "tune": ("path", "choices", "int", "float", "dynamic"),
 }
 _TABLE_SPECS: dict[str, Callable[[str, dict[str, Any]], str]] = {
     "objective": _objective_spec,

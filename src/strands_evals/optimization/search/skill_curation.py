@@ -66,7 +66,9 @@ class SkillCuration(Proposer):
     folder is left out, so a revised skill keeps its other files and a new one holds only its `SKILL.md`. Each edit
     is checked on its own (the skill's frontmatter, its name, its `size_cap`, and the leakage screen `Reflection`
     uses). Edits that fail are sent back in the same conversation, naming each file and why, up to `send_backs`
-    times; one still failing is dropped with its reason while the others are kept.
+    times; one still failing is dropped with its reason while the others are kept, and when it is a revision or a
+    new skill, the curation's retirements are not applied either (the dropped edit may have carried a retired
+    skill's text).
 
     The agent's tool is the shell `Reflection` uses, confined by the same path check to its own folders, with the same
     environment rules (`PATH`, the locale variables, and `shell_env`); it is not a sandbox. Its prompts are in
@@ -93,7 +95,9 @@ class SkillCuration(Proposer):
             model: The curator's model; None means Claude Sonnet 5.5 on Bedrock
                 (`global.anthropic.claude-sonnet-5-5`) at temperature 1.0, as `Reflection`'s.
             system_prompt: Replaces the default system prompt (how to curate). The folders and what to write where
-                stay in the task message, which is not replaceable.
+                stay in the task message, which is not replaceable; it refers to the default prompt's passes
+                (`Pass A` to `C`) and finding fields (`failure`, `trigger_match`, `content_covers`,
+                `guidance_followed`), so a replacement should keep those names.
             success_threshold: Reward a trial needs to count as a success in `DIGEST.md`; None splits by rank.
             send_backs: How many times edits that fail a check are sent back, in the same conversation, to be
                 fixed; 0 drops them at once.
@@ -240,10 +244,11 @@ class SkillCuration(Proposer):
                 rationale = (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
                 while True:
                     decisions, manifest, unread = _read_decisions(work)
+                    final = len(sent_back) == self.send_backs
                     value, applied, dropped, screened = await asyncio.to_thread(
-                        _apply, request, key, held, decisions, unread
+                        _apply, request, key, held, decisions, unread, final
                     )
-                    if not dropped or len(sent_back) == self.send_backs:
+                    if not dropped or final:
                         break
                     sent_back.append(dict(dropped))
                     problems = _problem_lines(dropped)
@@ -301,7 +306,7 @@ def _problem_lines(dropped: Mapping[str, str]) -> str:
     for label, reason in dropped.items():
         kind, name = label.split(" ", 1)
         if kind == "retire":
-            where = "your line for it in retire.txt"
+            where = f"retire.txt, the line {name!r}"
         elif kind == "file":
             where = name
         else:
@@ -369,8 +374,9 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
     line (as text ""). The manifest is its parsed JSON when it parses, else its text, cut at `_MANIFEST_CHARS`; None
     when there is none. What isn't read, `file <path relative to work>` -> how to fix it, so it can be sent back:
     a file in `create/` or `update/` where a skill's folder belongs, a skill's folder with no `SKILL.md` (or with a
-    `skill.md`), a folder other than `create/`, `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a
-    skill written at the top), and a `retire.*` other than `retire.txt`.
+    `skill.md`, or a `SKILL.md` that can't be read: a folder, a dangling symlink), a folder other than `create/`,
+    `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a skill written at the top), and a `retire.*`
+    other than `retire.txt`.
     """
     decisions: dict[str, dict[str, str]] = {"retire": {}, "update": {}, "create": {}}
     unread: dict[str, str] = {}
@@ -385,8 +391,11 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
                 continue
             files = set(os.listdir(folder))
             if _SKILL_FILE in files:
-                with open(os.path.join(folder, _SKILL_FILE), encoding="utf-8", errors="replace") as f:
-                    decisions[kind][name] = f.read()
+                try:
+                    with open(os.path.join(folder, _SKILL_FILE), encoding="utf-8", errors="replace") as f:
+                        decisions[kind][name] = f.read()
+                except OSError as error:  # a folder, a dangling symlink, unreadable: sent back, not raised
+                    unread[f"file {kind}/{name}"] = f"{_SKILL_FILE} can't be read ({error.strerror}); make it a file"
             elif any(f.lower() == _SKILL_FILE.lower() for f in files):
                 unread[f"file {kind}/{name}"] = f"name the skill's file {_SKILL_FILE}, in capitals"
             else:
@@ -397,7 +406,8 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
             inside = [os.path.join(path, _SKILL_FILE), *(os.path.join(path, c, _SKILL_FILE) for c in os.listdir(path))]
             if any(os.path.isfile(f) for f in inside):
                 unread[f"file {name}/"] = (
-                    "not a folder that is read: write new skills in create/, revised ones in update/"
+                    "not a folder that is read: move it (remove the original) to create/ for a new skill, update/ "
+                    "for a revised one"
                 )
         elif name.startswith("retire") and name != "retire.txt":
             unread[f"file {name}"] = "write the skills to retire in retire.txt, one name per line"
@@ -423,6 +433,7 @@ def _apply(
     held: Mapping[str, str],
     decisions: Mapping[str, Mapping[str, str]],
     unread: Mapping[str, str],
+    final: bool,
 ) -> tuple[Value | None, dict[str, list[str]], dict[str, str], list[str]]:
     """The new value of `key` (None when nothing changes), the edits applied and those dropped with why, and the
     leakage screen's reasons (for the caller to log as `screened`; this runs in a worker thread).
@@ -430,11 +441,13 @@ def _apply(
     What `_read_decisions` couldn't read is dropped first, as is every edit of a skill the curation both retires and
     revises, or both creates and updates. The rest are applied one by one, retirements first, then updates, then new
     skills, each checked against the value so far with `space.validate` (frontmatter, name, `size_cap`) and the
-    leakage screen; one that fails is dropped and the others kept, and so is one whose check raises anything else
-    (`RecursionError` on deeply nested frontmatter, say), with the error as its reason and a warning logged, since an
-    edit that can't be checked is never proposed. A retirement of a skill the library doesn't hold
-    is dropped; an update of one it doesn't hold is a new skill, and a new skill named like one it holds is an update
-    (`applied` records what happened).
+    leakage screen (text already in any held skill is not a leak, so a skill renamed or folded into another passes);
+    one that fails is dropped and the others kept, and so is one whose check raises anything else (`RecursionError`
+    on deeply nested frontmatter, say), with the error as its reason and a warning logged, since an edit that can't
+    be checked is never proposed. A retirement of a skill the library doesn't hold is dropped; an update of one it
+    doesn't hold is a new skill, and a new skill named like one it holds is an update (`applied` records what
+    happened). On the `final` pass (no send-back follows), a curation whose revision or new skill was dropped has
+    its retirements undone too, recorded in `dropped`: the dropped edit may have carried a retired skill's text.
     """
     names, sources = _shown_sources(request)
     current = dict(held)
@@ -465,7 +478,8 @@ def _apply(
                     continue  # nothing to change
                 trial = {**current, name: text}
             try:
-                leak = None if kind == "retire" else _leak(text, held.get(name), names, sources)
+                # Text already in any held skill is no leak: a rename or fold moves a skill's text to another name.
+                leak = None if kind == "retire" else _leak(text, "\n".join(held.values()), names, sources)
                 if leak is None:
                     try:
                         request.space.validate({**parent, key: _skills_json(trial)})
@@ -488,6 +502,13 @@ def _apply(
                 continue
             applied["retire" if kind == "retire" else "update" if name in current else "create"].append(name)
             current = trial
+    if final and applied["retire"] and any(label.split(" ", 1)[0] in ("update", "create") for label in dropped):
+        for name in applied["retire"]:
+            current[name] = held[name]
+            dropped[f"retire {name}"] = (
+                "kept: a revision or new skill of this curation was dropped, and it may have carried this skill's text"
+            )
+        applied["retire"] = []
     if current == dict(held):
         return None, applied, dropped, screened
     return _skills_json(current), applied, dropped, screened

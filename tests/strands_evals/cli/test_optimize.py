@@ -1425,3 +1425,52 @@ def test_a_run_files_tune_table_is_dynamic_with_dynamic_true(entry, spec):
     assert _optimize._tune_spec("tune[0]", entry) == spec
     with pytest.raises(ValueError, match="dynamic must be true"):
         _optimize._tune_spec("tune[0]", {"path": "skills", "dynamic": False})
+
+
+class NoCuration(Proposer):
+    """Stands in for SkillCuration: proposes nothing, so no model is called."""
+
+    kinds = frozenset({"skills"})
+
+    async def propose(self, request):
+        return []
+
+    def observe(self, observation):
+        pass
+
+
+def _write_skills_config(folder: Path) -> Path:
+    (folder / "skills" / "triage").mkdir(parents=True)
+    (folder / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    return _write_config(folder, skills="skills")
+
+
+def test_a_run_files_dynamic_skills_table_reaches_the_run(
+    experiment_path, tmp_path, monkeypatch, capsys, scripted_text_proposer
+):
+    monkeypatch.setattr("strands_evals.optimization.search.blocks.SkillCuration", NoCuration)
+    _write_skills_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    body = (
+        SETTINGS
+        + 'objective = ["maximize:Correct"]\nconfig = "agent.json"\n\n[tune.skills]\npath = "skills"\ndynamic = true\n'
+    )
+    assert main(["--json", "optimize", "run", str(_write_run_file(tmp_path, body))]) == 0
+    assert json.loads((_only_run(tmp_path) / "cli.json").read_text())["tune"] == ["skills=dynamic"]
+
+
+@pytest.mark.parametrize(("extra", "reflections"), [([], ["some-model"]), (["--no-tune-instructions"], [])])
+def test_reflection_model_reaches_the_curator_of_a_dynamic_library(
+    experiment_path, tmp_path, monkeypatch, capsys, extra, reflections
+):
+    models: dict[str, list] = {"reflection": [], "curation": []}
+    monkeypatch.setattr(
+        _optimize, "Reflection", lambda model=None: models["reflection"].append(model) or AddInstruction()
+    )
+    monkeypatch.setattr(_optimize, "SkillCuration", lambda model=None: models["curation"].append(model) or NoCuration())
+    config = _write_skills_config(tmp_path)
+    args = _config_args(
+        experiment_path, config, tmp_path, "--tune", "skills=dynamic", "--reflection-model", "some-model", *extra
+    )
+    assert main(args) == 0
+    assert models == {"reflection": reflections, "curation": ["some-model"]}
