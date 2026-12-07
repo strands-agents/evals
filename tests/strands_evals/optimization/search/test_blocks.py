@@ -1,4 +1,5 @@
 import copy
+import logging
 import os
 import random
 import warnings
@@ -330,7 +331,7 @@ def test_a_declared_name_takes_only_the_keys_its_proposer_can_propose():
         Search([Block(Thompson(), "manager", "manager.Window.size")]).resolve(full_space())
 
 
-def test_a_choices_name_leaves_its_selector_when_the_proposer_cant_propose_choices():
+def test_a_choices_name_leaves_its_selector_when_the_proposer_cant_propose_choices(caplog):
     resolved, schedule = Search([Block(Numbers(), "manager")]).resolve(full_space())
 
     assert names(resolved) == [
@@ -345,13 +346,18 @@ def test_a_choices_name_leaves_its_selector_when_the_proposer_cant_propose_choic
     assert names(resolved) == [("numbers", "Numbers", ["router.Router.k"])]
     with pytest.raises(ValueError, match=r"'b' holds no variable Reflection can propose \(manager \(choice\), "):
         Search([Block(Reflection(), "manager", name="b")]).resolve(full_space())
-    # next to a key the proposer can propose, the choice's keys go to the default blocks
-    resolved, _ = Search([Block(Reflection(), "prompt", "manager")]).resolve(full_space())
+    # next to a key the proposer can propose, the choice's keys go to the default blocks, and a log says so
+    with caplog.at_level(logging.INFO, logger="strands_evals.optimization.search.blocks"):
+        resolved, _ = Search([Block(Reflection(), "prompt", "manager")]).resolve(full_space())
     assert names(resolved) == [
         ("text", "Reflection", ["prompt"]),
         ("structure", "TPE", ["manager"]),
         ("numbers", "TPE", ["manager.Window.size", "manager.Summary.ratio", "temperature", "effort"]),
     ]
+    assert (
+        "block=<text>, proposer=<Reflection>, keys=<['manager', 'manager.Window.size', 'manager.Summary.ratio']> | "
+        "left to another block or their kind's default block"
+    ) in caplog.text
     # a choice with nothing under it has only its own key, so naming it names that key directly
     space = Space({"mode": choice(fast="a", slow="b"), "prompt": TextValue(default="You help.", size_cap=50)})
     with pytest.raises(ValueError, match=r"'b' holds mode \(choice\), which Reflection can't propose"):
@@ -363,9 +369,11 @@ def test_two_blocks_naming_one_choice_split_it_by_what_their_proposers_can_propo
 
     resolved, schedule = Search(blocks).resolve(full_space())
 
-    assert names(resolved)[:2] == [
+    assert names(resolved) == [
         ("s", "Thompson", ["manager"]),
         ("n", "Numbers", ["manager.Window.size", "manager.Summary.ratio"]),
+        ("numbers", "TPE", ["temperature", "effort"]),
+        ("text", "Reflection", ["prompt"]),
     ]
     assert shape(schedule) == ("nested", "s", "alternate")
 

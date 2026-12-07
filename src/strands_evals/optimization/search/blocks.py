@@ -520,11 +520,11 @@ class Search:
                 same way (both directly, or both through a declared name); a block left with no key (or
                 whose declared names reach only keys its proposer can't propose); a key named directly whose
                 kind the block's proposer can't propose (not in `proposer.kinds`, e.g. a text key given to
-                `TPE`), naming the key and the block; or a `Nested` (given, or in `within`) whose
-                outer block is an unnamed `Block` not in this search, is outside its scope, or has keys that
-                exist only under a choice in one of its inner blocks; or, for the default schedule,
-                structural blocks whose choices depend on each other in a cycle; or a
-                `DynamicSkillLibrary` key in no block.
+                `TPE`, or `effort` in `Block(Reflection(), "prompt", "effort")`), naming the key and the
+                block; or a `Nested` (given, or in `within`) whose outer block is an unnamed `Block` not in
+                this search, is outside its scope, or has keys that exist only under a choice in one of its
+                inner blocks; or, for the default schedule, structural blocks whose choices depend on each
+                other in a cycle; or a `DynamicSkillLibrary` key in no block.
         """
         params = space.params()
         order = {info.key: i for i, info in enumerate(params)}
@@ -584,6 +584,13 @@ class Search:
             if name is None:
                 kinds = {space.param(key).kind for key in ordered}
                 name = unique(next((g for g, ks in _GROUPS.items() if kinds <= ks), "block"))
+            if i in skipped:
+                logger.info(
+                    "block=<%s>, proposer=<%s>, keys=<%s> | left to another block or their kind's default block",
+                    name,
+                    type(block.proposer).__name__,
+                    skipped[i],
+                )
             names[id(block)] = name
             resolved.append((Block(block.proposer, *block.variables, name=name), ordered))
         owner = {key for _, keys in resolved for key in keys}
