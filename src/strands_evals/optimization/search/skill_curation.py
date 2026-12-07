@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -16,19 +17,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
-from strands import Agent
 from strands.models.model import Model
-from strands.types.content import Message
-from strands.types.exceptions import MaxTokensReachedException
 
 from ...types.optimization import Observation, Patch, Usage, Value
-from ..declaration.files import _ignore_containing
+from ..declaration.files import _ignore_containing, _skills_json
 from ..declaration.space import ParamKind
-from ..prompt_templates.reflection.reflection_v0 import CUT_OFF
 from ..prompt_templates.skill_curation.skill_curation_v0 import SEND_BACK, SYSTEM_PROMPT, task_message
 from .proposer import ProposalRequest, Proposer
 from .reflection import (
-    _CUT_OFF_RETRIES,
     _DIGEST_CHARS,
     _DIGEST_FILE,
     _RATIONALE_CHARS,
@@ -41,6 +37,7 @@ from .reflection import (
     _proposer_agent,
     _proposer_model,
     _proposer_model_id,
+    _proposer_send,
     _rewards,
     _shown_sources,
     _write_traces,
@@ -82,6 +79,7 @@ class SkillCuration(Proposer):
         self,
         model: Model | str | None = None,
         *,
+        system_prompt: str | None = None,
         success_threshold: float | None = 0.5,
         send_backs: int = 2,
         shell_env: Mapping[str, str] | None = None,
@@ -91,19 +89,24 @@ class SkillCuration(Proposer):
         Args:
             model: The curator's model; None means Claude Sonnet 5.5 on Bedrock
                 (`global.anthropic.claude-sonnet-5-5`) at temperature 1.0, as `Reflection`'s.
+            system_prompt: Replaces the default system prompt (how to curate). The folders and what to write where
+                stay in the task message, which is not replaceable.
             success_threshold: Reward a trial needs to count as a success in `DIGEST.md`; None splits by rank.
             send_backs: How many times edits that fail a check are sent back, in the same conversation, to be
                 fixed; 0 drops them at once.
             shell_env: Variables added to the shell's environment, as `Reflection(shell_env=...)`.
 
         Raises:
-            TypeError: `model` is not a `Model`, a model id, or None, `success_threshold` is not a number or
-                None, `send_backs` is not an integer, or `shell_env` is not a mapping of strings to strings.
+            TypeError: `model` is not a `Model`, a model id, or None, `system_prompt` is not a string,
+                `success_threshold` is not a number or None, `send_backs` is not an integer, or `shell_env` is not
+                a mapping of strings to strings.
             ValueError: `success_threshold` is outside [0, 1], `send_backs` is below 0, or `shell_env` can't be
                 passed (see `Reflection`).
         """
         if model is not None and not isinstance(model, (Model, str)):
             raise TypeError(f"SkillCuration(model=...) takes a Model, a model id, or None, not {model!r}")
+        if system_prompt is not None and not isinstance(system_prompt, str):
+            raise TypeError(f"SkillCuration(system_prompt=...) must be a string, not {system_prompt!r}")
         if success_threshold is not None:
             if not isinstance(success_threshold, (int, float)) or isinstance(success_threshold, bool):
                 raise TypeError(
@@ -116,6 +119,7 @@ class SkillCuration(Proposer):
         if send_backs < 0:
             raise ValueError(f"SkillCuration(send_backs=...) must be 0 or more, not {send_backs!r}")
         self.model = model
+        self.system_prompt = system_prompt
         self.success_threshold = success_threshold
         self.send_backs = send_backs
         self.refused: list[dict[str, Any]] = []
@@ -221,7 +225,7 @@ class SkillCuration(Proposer):
             refused: list[dict[str, Any]] = []
             agent = _proposer_agent(
                 _proposer_model(self.model),
-                SYSTEM_PROMPT,
+                SYSTEM_PROMPT if self.system_prompt is None else self.system_prompt,
                 [_confined_shell(work, [traces, skills, work], refused, root, running, shell_env=self._shell_env)],
                 request,
             )
@@ -229,7 +233,8 @@ class SkillCuration(Proposer):
             cut_offs = [0]
             sent_back: list[dict[str, str]] = []
             try:
-                rationale = await _send(agent, message, cut_offs, pin=False)
+                result = await _proposer_send(agent, message, cut_offs, pin=False, owner="SkillCuration")
+                rationale = (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
                 while True:
                     decisions, manifest, unread = _read_decisions(work)
                     value, applied, dropped, screened = await asyncio.to_thread(
@@ -238,7 +243,10 @@ class SkillCuration(Proposer):
                     if not dropped or len(sent_back) == self.send_backs:
                         break
                     sent_back.append(dict(dropped))
-                    await _send(agent, SEND_BACK.format(problems=_problem_lines(dropped)), cut_offs, pin=True)
+                    problems = _problem_lines(dropped)
+                    await _proposer_send(
+                        agent, SEND_BACK.format(problems=problems), cut_offs, pin=True, owner="SkillCuration"
+                    )
             except Exception:  # a cancellation (not an `Exception`) propagates with no event
                 self.refused.extend(refused)
                 request.log("proposer_usage", usage=_agent_usage(agent, time.monotonic() - started, self._model_id()))
@@ -273,34 +281,15 @@ class SkillCuration(Proposer):
         """Nothing to keep: each call reads the parent's conversations and library afresh."""
 
     def config(self) -> dict[str, Any]:
-        """Model id, `success_threshold`, and `send_backs`. `shell_env` is left out (its values may be secrets)."""
-        return {"model": self._model_id(), "success_threshold": self.success_threshold, "send_backs": self.send_backs}
-
-
-async def _send(agent: Agent, text: str, cut_offs: list[int], *, pin: bool) -> str:
-    """Send `text` in the agent's conversation; a reply cut at the output limit is sent back with `CUT_OFF`, up to
-    `_CUT_OFF_RETRIES` times over the whole conversation (`cut_offs[0]` counts them). Returns the final reply's text,
-    capped at `_RATIONALE_CHARS` (`_FALLBACK_RATIONALE` when it has none).
-
-    A message after the task (`pin`) is pinned, so the context strategy keeps it while the agent is still answering it;
-    the task message, the first, is never removed anyway.
-
-    Raises:
-        MaxTokensReachedException: A reply was cut after `_CUT_OFF_RETRIES` send-backs.
-    """
-    while True:
-        message: Message = {"role": "user", "content": [{"text": text}], "metadata": {"custom": {"pinned": True}}}
-        try:
-            result = await agent.invoke_async([message] if pin else text)
-            return (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
-        except MaxTokensReachedException as error:
-            if cut_offs[0] == _CUT_OFF_RETRIES:
-                raise MaxTokensReachedException(
-                    f"the agent's reply was cut at the model's output limit {cut_offs[0] + 1} times in one "
-                    "conversation; give SkillCuration a Model built with a higher max_tokens"
-                ) from error
-            cut_offs[0] += 1
-            text, pin = CUT_OFF, True
+        """Model id, the sha256 of the system prompt (None for the default prompt), `success_threshold`, and
+        `send_backs`. `shell_env` is left out (its values may be secrets), so a run may resume with a different one."""
+        prompt = None if self.system_prompt is None else hashlib.sha256(self.system_prompt.encode()).hexdigest()
+        return {
+            "model": self._model_id(),
+            "system_prompt_sha256": prompt,
+            "success_threshold": self.success_threshold,
+            "send_backs": self.send_backs,
+        }
 
 
 def _problem_lines(dropped: Mapping[str, str]) -> str:
@@ -475,7 +464,7 @@ def _apply(
                     screened.append(f"{name}: {leak}")
                     continue
                 trial = {**current, name: text}
-            candidate = json.dumps(trial, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            candidate = _skills_json(trial)
             try:
                 request.space.validate({**parent, key: candidate})
             except ValueError as error:
@@ -485,4 +474,4 @@ def _apply(
             current = trial
     if current == dict(held):
         return None, applied, dropped, screened
-    return json.dumps(current, sort_keys=True, separators=(",", ":"), ensure_ascii=False), applied, dropped, screened
+    return _skills_json(current), applied, dropped, screened

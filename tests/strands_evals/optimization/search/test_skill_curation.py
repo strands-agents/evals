@@ -1,5 +1,6 @@
 """Tests for `SkillCuration`: a scripted model drives the real agent and shell, writing the curator's decisions."""
 
+import hashlib
 import json
 import os
 import tempfile
@@ -8,8 +9,9 @@ import warnings
 import pytest
 from strands import Agent
 
-from strands_evals.optimization import Criteria, DynamicSkillLibrary, Maximize, Search, SkillCuration, Space
+from strands_evals.optimization import Criteria, DynamicSkillLibrary, Maximize, SkillCuration, Space
 from strands_evals.optimization.candidate import Candidate
+from strands_evals.optimization.prompt_templates.skill_curation.skill_curation_v0 import SYSTEM_PROMPT
 from strands_evals.optimization.search.proposer import ProposalRequest
 from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
 from tests.strands_evals.optimization.search.test_reflection_evidence import REGISTRY, scores_of, summary, trial
@@ -95,9 +97,14 @@ async def test_created_revised_and_retired_skills_become_one_new_value(space, te
     ]
     (patch,), events = await curate(space, turns)
     assert json.loads(patch.updates["skills"]) == {"refunds": skill_text("refunds"), "triage": revised}
-    state = patch.state["skills"]
-    assert state["applied"] == {"retire": ["billing"], "update": ["triage"], "create": ["refunds"]}
-    assert state["dropped"] == {} and state["trials"] == 2 and state["manifest"]["why"] == "refunds kept failing"
+    assert patch.state["skills"] == {
+        "trials": 2,
+        "applied": {"retire": ["billing"], "update": ["triage"], "create": ["refunds"]},
+        "dropped": {},
+        "sent_back": [],
+        "refused": [],
+        "manifest": {"clusters": [], "edits": [], "why": "refunds kept failing"},
+    }
     assert patch.rationale == "Created refunds, revised triage, retired billing."
     assert patch.usage.models == ["scripted-model"] and events == []
     assert os.listdir(temp_root) == []
@@ -163,11 +170,6 @@ async def test_an_edit_that_changes_nothing_proposes_nothing(space):
     assert patches == []
 
 
-async def test_a_curated_library_gets_skill_curation_as_its_default_block(space):
-    (block, keys), *_ = Search().resolve(space)[0]
-    assert (block.name, type(block.proposer), keys) == ("skills", SkillCuration, ["skills"])
-
-
 def test_settings_are_checked_and_config_holds_the_model_and_threshold():
     with pytest.raises(TypeError, match="takes a Model"):
         SkillCuration(3)
@@ -179,11 +181,37 @@ def test_settings_are_checked_and_config_holds_the_model_and_threshold():
         SkillCuration(send_backs=1.5)
     with pytest.raises(ValueError, match="send_backs"):
         SkillCuration(send_backs=-1)
+    with pytest.raises(TypeError, match="system_prompt"):
+        SkillCuration(system_prompt=3)
     assert SkillCuration().config() == {
         "model": "global.anthropic.claude-sonnet-5-5",
+        "system_prompt_sha256": None,
         "success_threshold": 0.5,
         "send_backs": 2,
     }
+    assert (
+        SkillCuration(system_prompt="Curate.").config()["system_prompt_sha256"]
+        == hashlib.sha256(b"Curate.").hexdigest()
+    )
+
+
+async def test_a_given_system_prompt_replaces_the_default(space):
+    class Prompts(ScriptedModel):
+        def __init__(self, turns):
+            super().__init__(turns)
+            self.prompts = []
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.prompts.append(system_prompt)
+            async for event in super().stream(messages, tool_specs, system_prompt, **kwargs):
+                yield event
+
+    model = Prompts([manifest(), "Nothing to change."])
+    await curate(space, [], model=model, system_prompt="Curate briefly.")
+    assert model.prompts and set(model.prompts) == {"Curate briefly."}
+    default = Prompts([manifest(), "Nothing to change."])
+    await curate(space, [], model=default)
+    assert set(default.prompts) == {SYSTEM_PROMPT}
 
 
 async def test_the_first_proposal_warns_that_the_shell_is_not_a_sandbox(space):

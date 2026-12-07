@@ -389,31 +389,9 @@ class Reflection(Proposer):
         Raises:
             MaxTokensReachedException: A reply was cut at the output limit after `_CUT_OFF_RETRIES` send-backs.
         """
-        cut_offs = 0
-
-        async def send(text: str, *, pin: bool = True) -> AgentResult:
-            nonlocal cut_offs
-            while True:
-                # A send-back is pinned, so elision keeps it while the agent is still answering it (the SDK strips
-                # the metadata before the model call); the task message, the first, is never removed anyway.
-                pinned: Message = {
-                    "role": "user",
-                    "content": [{"text": text}],
-                    "metadata": {"custom": {"pinned": True}},
-                }
-                try:
-                    return await agent.invoke_async([pinned] if pin else text)
-                except MaxTokensReachedException as error:
-                    if cut_offs == _CUT_OFF_RETRIES:
-                        raise MaxTokensReachedException(
-                            f"the agent's reply was cut at the model's output limit {cut_offs + 1} times in one "
-                            "conversation; give Reflection a Model built with a higher max_tokens"
-                        ) from error
-                    cut_offs += 1
-                    text, pin = CUT_OFF, True
-
+        cut_offs = [0]
         before = len(rejected)
-        result = await send(message, pin=False)
+        result = await _proposer_send(agent, message, cut_offs, pin=False, owner="Reflection")
         rationale = (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
         params: dict[str, str] | None = dict(submitted) or None
         submitted.clear()
@@ -431,7 +409,7 @@ class Reflection(Proposer):
             else:
                 break
             before = len(rejected)
-            await send(text)
+            await _proposer_send(agent, text, cut_offs, pin=True, owner="Reflection")
             if submitted:
                 params = {**(params or {}), **submitted}
                 submitted.clear()
@@ -514,6 +492,31 @@ def _proposer_agent(model: Model, system_prompt: str, tools: list[Any], request:
     )
     agent.add_hook(_cap_tool_output, AfterToolCallEvent)
     return agent
+
+
+async def _proposer_send(agent: Agent, text: str, cut_offs: list[int], *, pin: bool, owner: str) -> AgentResult:
+    """Send `text` in a proposer agent's conversation. A reply cut at the model's output limit is answered with
+    `CUT_OFF` in the same conversation (Strands has already added the reply, its tool calls replaced by notes), up to
+    `_CUT_OFF_RETRIES` times over the whole conversation (`cut_offs[0]` counts them, across calls).
+
+    A message after the task (`pin`) is pinned, so elision keeps it while the agent is still answering it (the SDK
+    strips the metadata before the model call); the task message, the first, is never removed anyway.
+
+    Raises:
+        MaxTokensReachedException: A reply was cut after `_CUT_OFF_RETRIES` send-backs; the message names `owner`.
+    """
+    while True:
+        pinned: Message = {"role": "user", "content": [{"text": text}], "metadata": {"custom": {"pinned": True}}}
+        try:
+            return await agent.invoke_async([pinned] if pin else text)
+        except MaxTokensReachedException as error:
+            if cut_offs[0] == _CUT_OFF_RETRIES:
+                raise MaxTokensReachedException(
+                    f"the agent's reply was cut at the model's output limit {cut_offs[0] + 1} times in one "
+                    f"conversation; give {owner} a Model built with a higher max_tokens"
+                ) from error
+            cut_offs[0] += 1
+            text, pin = CUT_OFF, True
 
 
 def _proposer_model(model: Model | str | None) -> Model:
