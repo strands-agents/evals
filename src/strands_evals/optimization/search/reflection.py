@@ -1050,7 +1050,10 @@ def _messages(trajectory: Any) -> list[Any]:
     A model call or tool call belongs to the agent invocation its parent spans lead to; when they lead to none, to
     the innermost invocation whose time contains it; calls under no invocation form one conversation, placed first.
     An invocation whose conversation is the start of a later one's (the same agent invoked again, its history
-    carried over) is left out, so a multi-turn rollout's messages appear once.
+    carried over) is left out, so a multi-turn rollout's messages appear once. That is decided on the model calls'
+    messages alone, before the trailing results are added: a result read from a tool span can differ from the copy
+    the next model call was sent (a status or content the mapper reads differently, a hook that rewrote it), so the
+    two would never match.
 
     Messages are read by `role`, never by class: a reloaded assistant message can come back as a `UserMessage` with
     role "assistant".
@@ -1058,6 +1061,7 @@ def _messages(trajectory: Any) -> list[Any]:
     if not isinstance(trajectory, Session):
         return list(trajectory) if isinstance(trajectory, list) else []
     conversations: list[list[dict[str, Any]]] = []
+    trailing: list[list[dict[str, Any]]] = []  # each conversation's trailing results, kept apart for the dedupe
     for trace in trajectory.traces:
         spans = [s for s in trace.spans if (s.metadata or {}).get(CANDIDATE_SPAN_KEY) is not False]
         agents = sorted(
@@ -1110,13 +1114,13 @@ def _messages(trajectory: Any) -> list[Any]:
                         content.append({"text": item.text})
                 role = getattr(message.role, "value", message.role)
                 conversation.append({"role": role, "content": content})
-            conversation += _trailing_results(conversation, tools.get(owner, []))
             conversations.append(conversation)
+            trailing.append(_trailing_results(conversation, tools.get(owner, [])))
     return [
         message
         for i, conversation in enumerate(conversations)
         if not any(later[: len(conversation)] == conversation for later in conversations[i + 1 :])
-        for message in conversation
+        for message in conversation + trailing[i]
     ]
 
 
@@ -1138,12 +1142,19 @@ def _trailing_results(conversation: list[dict[str, Any]], tools: Sequence[ToolEx
 
     No model call holds them: the agent made no further call after running the tools (a benchmark's harness that
     stops it once the task is done), so a won game's trace would end on the move that won it, without the result.
-    Matched by tool call id, in the order the calls are made.
+    Matched by tool call id, in the order the calls are made. A tool span with no text and no error is left out: an
+    interrupted tool (`tool_context.interrupt`, `handoff_to_user`) ends its span with no result, which the mapper
+    reads as an empty success. The text is the tool's own result, which may differ from what the model would have
+    been sent (a hook such as `ContextOffloader` can rewrite it, and the span keeps the original).
     """
     if not conversation or conversation[-1]["role"] != "assistant":
         return []
     pending = [b["toolUse"]["toolUseId"] for b in conversation[-1]["content"] if b.get("toolUse", {}).get("toolUseId")]
-    results = {s.tool_call.tool_call_id: s.tool_result for s in tools if s.tool_call.tool_call_id in pending}
+    results = {
+        s.tool_call.tool_call_id: s.tool_result
+        for s in tools
+        if s.tool_call.tool_call_id in pending and (s.tool_result.content or s.tool_result.error)
+    }
     content = [_tool_result_block(results[call_id]) for call_id in pending if call_id in results]
     return [{"role": "user", "content": content}] if content else []
 

@@ -7,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 import opentelemetry.trace as trace_api
 import pytest
 from opentelemetry.context import Context
-from strands import Agent
+from strands import Agent, ToolContext
+from strands import tool as strands_tool
 
 from strands_evals import Case
 from strands_evals.optimization import (
@@ -57,7 +58,7 @@ from strands_evals.types.trace import (
     Trace,
     UserMessage,
 )
-from tests.strands_evals.optimization.scripted_model import ScriptedModel
+from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
 
 REGISTRY = MetricRegistry({"Score": (0.0, 1.0), "Cost": (0.0, 1.0)})
 SPACE = Space({"prompt": TextValue(default="Be helpful.\n"), "tone": TextValue(default="plain")})
@@ -589,20 +590,28 @@ def test_messages_add_no_results_to_a_reply_that_is_text_or_whose_calls_a_later_
             3,
             4,
             parent="a",
-            messages=[*_says("go"), _tool_use("1", "act"), _tool_results(("1", "You go to shelf 1.")), *_says("Done.")],
+            messages=[
+                *_says("go"),
+                _tool_use("1", "act"),
+                _tool_results(("1", "You go to shelf 1.")),
+                AssistantMessage(content=[TextContent(text="Done.")]),
+            ],
         ),
+        _tool(5, 6, "1", "act", "a result no reply asked for"),  # the reply is text, so nothing is appended
     ]
     trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
     messages = _messages(trajectory)
-    assert len(messages) == 4 and messages[-1] == {"role": "user", "content": [{"text": "Done."}]}
+    assert len(messages) == 4 and messages[-1] == {"role": "assistant", "content": [{"text": "Done."}]}
 
 
 def test_messages_of_an_agent_invoked_again_after_trailing_results_appear_once():
-    """The first invocation's conversation, its trailing results included, starts the second's: kept once."""
+    """The first invocation's model-call messages start the second's, so it is left out, trailing results and all,
+    even though the result read from its tool span (an error) differs from the copy the second invocation was sent
+    (the mapper reads no status from a model call's input)."""
     spans = [
         _span(AgentInvocationSpan, 0, 10, span_id="a"),
         _span(InferenceSpan, 1, 2, parent="a", messages=[*_says("go"), _tool_use("1", "act")]),
-        _tool(2, 3, "1", "act", "You go to shelf 1.", parent="a"),
+        _tool(2, 3, "1", "act", "You go to shelf 1.", parent="a", error="error"),
         _span(AgentInvocationSpan, 20, 30, span_id="b"),
         _span(
             InferenceSpan,
@@ -631,12 +640,71 @@ def test_messages_give_each_agents_trailing_results_to_that_agent():
     assert len(messages) == 5 and messages[-1]["content"][0]["toolResult"]["content"] == [{"text": "B's result"}]
 
 
+async def _real_messages(tool, *, resume=None):
+    """The trace messages of a real agent through the optimizer's capture path, and the agent's own messages: one
+    call of `tool`, then "Done."; invoked again with `resume` (a prompt, or a function of the result) when given."""
+    agents = []
+
+    def factory():
+        agent = Agent(model=ScriptedModel([ToolUse(tool.tool_name), "Done."]), tools=[tool], callback_handler=None)
+        agents.append(agent)
+        return agent
+
+    async def rollout(agent_factory, case):
+        agent = agent_factory()
+        result = await agent.invoke_async(case.input)
+        if resume is not None:
+            result = await agent.invoke_async(resume(result) if callable(resume) else resume)
+        return {"output": str(result)}
+
+    with trace_api.get_tracer("optimization-tests").start_as_current_span("execute_case", context=Context()):
+        out = await instrument(make_task(factory, rollout), TrialLog(), TraceCapture())(Case(name="c", input="go"))
+    return _messages(out["trajectory"]), agents[0].messages
+
+
+@strands_tool(context=True)
+def move_and_stop(tool_context: ToolContext) -> str:
+    """Makes a move that fails; the game ends after it."""
+    tool_context.agent.cancel(after_current_tools=True)
+    raise RuntimeError("illegal move")
+
+
+@strands_tool(context=True)
+def ask_user(tool_context: ToolContext) -> str:
+    """Asks the user where to move."""
+    return tool_context.interrupt("ask_user", reason="where?")
+
+
+async def test_messages_of_a_real_agent_stopped_after_a_failed_tool_and_invoked_again_appear_once():
+    """The first invocation ends on a failed tool with no model call after it; the second carries its history. The
+    tool span's copy of the result is an error and the model call's isn't, so only a dedupe on the model calls'
+    messages keeps the history once."""
+    shown, history = await _real_messages(move_and_stop, resume="and now?")
+
+    assert [m["role"] for m in shown] == [m["role"] for m in history]
+    assert sum("toolResult" in b for m in shown for b in m["content"]) == 1
+
+
+async def test_messages_leave_out_an_interrupted_tools_missing_result():
+    """An interrupted tool's span holds no result: no made-up empty success ends the trace, and once the interrupt
+    is answered the conversation appears once."""
+    shown, history = await _real_messages(ask_user)
+    assert [m["role"] for m in shown] == ["user", "assistant"] == [m["role"] for m in history]
+
+    def answer(result):
+        return [{"interruptResponse": {"interruptId": i.id, "response": "shelf 1"}} for i in result.interrupts]
+
+    shown, history = await _real_messages(ask_user, resume=answer)
+    assert [m["role"] for m in shown] == [m["role"] for m in history] == ["user", "assistant", "user", "assistant"]
+    assert shown[2]["content"][0]["toolResult"]["content"] == [{"text": "shelf 1"}]
+
+
 def test_digest_lists_failing_cases_first_then_passing():
     rows = [
         {
             "file": "rollout_0000.json",
             "case": "a",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.2,
             "status": "completed",
             "error": None,
@@ -649,7 +717,7 @@ def test_digest_lists_failing_cases_first_then_passing():
         {
             "file": "rollout_0001.json",
             "case": "b",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.9,
             "status": "completed",
             "error": None,
@@ -673,7 +741,7 @@ def test_digest_is_cut_to_its_limit():
         {
             "file": f"rollout_{i:04d}.json",
             "case": f"case-{i}",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.0,
             "status": "completed",
             "error": None,
@@ -697,7 +765,7 @@ def test_digest_keeps_each_conversation_with_its_fields_cut_to_40_before_one_lin
         {
             "file": f"rollout_{i:04d}.json",
             "case": f"case-{i}",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.0,
             "status": "completed",
             "error": None,
@@ -724,7 +792,7 @@ def test_digest_that_fits_at_the_shortest_fields_keeps_every_line():
         {
             "file": f"rollout_{i:04d}.json",
             "case": f"case-{i}",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.0,
             "status": "completed",
             "error": None,
