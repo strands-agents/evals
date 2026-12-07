@@ -102,9 +102,9 @@ def declare(
         tune_instructions: Whether `instructions` is tuned without a `--tune` naming it (`--no-tune-instructions`).
 
     Returns:
-        `(markers, tuned)`: the space, declared name -> marker (`JsonField`, `SkillLibrary`, `OneOf`, `Int`, or
-        `Float`), and for
-        each name where its value goes in the config (`Tuned`: name, path, kind), which `build_task` reads.
+        `(markers, tuned)`: the space, declared name -> marker (`JsonField`, `SkillLibrary`, `DynamicSkillLibrary`,
+        `OneOf`, `Int`, or `Float`), and for each name where its value goes in the config (`Tuned`: name, path, kind),
+        which `build_task` reads.
 
     Raises:
         ValueError: A path the config doesn't have, a text path that isn't a string, a bad choice list or one

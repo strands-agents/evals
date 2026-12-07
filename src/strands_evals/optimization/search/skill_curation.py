@@ -62,12 +62,11 @@ class SkillCuration(Proposer):
     `manifest.json` saying why, which is kept in the patch's `state`. Leaving the library as it is is a decision too:
     with a manifest and no edit (or only edits that change nothing) the call proposes nothing, and the step's redraws
     on the same parent propose nothing again without asking the model (the evidence hasn't changed; after a resume,
-    such a redraw asks once more). Only
-    `SKILL.md` files are read back; any other file the agent writes in a skill's folder is left out, so a revised
-    skill keeps its other files and a new one holds only its `SKILL.md`. Each edit is checked on its own (the skill's
-    frontmatter, its name, its `size_cap`, and the leakage screen `Reflection` uses). Edits that fail are sent back in
-    the same conversation, naming each file and why, up to `send_backs` times; one still failing is dropped with its
-    reason while the others are kept.
+    such a redraw asks once more). Only `SKILL.md` files are read back; any other file the agent writes in a skill's
+    folder is left out, so a revised skill keeps its other files and a new one holds only its `SKILL.md`. Each edit
+    is checked on its own (the skill's frontmatter, its name, its `size_cap`, and the leakage screen `Reflection`
+    uses). Edits that fail are sent back in the same conversation, naming each file and why, up to `send_backs`
+    times; one still failing is dropped with its reason while the others are kept.
 
     The agent's tool is the shell `Reflection` uses, confined by the same path check to its own folders, with the same
     environment rules (`PATH`, the locale variables, and `shell_env`); it is not a sandbox. Its prompts are in
