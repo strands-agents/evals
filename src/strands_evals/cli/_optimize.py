@@ -490,7 +490,8 @@ def print_iteration(record: IterationRecord) -> None:
 
 async def drive(optimizer: Optimizer, on_folder: Callable[[Path], None]) -> OptimizationResult:
     """Run `optimizer`, calling `on_folder` with its run folder as soon as it exists (before the baseline is
-    scored), then wait for the result."""
+    scored), then wait for the result. The caller owns the loop, so it gets `run()`'s default executor."""
+    optimizer._widen_loop_executor()
     task = asyncio.ensure_future(optimizer.run_async())
     while optimizer.run_dir is None and not task.done():
         await asyncio.sleep(0)
@@ -516,6 +517,7 @@ _EXCLUSIVE = (
     ("reflection_model", "search"),
     ("final_pick", "n_finalists"),
     ("n_finalists", "final_pick"),
+    ("objective_specs", "pareto"),
 )
 _HOOK_KEYS = (
     "agent",
@@ -550,7 +552,8 @@ def apply_run_file(path: Path, parser: argparse.ArgumentParser, args: argparse.N
     are dropped, those that do are kept (with `--agent`: `rollout`, `environment`; with `--build-task`: the other
     of `build_task` / `space`; with `--config`, or `--agent` naming an agent file: `tune`, `tune_instructions`,
     `rollout`). Likewise a flag that excludes
-    another replaces the file's value of it (`--search` / `reflection_model`, `--final-pick` / `n_finalists`). Paths
+    another replaces the file's value of it (`--search` / `reflection_model`, `--final-pick` / `n_finalists`,
+    `--objective` / `pareto`). Paths
     (`experiment`, `config`, `base_dir`) and path-form `MODULE:ATTR`s resolve against the file's folder; dotted
     modules import from the working directory, as on the command line.
 

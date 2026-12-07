@@ -13,6 +13,7 @@ import threading
 import warnings
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -42,7 +43,7 @@ from ..types.optimization import (
     near,
 )
 from .candidate import Candidate, changed_keys
-from .declaration.space import Marker, Space
+from .declaration.space import TEXT_LIKE_KINDS, Marker, Space
 from .declaration.tunable import BuildContext, TunableFactory, _FactoryArgumentError
 from .end_phase import (
     PARETO_MIN_FINALISTS,
@@ -94,6 +95,7 @@ from .setup.budget import Budget, BudgetTracker, end_phase_reserve
 from .setup.splits import Split
 
 _DEFAULT_BASE_DIR = Path("optimization/runs")
+_UNREADABLE = object()  # `_loop_executor_threads`: the loop has no readable default executor
 _BINDING = threading.Lock()  # one optimizer at a time checks and binds proposers, across threads
 
 
@@ -394,7 +396,9 @@ class Optimizer:
                 "key": info.key,
                 "name": info.name,
                 "kind": info.kind,
-                "default": text(info.default) if info.kind == "text" else info.default,  # type: ignore[arg-type]
+                "default": text(info.default)  # type: ignore[arg-type]
+                if info.kind in TEXT_LIKE_KINDS
+                else info.default,
                 "min_value": info.min_value,
                 "max_value": info.max_value,
                 "log": info.log,
@@ -496,6 +500,11 @@ class Optimizer:
     def run(self) -> OptimizationResult:
         """Run the search and the end phase; the sync form of `run_async`.
 
+        Runs on a new event loop in a worker thread. Strands runs each Bedrock model call (judges' included)
+        and each sync tool call in a thread of the loop's default executor (`asyncio.to_thread`), and one
+        trial can use several at once, so that executor gets 8 threads per `max_workers`, at least 32 and at most
+        256.
+
         A Ctrl-C cancels the run, waits for the cancellation to finish, then raises `KeyboardInterrupt`; a second
         Ctrl-C stops the wait, and the cancellation finishes in the background. Trials and proposer calls in flight
         are cancelled, and a cancelled trial isn't saved. Work in a thread can't be stopped. The wait covers such
@@ -512,10 +521,28 @@ class Optimizer:
             KeyboardInterrupt: A Ctrl-C, once the run is cancelled.
             ValueError: As `run_async`.
         """
-        return _run_in_thread(self.run_async)
+
+        async def with_wide_executor() -> OptimizationResult:
+            self._widen_loop_executor()
+            return await self.run_async()
+
+        return _run_in_thread(with_wide_executor)
+
+    def _widen_loop_executor(self) -> None:
+        """Give the running loop, which the caller owns, the default executor `run()` gives its own."""
+        asyncio.get_running_loop().set_default_executor(
+            ThreadPoolExecutor(max_workers=_executor_threads(self._max_workers), thread_name_prefix="optimizer")
+        )
 
     async def run_async(self) -> OptimizationResult:
         """Score the baseline, run the search until it stops, then the end phase.
+
+        Strands runs each Bedrock model call and each sync tool call in a thread of the running loop's
+        default executor (`asyncio.to_thread`), which asyncio sizes min(32, cpus + 4). A trial waiting for a
+        thread has the wait counted in its `Usage.seconds`. This warns when that executor has fewer threads than
+        `max_workers`, a lower bound: one trial can hold several threads at once, so a larger executor can still
+        make trials wait, and a rollout that uses no threads never waits. Give the loop a larger executor first
+        (`loop.set_default_executor`); `run()` sizes its own loop's executor.
 
         The run directory is locked (`RunDirectory.lock`) until this returns or raises: a resumed run before its
         first write, a new run as soon as it is created.
@@ -538,6 +565,18 @@ class Optimizer:
             ValueError: Another optimizer holds one of the search's proposers; checked before the run directory is
                 created or a `resume` event written.
         """
+        threads = _loop_executor_threads(asyncio.get_running_loop())
+        if threads is not None and threads < self._max_workers:
+            warnings.warn(
+                f"the event loop's default executor has {threads} threads but max_workers is {self._max_workers}: "
+                "Strands runs each Bedrock model call (judges' included) and each sync tool call in a thread of it, "
+                "so trials that call these will wait for a thread and their measured seconds include the wait (one "
+                "trial can hold several threads, so a larger executor can still be too small); before run_async, "
+                "give the loop a larger one, e.g. "
+                f"loop.set_default_executor(ThreadPoolExecutor({_executor_threads(self._max_workers)}))",
+                UserWarning,
+                stacklevel=1,  # here: `run_async` is a coroutine, so the frame above it is the event loop's
+            )
         try:
             await self._start()
             resumed = self._resumed
@@ -1270,9 +1309,9 @@ class Optimizer:
         return FitData(
             space=self._space,
             text_blocks={
-                _block_name(block): [k for k in keys if self._space.param(k).kind == "text"]
+                _block_name(block): [k for k in keys if self._space.param(k).kind in TEXT_LIKE_KINDS]
                 for block, keys in self._blocks
-                if any(self._space.param(k).kind == "text" for k in keys)
+                if any(self._space.param(k).kind in TEXT_LIKE_KINDS for k in keys)
             },
             candidates={c: self._candidates[c].values for c in ids},
             cases=list(getattr(self._case_split, split)),
@@ -2442,6 +2481,37 @@ async def _gather_or_cancel(awaitables: Sequence[Any]) -> list[Any]:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+
+
+def _executor_threads(max_workers: int) -> int:
+    """The default executor size `run()` gives its loop: 8 threads per trial, at least 32 and at most 256.
+
+    `max_workers` is meant to limit the trials, so the executor shouldn't. One trial can use several threads at
+    once (`Experiment` runs a case's evaluators together, and Strands runs one turn's tool calls together); 8 is
+    chosen, not measured. A thread starts only when no idle one is free, so unused threads aren't created, except on
+    Python 3.12: its workers count as idle only when they find the queue empty, so a long run can start every
+    thread; they wait idle and are joined when the loop closes. 32 is the most asyncio's own default executor has.
+    256 keeps a high `max_workers` within the OS's thread limits (`ulimit -u`, which the user's other programs
+    share, and macOS's per-process cap), at the cost of trials waiting for a thread above 32 workers.
+    """
+    return min(256, max(32, 8 * max_workers))
+
+
+def _loop_executor_threads(loop: asyncio.AbstractEventLoop) -> int | None:
+    """How many threads `loop`'s default executor has, or will have when asyncio creates it; None when that can't
+    be read.
+
+    Neither value has a public getter, so this reads `BaseEventLoop._default_executor` and
+    `ThreadPoolExecutor._max_workers`. A loop that doesn't expose that attribute, or an executor of another kind,
+    gives None.
+    """
+    executor = getattr(loop, "_default_executor", _UNREADABLE)
+    if executor is None:  # created on first use as `ThreadPoolExecutor()`
+        executor = ThreadPoolExecutor()  # starts no thread until something is submitted
+    if not isinstance(executor, ThreadPoolExecutor):
+        return None
+    threads = getattr(executor, "_max_workers", None)
+    return threads if isinstance(threads, int) else None
 
 
 class ProposerError(RuntimeError):

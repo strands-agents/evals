@@ -27,7 +27,7 @@ import numpy as np
 
 from ...types.optimization import Value, Values
 from ..bayesbench import Encoder, FactorSpace
-from ..declaration.space import Space
+from ..declaration.space import TEXT_LIKE_KINDS, Space
 from .protocols import Fit
 
 # A level is keyed internally by its option's type and value, so options that print alike (`1` and `"1"`) and an
@@ -118,7 +118,7 @@ class _Design:
 
         Args:
             space: The declared space.
-            text_blocks: Block name -> its text keys.
+            text_blocks: Block name -> its text and dynamic skill-library keys.
             candidates: The fitted candidates' values, in scoring order (the baseline first when it is
                 eligible).
             cases: The split's case names.
@@ -131,7 +131,11 @@ class _Design:
         for info in infos.values():
             key = info.key
             # A one-option choice (a bare component()) can never change, so it isn't a factor.
-            if key in in_texts or info.kind == "text" or (info.kind == "choice" and len(info.options or ()) < 2):
+            if (
+                key in in_texts
+                or info.kind in TEXT_LIKE_KINDS
+                or (info.kind == "choice" and len(info.options or ()) < 2)
+            ):
                 continue
             present = [v[key] for v in fitted if key in v]
             absent = [_INACTIVE] if any(key not in v for v in fitted) else []

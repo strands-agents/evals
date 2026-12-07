@@ -11,6 +11,7 @@ from strands_evals.optimization import (
     TPE,
     Alternate,
     Block,
+    DynamicSkillLibrary,
     Float,
     Int,
     Joint,
@@ -175,6 +176,27 @@ def test_json_numbers_and_booleans_go_to_the_numbers_block_and_json_text_to_text
         ("numbers", "TPE", ["temperature", "max_turns", "stream"]),
         ("text", "Reflection", ["prompt", "stop"]),
     ]
+
+
+class Curator(Fake):
+    kinds = frozenset({"skills"})
+
+
+def _curated_space(tmp_path):
+    (tmp_path / "skills").mkdir(exist_ok=True)
+    return Space({"skills": DynamicSkillLibrary(tmp_path / "skills"), "temperature": Float(0.0, 1.0, default=0.5)})
+
+
+def test_a_curated_library_has_no_default_block(tmp_path):
+    with pytest.raises(ValueError, match="skills is a DynamicSkillLibrary, which no default block proposes"):
+        Search().resolve(_curated_space(tmp_path))
+
+
+def test_a_block_of_curated_libraries_is_named_skills(tmp_path):
+    resolved, _ = Search([Block(Curator(), "skills")]).resolve(_curated_space(tmp_path))
+    assert names(resolved) == [("skills", "Curator", ["skills"]), ("numbers", "TPE", ["temperature"])]
+    with pytest.raises(ValueError, match="can't propose"):
+        Search([Block(Fake(), "skills")]).resolve(_curated_space(tmp_path))
 
 
 def test_a_bare_component_goes_to_no_block():
