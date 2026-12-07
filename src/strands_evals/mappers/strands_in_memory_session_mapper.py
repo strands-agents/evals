@@ -259,7 +259,7 @@ class StrandsInMemorySessionMapper(SessionMapper):
 
             tool_result = item["toolResult"]
             result_text = join_tool_result_content(tool_result.get("content"))
-            # Strands marks a failed tool with `status: "error"`; it writes no `error` key.
+            # Strands marks a failed tool with status "error"; a tool's own "error" key wins.
             error = tool_result.get("error") or ("error" if tool_result.get("status") == "error" else None)
 
             result.append(
