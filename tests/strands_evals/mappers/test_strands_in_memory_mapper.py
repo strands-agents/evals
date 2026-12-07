@@ -2,11 +2,17 @@ import json
 
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanContext, SpanKind, TraceFlags
+from strands import Agent
+from strands import tool as strands_tool
+from strands.telemetry.tracer import get_tracer as strands_tracer
 
 from strands_evals.extractors import parse_available_skills
 from strands_evals.mappers import GenAIConventionVersion, StrandsInMemorySessionMapper
-from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
+from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan, ToolResultContent
+from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
 
 
 @pytest.fixture
@@ -832,3 +838,90 @@ def test_latest_convention_tool_execution_multi_text(provider):
     tool = session.traces[0].spans[0]
     assert isinstance(tool, ToolExecutionSpan)
     assert tool.tool_result.content == "part1\npart2"
+
+
+def test_legacy_tool_execution_span_joins_every_block(provider):
+    """Legacy _convert_tool_execution_span joins all blocks of gen_ai.choice, not just a first text block."""
+    span = make_span(
+        provider,
+        0xAAA,
+        0xBBB,
+        0xCCC,
+        "execute_tool",
+        {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "lookup",
+            "gen_ai.tool.call.id": "t1",
+            "gen_ai.tool.status": "success",
+        },
+        lambda s: s.add_event("gen_ai.choice", {"message": json.dumps([{"json": {"value": 42}}, {"text": "done"}])}),
+    )
+
+    session = StrandsInMemorySessionMapper().map_to_session([span], "sid")
+    tool = session.traces[0].spans[0]
+    assert isinstance(tool, ToolExecutionSpan)
+    assert tool.tool_result.content == '{"value": 42}\ndone'
+
+
+@pytest.mark.parametrize("status, error", [("error", "error"), ("success", None)])
+def test_legacy_process_tool_results_reads_the_status(provider, status, error):
+    """Strands marks a failed tool result with `status: "error"`; it writes no `error` key."""
+    payload = json.dumps([{"toolResult": {"toolUseId": "t1", "status": status, "content": [{"text": "boom"}]}}])
+    span = make_span(
+        provider,
+        0xAAA,
+        0xBBB,
+        0xCCC,
+        "chat",
+        {"gen_ai.operation.name": "chat"},
+        lambda s: (
+            s.add_event("gen_ai.tool.message", {"content": payload}),
+            s.add_event("gen_ai.choice", {"message": '[{"text": "ok"}]'}),
+        ),
+    )
+
+    session = StrandsInMemorySessionMapper().map_to_session([span], "sid")
+    assert session.traces[0].spans[0].messages[0].content[0].error == error
+
+
+# --- A real Strands agent: a tool result read from its span matches the one the next model call was sent ---
+
+
+@strands_tool
+def lookup() -> dict:
+    """Returns a json block and a text block."""
+    return {"status": "success", "content": [{"json": {"value": 42}}, {"text": "done"}]}
+
+
+@strands_tool
+def broken() -> str:
+    """Raises."""
+    raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize("latest", [False, True])
+async def test_a_real_agents_tool_results_read_the_same_from_tool_spans_and_messages(monkeypatch, latest):
+    exporter = InMemorySpanExporter()
+    local = TracerProvider()
+    local.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(strands_tracer(), "tracer", local.get_tracer("strands"))
+    monkeypatch.setattr(strands_tracer(), "use_latest_genai_conventions", latest)
+    model = ScriptedModel([ToolUse("lookup"), ToolUse("broken"), "finished"])
+    agent = Agent(model=model, tools=[lookup, broken], callback_handler=None)
+
+    await agent.invoke_async("go")
+
+    spans = [
+        s
+        for t in StrandsInMemorySessionMapper().map_to_session(exporter.get_finished_spans(), "s").traces
+        for s in t.spans
+    ]
+    from_spans = {s.tool_call.name: s.tool_result for s in spans if isinstance(s, ToolExecutionSpan)}
+    last = max((s for s in spans if isinstance(s, InferenceSpan)), key=lambda s: s.span_info.end_time)
+    sent = {c.tool_call_id: c for m in last.messages for c in m.content if isinstance(c, ToolResultContent)}
+    assert from_spans["lookup"].content == sent[from_spans["lookup"].tool_call_id].content == '{"value": 42}\ndone'
+    assert from_spans["broken"].content == sent[from_spans["broken"].tool_call_id].content
+    assert from_spans["broken"].error == "error" and from_spans["lookup"].error is None
+    if not latest:  # the latest conventions' input messages carry no status
+        assert sent[from_spans["broken"].tool_call_id].error == "error"
+        assert sent[from_spans["lookup"].tool_call_id].error is None

@@ -269,4 +269,22 @@ function serve(tree) {
   eq([found(p)[0], Object.keys(found(p)[1])], ['1 failure · 0 root causes · session s-apart', ['What failed']], 'failures alone read as what failed');
 }
 
+// ── a failed tool call: its result is shown, marked as an error ──
+{
+  /* The Strands mapper records a failed tool with `error: "error"` beside the result's text, on the tool's span
+     and on the result a later model call was sent; another recorder may leave the text out and put it in `error`. */
+  const failed = { content_type: 'tool_result', content: 'no such order', error: 'error' };
+  const FAILED = { session_id: 's-failed', traces: [{ trace_id: 't', session_id: 's-failed', spans: [
+    agent('A', 0, 4, 'where is it'),
+    { ...model('M', 2, 3, 'A'), messages: [{ role: 'user', content: [failed, { content_type: 'tool_result', error: 'timed out' }] }] },
+    { ...tool('T', 1, 2, { parent: 'A' }), tool_result: { content: 'no such order', error: 'error' } },
+  ] }] };
+  const p = await served({ 'tools/failed.session.json': FAILED });
+  await p.click(tab(p));
+  await p.openSession('failed.session.json');
+  eq(texts(p, '#ses-trace .call').filter(c => c.startsWith('tool result')),
+    ['tool result · errorno such order', 'tool result · errortimed out', 'tool result · errorno such order'],
+    'a failed tool result shows its text, not the word in `error`, and falls back to `error` when it has no text');
+}
+
 done();
