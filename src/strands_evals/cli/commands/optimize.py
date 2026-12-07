@@ -383,13 +383,13 @@ def _add_run(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentPa
     )
     parser.add_argument(
         "--tune",
-        metavar="PATH[=JSON_LIST | =int:LO..HI | =float:LO..HI | =curate]",
+        metavar="PATH[=JSON_LIST | =int:LO..HI | =float:LO..HI | =dynamic]",
         action="append",
         default=None,
         help=(
             "with --config or an agent file, repeatable: a dotted config path (or create_harness / createHarness "
             "argument) to tune, as text (e.g. 'description', or "
-            "'skills' for each skill's SKILL.md; 'skills=curate' tunes the whole library, so skills can also be "
+            "'skills' for each skill's SKILL.md; 'skills=dynamic' tunes the whole library, so skills can also be "
             "added and removed), with =JSON_LIST as a choice of JSON values, lists and objects "
             'included (e.g. \'effort=["low","high"]\', or \'builtinTools=[[],["read"]]\' for tool sets), or '
             "with =int:LO..HI / =float:LO..HI as a number in a range (e.g. 'builtinTools.subagent.maxDepth=int:0..3')"

@@ -38,7 +38,7 @@ from ..optimization import DynamicSkillLibrary, Marker, SkillLibrary, TextValue,
 from ..optimization.execution import node
 from ..optimization.execution.status import InfrastructureError
 from ._entrypoint import EntryPointError, _looks_like_path, import_attr
-from ._harness import CURATE, DEFAULT_TUNED, Tuned, _choice, _number, _path, _Range, _set, _split
+from ._harness import DEFAULT_TUNED, DYNAMIC, Tuned, _choice, _number, _path, _Range, _set, _split
 
 logger = logging.getLogger(__name__)
 
@@ -261,14 +261,14 @@ def _declare(
         value = baselines[name] = current(path, text)
         if isinstance(options, _Range):
             markers[name], kind = _number(text, options, value), "number"
-        elif path == ("skills",) and options in (None, CURATE):
+        elif path == ("skills",) and options in (None, DYNAMIC):
             if isinstance(value, list) and len(value) == 1:  # /export writes skills=[project_path(...)]
                 listed.add(name)
                 value = value[0]
             if not isinstance(value, str) or value.startswith(("http://", "https://")):
                 raise ValueError("--tune skills: the agent's skills must be one local folder path (or a list of one)")
             folder = Path(value).expanduser().resolve()
-            library = DynamicSkillLibrary(folder) if options == CURATE else SkillLibrary(folder)
+            library = DynamicSkillLibrary(folder) if options == DYNAMIC else SkillLibrary(folder)
             markers[name], kind = library, "skills"
         elif isinstance(options, list):
             markers[name], kind = _choice(text, "the agent's", options, value), "choice"

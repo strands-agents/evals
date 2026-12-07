@@ -1375,31 +1375,31 @@ def test_a_constraint_table_may_set_its_bound_from_the_baseline(experiment_path,
     assert json.loads((root / "run.json").read_text())["constraints"] == ["tokens <= baseline * 1.5"]
 
 
-def test_tune_skills_curate_declares_the_whole_library(tmp_path):
+def test_tune_skills_dynamic_declares_the_whole_library(tmp_path):
     from strands_evals.cli import _harness
 
     (tmp_path / "skills" / "triage").mkdir(parents=True)
     (tmp_path / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
     path = _write_config(tmp_path, skills="skills")
-    markers, tuned = _harness.declare(path, ["skills=curate"], tune_instructions=False)
+    markers, tuned = _harness.declare(path, ["skills=dynamic"], tune_instructions=False)
     assert type(markers["skills"]).__name__ == "DynamicSkillLibrary" and [t.kind for t in tuned] == ["skills"]
     per_skill, _ = _harness.declare(path, ["skills"], tune_instructions=False)
     assert type(per_skill["skills"]).__name__ == "SkillLibrary"
 
 
-def test_only_skills_can_be_curated(experiment_path, tmp_path, capsys):
-    args = _config_args(experiment_path, _write_config(tmp_path), tmp_path, "--tune", "instructions=curate")
+def test_only_skills_can_be_dynamic(experiment_path, tmp_path, capsys):
+    args = _config_args(experiment_path, _write_config(tmp_path), tmp_path, "--tune", "instructions=dynamic")
     assert main(args) == 2
-    assert "only skills can be curated" in capsys.readouterr().err
+    assert "only skills can be dynamic" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
     ("entry", "spec"),
-    [({"path": "skills", "curate": True}, "skills=curate"), ({"path": "skills"}, "skills")],
+    [({"path": "skills", "dynamic": True}, "skills=dynamic"), ({"path": "skills"}, "skills")],
 )
-def test_a_run_files_tune_table_curates_with_curate_true(entry, spec):
+def test_a_run_files_tune_table_is_dynamic_with_dynamic_true(entry, spec):
     from strands_evals.cli import _optimize
 
     assert _optimize._tune_spec("tune[0]", entry) == spec
-    with pytest.raises(ValueError, match="curate must be true"):
-        _optimize._tune_spec("tune[0]", {"path": "skills", "curate": False})
+    with pytest.raises(ValueError, match="dynamic must be true"):
+        _optimize._tune_spec("tune[0]", {"path": "skills", "dynamic": False})

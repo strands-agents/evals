@@ -96,7 +96,7 @@ def declare(
 
     Args:
         config_path: The portable config (JSON).
-        tune: The `--tune` specs: `PATH` (a text field, or `skills`, each skill's `SKILL.md` tuned), `skills=curate`
+        tune: The `--tune` specs: `PATH` (a text field, or `skills`, each skill's `SKILL.md` tuned), `skills=dynamic`
             (the whole library, so skills can also be added and removed), `PATH=JSON_LIST` (a choice), or
             `PATH=int:LO..HI` / `PATH=float:LO..HI` (a number in an inclusive range).
         tune_instructions: Whether `instructions` is tuned without a `--tune` naming it (`--no-tune-instructions`).
@@ -131,13 +131,16 @@ def declare(
             number = _number(text, options, _get(current, path, text))
             _check_accepted(raw, path, text, _samples(options, number.default))
             markers[name], kind = number, "number"
-        elif path == ("skills",) and options in (None, CURATE):
+        elif path == ("skills",) and options in (None, DYNAMIC):
             skills = raw.get("skills")
             if not isinstance(skills, str) or skills.startswith(("http://", "https://")):
                 raise ValueError("--tune skills: the config's skills must be one local folder path")
             folder = Path(skills).expanduser()
             folder = folder if folder.is_absolute() else config_path.parent / folder
-            markers[name], kind = (DynamicSkillLibrary(folder) if options == CURATE else SkillLibrary(folder)), "skills"
+            markers[name], kind = (
+                (DynamicSkillLibrary(folder) if options == DYNAMIC else SkillLibrary(folder)),
+                "skills",
+            )
         elif isinstance(options, list):
             value = _get(current, path, text)
             marker = _choice(text, "the config's", options, value)
@@ -332,21 +335,21 @@ def _range(path: str, raw: str) -> _Range:
     return _Range("int" if kind == "int" else "float", lo, hi)
 
 
-# `--tune skills=curate`: the skills folder as one value (`DynamicSkillLibrary`), so skills can be added and removed.
-CURATE = "curate"
+# `--tune skills=dynamic`: the skills folder as one value (`DynamicSkillLibrary`), so skills can be added and removed.
+DYNAMIC = "dynamic"
 
 
 def _split(spec: str) -> tuple[str, list[Any] | _Range | str | None]:
-    """`PATH`, `PATH=JSON_LIST`, `PATH=int:LO..HI` / `PATH=float:LO..HI`, or `skills=curate` (`CURATE`)."""
+    """`PATH`, `PATH=JSON_LIST`, `PATH=int:LO..HI` / `PATH=float:LO..HI`, or `skills=dynamic` (`DYNAMIC`)."""
     path, sep, raw = spec.partition("=")
     if not path:
         raise ValueError(f"--tune must be PATH, PATH=JSON_LIST, or PATH=int:LO..HI / float:LO..HI (got '{spec}')")
     if not sep:
         return path, None
-    if raw == CURATE:
+    if raw == DYNAMIC:
         if path != "skills":
-            raise ValueError(f"--tune {path}=curate: only skills can be curated")
-        return path, CURATE
+            raise ValueError(f"--tune {path}=dynamic: only skills can be dynamic")
+        return path, DYNAMIC
     if raw.startswith(("int:", "float:")):
         return path, _range(path, raw)
     try:
