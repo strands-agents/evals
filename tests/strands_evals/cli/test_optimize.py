@@ -931,6 +931,67 @@ def test_a_flag_replaces_the_file_value_it_excludes(experiment_path, tmp_path, c
     assert main(["--json", "optimize", "run", str(path), *flag]) == 0, capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("extra_flags", "expected_pareto", "expected_specs"),
+    [
+        (["--objective", f"{AGENTS}:objective"], False, [f"{AGENTS}:objective"]),
+        (["--objective", "maximize:Correct"], False, ["maximize:Correct"]),
+        (
+            ["--objective", "maximize:Correct", "--objective", "minimize:tokens:scale=500"],
+            False,
+            ["maximize:Correct", "minimize:tokens:scale=500"],
+        ),
+        (
+            ["--objective", "maximize:Correct", "--objective", "minimize:tokens", "--pareto"],
+            True,
+            ["maximize:Correct", "minimize:tokens"],
+        ),
+    ],
+)
+def test_objective_flag_replaces_run_files_pareto_flag(tmp_path, extra_flags, expected_pareto, expected_specs):
+    from strands_evals.cli._optimize import apply_run_file
+    from strands_evals.cli.main import _build_parser
+
+    body = RUN_FILE.replace(
+        'objective = ["maximize:Correct"]',
+        'objective = ["maximize:Correct", "minimize:tokens"]\npareto = true',
+    )
+    path = _write_run_file(tmp_path, body)
+    parser = _build_parser()
+    args = parser.parse_args(["optimize", "run", str(path), *extra_flags])
+    apply_run_file(path, args.run_parser, args)
+    assert args.pareto is expected_pareto
+    assert args.objective_specs == expected_specs
+
+
+def test_pareto_flag_keeps_run_files_objectives_and_cli_objective_replaces_pareto_end_to_end(
+    experiment_path, tmp_path, capsys, hooks
+):
+    body = RUN_FILE.replace(
+        'objective = ["maximize:Correct"]',
+        'objective = ["maximize:Correct", "minimize:tokens"]\npareto = true',
+    )
+    path = _write_run_file(tmp_path, body)
+    assert main(["--json", "optimize", "run", str(path), "--objective", f"{AGENTS}:objective"]) == 0, (
+        capsys.readouterr().err
+    )
+    root = _only_run(tmp_path)
+    assert json.loads((root / "run.json").read_text())["objective"] == "Maximize(Correct)"
+    assert json.loads((root / "cli.json").read_text())["pareto"] is False
+
+    # Passing --pareto alone still combines with the run file's objective list.
+    non_pareto = tmp_path / "weighted.toml"
+    non_pareto.write_text(
+        RUN_FILE.replace(
+            'objective = ["maximize:Correct"]',
+            'objective = ["maximize:Correct", "minimize:tokens"]',
+        ).replace('base_dir = "runs"', 'base_dir = "runs2"')
+    )
+    assert main(["--json", "optimize", "run", str(non_pareto), "--pareto"]) == 0, capsys.readouterr().err
+    root2 = (tmp_path / "runs2").iterdir().__next__()
+    assert json.loads((root2 / "run.json").read_text())["objective"].startswith("Pareto(")
+
+
 def test_n_finalists_replaces_the_files_final_pick(experiment_path, tmp_path, capsys, hooks):
     path = _write_run_file(tmp_path, RUN_FILE + f'final_pick = "{AGENTS}:final_pick"\n')
     assert main(["--json", "optimize", "run", str(path), "--n-finalists", "1"]) == 0, capsys.readouterr().err
