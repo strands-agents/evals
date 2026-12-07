@@ -261,6 +261,16 @@ def test_submit_is_all_or_nothing(folders):
     assert submitted == {"earlier": "kept"}
 
 
+def test_submit_reports_an_empty_mapping_instead_of_success(folders):
+    submitted, rejected = {"earlier": "kept"}, []
+    out = _submit_tool(folders.work, submitted, ["prompt", "tone"], {}, rejected)(file_path_dict={})
+    assert out == (
+        "Errors:\nfile_path_dict is empty, so nothing was submitted. Name each value to change, mapped to its file in "
+        "your working folder (the parameters are `prompt`, `tone`); to change nothing, don't submit."
+    )
+    assert submitted == {"earlier": "kept"} and rejected == []  # reported like a bad file, not a refused value
+
+
 @pytest.mark.parametrize(
     "header",
     ["# Version 26\nrank: 1\n", "# Version 0 (the baseline)\r\nbuilt from: nothing (the start)\n"],

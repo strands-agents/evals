@@ -697,7 +697,8 @@ def _submit_tool(
     submission is taken. Names are checked first, so a wrong name is refused even when its file can't be read. A
     value is empty when nothing is left after stripping, unless that leaves the parent's value as it was (a blank
     parent). Each submission refused for a name, an empty value, or a version's header is appended to
-    `rejected` (value name -> why); a bad file is only reported to the agent, which is told why either way.
+    `rejected` (value name -> why); a bad file, or an empty `file_path_dict`, is only reported to the agent, which is
+    told why either way.
 
     Each value is stripped (a shell's `echo` and heredocs add a newline the agent didn't mean), then given the leading
     and trailing whitespace of the parent's value under that key, so a file's final newline survives: an unchanged
@@ -720,6 +721,11 @@ def _submit_tool(
             file_path_dict: Dict mapping parameter names to file paths.
                 e.g., {"system_prompt": "<working folder>/system_prompt.txt"}
         """
+        if not file_path_dict:
+            return (
+                "Errors:\nfile_path_dict is empty, so nothing was submitted. Name each value to change, mapped to its "
+                f"file in your working folder (the parameters are {names}); to change nothing, don't submit."
+            )
         unknown = [key for key in file_path_dict if key not in keys]
         if unknown:
             return refuse(
