@@ -693,7 +693,8 @@ def _submit_tool(
     """A tool that reads each submitted value from a file in `work` (real path checked) into `submitted`, replacing
     only the values it names (an earlier submission's others are kept); all or nothing: one name outside `keys`, one
     bad file, one empty value, or one value carrying a version's header (`_VERSION_HEADER`), and nothing from this
-    submission is taken. Names are checked first, so a wrong name is refused even when its file can't be read. A
+    submission is taken. Names are checked first, so a wrong name is refused even when its file can't be read, and the
+    parameters are listed once after the reasons. A
     value is empty when nothing is left after stripping, unless that leaves the parent's value as it was (a blank
     parent). Each submission refused for a name, an empty value, or a version's header is appended to
     `rejected` (value name -> why); a bad file, or an empty `file_path_dict`, is only reported to the agent, which is
@@ -706,9 +707,11 @@ def _submit_tool(
     """
     names = ", ".join(f"`{key}`" for key in keys)
 
-    def refuse(reasons: dict[str, str]) -> str:
+    def refuse(reasons: dict[str, str], note: str = "") -> str:
+        """The refusal, `reasons` recorded; `note` is said once after them, to the agent only (`_converse` rebuilds a
+        send-back from `rejected`, so each reason stands on its own)."""
         rejected.append(reasons)
-        return "Refused, nothing was submitted:\n" + "\n".join(f"{k}: {r}" for k, r in reasons.items())
+        return "Refused, nothing was submitted:\n" + "\n".join(f"{k}: {r}" for k, r in reasons.items()) + note
 
     @tool
     def submit_optimized_params(file_path_dict: dict[str, str]) -> str:
@@ -727,13 +730,12 @@ def _submit_tool(
             )
         unknown = [key for key in file_path_dict if key not in keys]
         if unknown:
-            return refuse(
-                {
-                    key: "not one of the parameters to rewrite. Submit each value under its exact name and leave any "
-                    f"other name out; the parameters are {names}"
-                    for key in unknown
-                }
+            # One short reason per name, the list once: the message would otherwise grow as unknown names x keys.
+            reason = (
+                "not one of the parameters to rewrite. Submit each value under its exact name, as your task message "
+                "gives it, and leave any other name out"
             )
+            return refuse(dict.fromkeys(unknown, reason), note=f"\nThe parameters are {names}.")
         values = {}
         errors = []
         for key, path in file_path_dict.items():

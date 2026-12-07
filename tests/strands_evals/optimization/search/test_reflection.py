@@ -312,12 +312,25 @@ def test_submit_refuses_a_name_that_is_not_a_parameter(folders, name):
     submit = _submit_tool(folders.work, submitted, ["prompt", "skills/triage/SKILL.md"], {}, rejected)
     out = submit(file_path_dict={"prompt": "p.txt", name: "missing.txt"})
     reason = (
-        "not one of the parameters to rewrite. Submit each value under its exact name and leave any other name out; "
-        "the parameters are `prompt`, `skills/triage/SKILL.md`"
+        "not one of the parameters to rewrite. Submit each value under its exact name, as your task message gives it, "
+        "and leave any other name out"
     )
-    assert out == f"Refused, nothing was submitted:\n{name}: {reason}"
+    assert (
+        out
+        == f"Refused, nothing was submitted:\n{name}: {reason}\nThe parameters are `prompt`, `skills/triage/SKILL.md`."
+    )
     assert submitted == {"earlier": "kept"}
-    assert rejected == [{name: reason}]
+    assert rejected == [{name: reason}]  # the list is said once to the agent, not recorded per name
+
+
+def test_submit_lists_the_parameters_once_however_many_names_are_wrong(folders):
+    keys = [f"skills/skill-{i:02d}/SKILL.md" for i in range(20)]
+    rejected = []
+    submit = _submit_tool(folders.work, {}, keys, {}, rejected)
+    out = submit(file_path_dict={f"skills_skill-{i:02d}_SKILL.md": "x.txt" for i in range(20)})
+    assert out.count("`skills/skill-00/SKILL.md`") == 1 and len(out) < 4000  # was 14,251 with the list per name
+    (reasons,) = rejected
+    assert len(reasons) == 20 and all(len(r) < 300 for r in reasons.values())  # each fits state["rejected"]'s cap
 
 
 @pytest.mark.parametrize(("parent", "written"), [({"prompt": "Old.\n"}, ""), ({"prompt": "Old."}, "  \n\n"), ({}, "")])
