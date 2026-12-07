@@ -1150,9 +1150,9 @@ def _trial_line(r: dict[str, Any], cap: int) -> str:
 def _digest_text(rows: Sequence[dict[str, Any]], threshold: float, limit: int) -> str:
     """The digest of every trace: a header, then every case with a conversation whose reward is below `threshold`
     (each of its conversations: its file, reward, how it ended, the evaluators' reasons, its size; in the short
-    form, one line per case naming only its failing files), then the cases where
-    every conversation succeeded. Its fields are cut until it fits in `limit` characters; every case that did not
-    succeed is always named (when even their names do not fit, the digest says how many lines are left out)."""
+    form, one line per case naming only its failing files), then the cases where every conversation succeeded. Its
+    fields are cut until it fits in `limit` characters; every case that did not succeed is always named (when even their
+    names do not fit, the digest says how many lines are left out)."""
     by_case: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by_case.setdefault(r["case"], []).append(r)
