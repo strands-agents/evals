@@ -10,8 +10,10 @@ from pathlib import Path
 import pytest
 
 from strands_evals import Case, Experiment
-from strands_evals.cli.main import main
-from strands_evals.optimization import OptimizationResult, Patch, Proposer
+from strands_evals.cli import _harness, _optimize
+from strands_evals.cli.main import _build_parser, main
+from strands_evals.optimization import Float, JsonChoice, OptimizationResult, Optimizer, Patch, Proposer, Space
+from tests.strands_evals.cli.fixtures import optimize_agents
 from tests.strands_evals.cli.fixtures.optimize_agents import EXACT, Correct
 
 AGENTS = "tests.strands_evals.cli.fixtures.optimize_agents"
@@ -311,8 +313,6 @@ def test_agent_flags_go_with_their_agent(experiment_path, tmp_path, capsys, extr
 
 
 def test_config_run_takes_a_rollout(experiment_path, tmp_path, monkeypatch, scripted_text_proposer):
-    from tests.strands_evals.cli.fixtures import optimize_agents
-
     monkeypatch.setattr(optimize_agents, "ROLLOUTS", [])
     config = _write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -322,8 +322,6 @@ def test_config_run_takes_a_rollout(experiment_path, tmp_path, monkeypatch, scri
 
 
 def test_each_trial_gets_an_empty_session_and_a_copy_of_the_memory(tmp_path):
-    from strands_evals.cli import _harness
-
     memory = tmp_path / "memories"
     memory.mkdir()
     (memory / "note.md").write_text("remember this")
@@ -398,8 +396,6 @@ def _iterations(root: Path) -> list[int]:
 def _fresh_fixtures():
     """The fixture module, imported again: its objects as a new process would see them (a `Search` keeps its
     proposers' state from the run that used it)."""
-    from tests.strands_evals.cli.fixtures import optimize_agents
-
     return importlib.reload(optimize_agents)
 
 
@@ -851,20 +847,12 @@ def test_ctrl_c_says_how_to_resume(experiment_path, tmp_path, monkeypatch, capsy
     async def interrupted(optimizer, on_folder):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(_optimize_module(), "drive", interrupted)
+    monkeypatch.setattr(_optimize, "drive", interrupted)
     assert main(_run_args(experiment_path, tmp_path)) == 130
     assert "continue with `strands-evals optimize resume" in capsys.readouterr().err
 
 
-def _optimize_module():
-    from strands_evals.cli import _optimize
-
-    return _optimize
-
-
 def test_resume_overrides_a_killed_run_and_warns_on_a_finished_one(experiment_path, tmp_path, monkeypatch, capsys):
-    from strands_evals.optimization import Optimizer
-
     assert main(_run_args(experiment_path, tmp_path)) == 0
     root = _only_run(tmp_path)
     killed = _killed_copy(root, tmp_path)
@@ -949,9 +937,6 @@ def test_a_flag_replaces_the_file_value_it_excludes(experiment_path, tmp_path, c
     ],
 )
 def test_objective_flag_replaces_run_files_pareto_flag(tmp_path, extra_flags, expected_pareto, expected_specs):
-    from strands_evals.cli._optimize import apply_run_file
-    from strands_evals.cli.main import _build_parser
-
     body = RUN_FILE.replace(
         'objective = ["maximize:Correct"]',
         'objective = ["maximize:Correct", "minimize:tokens"]\npareto = true',
@@ -959,7 +944,7 @@ def test_objective_flag_replaces_run_files_pareto_flag(tmp_path, extra_flags, ex
     path = _write_run_file(tmp_path, body)
     parser = _build_parser()
     args = parser.parse_args(["optimize", "run", str(path), *extra_flags])
-    apply_run_file(path, args.run_parser, args)
+    _optimize.apply_run_file(path, args.run_parser, args)
     assert args.pareto is expected_pareto
     assert args.objective_specs == expected_specs
 
@@ -1005,7 +990,7 @@ def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, m
         models.append(model)
         return AddInstruction()
 
-    monkeypatch.setattr(_optimize_module(), "Reflection", reflection)
+    monkeypatch.setattr(_optimize, "Reflection", reflection)
     _write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     body = (
@@ -1020,7 +1005,7 @@ def test_ctrl_c_before_the_run_starts(experiment_path, tmp_path, monkeypatch, ca
     def interrupted(inputs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(_optimize_module(), "load_experiment", interrupted)
+    monkeypatch.setattr(_optimize, "load_experiment", interrupted)
     assert main(_run_args(experiment_path, tmp_path)) == 130
     assert "interrupted before the run started; nothing was spent" in capsys.readouterr().err
 
@@ -1057,8 +1042,6 @@ def test_resume_ignores_cli_json_keys_it_does_not_know(experiment_path, tmp_path
 
 
 def test_a_harness_version_change_warns(caplog):
-    from strands_evals.cli import _optimize
-
     _optimize.check_harness_version(_optimize.Inputs(experiment_file="x", config="agent.json", harness_version="0.0.1"))
     assert "strands-harness version differs" in caplog.text
 
@@ -1170,8 +1153,6 @@ def test_a_route_flag_drops_only_the_file_keys_that_conflict(
     ],
 )
 def test_the_host_tools_warning_reads_builtin_tools_as_the_harness_does(tmp_path, caplog, builtin_tools, warned):
-    from strands_evals.cli import _harness
-
     caplog.clear()
     _harness.warn_host_tools(_write_config(tmp_path, builtinTools=builtin_tools))
     assert (f"tools=<{', '.join(warned)}>" in caplog.text) if warned else ("tools=<" not in caplog.text)
@@ -1248,9 +1229,6 @@ def _timeout_config(folder: Path) -> Path:
 
 
 def test_a_float_range_declares_a_float_around_the_config_value(tmp_path):
-    from strands_evals.cli import _harness
-    from strands_evals.optimization import Float
-
     markers, tuned = _harness.declare(_timeout_config(tmp_path), [f"{TIMEOUT}=float:1..60"], tune_instructions=False)
     marker = markers[TIMEOUT.replace(".", "_")]
     assert isinstance(marker, Float) and (marker.min_value, marker.max_value, marker.default) == (1.0, 60.0, 30.0)
@@ -1268,8 +1246,6 @@ def test_a_float_range_declares_a_float_around_the_config_value(tmp_path):
 def test_a_ranged_number_reaches_each_trials_config(
     experiment_path, tmp_path, monkeypatch, capsys, path, kind, low, high, write, tune
 ):
-    from strands_evals.cli import _harness
-
     seen = []
     real = _harness.harness_agent_kwargs_from_config
 
@@ -1352,9 +1328,6 @@ def test_a_bad_range_table_is_a_usage_error(experiment_path, tmp_path, capsys, f
 
 
 def test_a_list_choice_declares_a_json_choice_on_the_config(tmp_path):
-    from strands_evals.cli import _harness
-    from strands_evals.optimization import JsonChoice, Space
-
     config = _write_config(tmp_path)
     markers, tuned = _harness.declare(config, ['builtinTools=[[],["read"]]'], tune_instructions=False)
     marker = markers["builtinTools"]
@@ -1365,8 +1338,6 @@ def test_a_list_choice_declares_a_json_choice_on_the_config(tmp_path):
 
 
 def test_a_list_choice_missing_the_configs_value_is_rejected(tmp_path):
-    from strands_evals.cli import _harness
-
     config = _write_config(tmp_path, builtinTools=["read"])
     with pytest.raises(ValueError, match="the config's value .* must be one of the options"):
         _harness.declare(config, ['builtinTools=[[],["write"]]'], tune_instructions=False)
@@ -1382,14 +1353,10 @@ def test_a_list_choice_missing_the_configs_value_is_rejected(tmp_path):
     ],
 )
 def test_a_constraint_bound_may_be_set_from_the_baseline(spec, expected):
-    from strands_evals.cli import _optimize
-
     assert str(_optimize.parse_constraint(spec)) == expected
 
 
 def test_a_constraint_bound_may_be_the_baseline_itself():
-    from strands_evals.cli import _optimize
-
     assert str(_optimize.parse_constraint("tokens<=baseline")) == "tokens <= baseline + 0"
 
 
@@ -1407,8 +1374,6 @@ def test_a_constraint_bound_may_be_the_baseline_itself():
     ],
 )
 def test_a_bad_baseline_bound_is_a_value_error_with_its_reason(spec, message):
-    from strands_evals.cli import _optimize
-
     with pytest.raises(ValueError, match=message):
         _optimize.parse_constraint(spec)
 
