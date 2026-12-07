@@ -219,8 +219,11 @@ class InteractionsEvaluator(Evaluator[InputT, OutputT]):
         Returns:
             The results of the evaluation as EvaluationOutput.
         """
-        if not evaluation_case.actual_interactions:
-            raise KeyError("Please make sure the task function returns a dictionary with the key 'interactions'.")
+        if evaluation_case.actual_interactions is None:
+            raise KeyError(
+                "Please make sure the task function returns a dictionary with the key 'interactions' "
+                "of type list[Interaction]."
+            )
         num_interactions = len(evaluation_case.actual_interactions)
 
         if num_interactions == 0:
