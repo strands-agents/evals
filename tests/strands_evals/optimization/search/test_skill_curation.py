@@ -446,3 +446,32 @@ async def test_a_skill_stored_as_skill_md_is_shown_as_skill_md_in_capitals(tmp_p
     await curate(space, [], model=model)
     results = json.dumps([b["toolResult"] for m in model.sent[1] for b in m["content"] if "toolResult" in b])
     assert "SKILL.md" in results and "skill.md" not in results
+
+
+DEEP = "---\nname: refunds\ndescription: " + "[" * 3000 + "]" * 3000 + "\n---\nBody.\n"  # 6,042 chars: under the cap
+
+
+async def test_an_edit_that_cannot_be_checked_is_dropped_and_sent_back_and_the_others_kept(space, caplog):
+    """A `SKILL.md` whose frontmatter nests 3,000 levels deep makes the YAML parser raise `RecursionError` from
+    `space.validate`; the edit is dropped with the reason instead of stopping the run, and the other edit is kept."""
+    revised = skill_text("triage", "Sort by severity first.\n")
+    model = Recording(
+        [write("create/refunds/SKILL.md", DEEP), write("update/triage/SKILL.md", revised), manifest(), "Done.", "Kept."]
+    )
+    (patch,), events = await curate(space, [], model=model)
+    assert json.loads(patch.updates["skills"]) == {"billing": skill_text("billing"), "triage": revised}
+    state = patch.state["skills"]
+    assert state["applied"] == {"retire": [], "update": ["triage"], "create": []}
+    assert state["dropped"] == {
+        "create refunds": "could not be checked: RecursionError: maximum recursion depth exceeded"
+    }
+    assert all("- create/refunds/SKILL.md: could not be checked: RecursionError" in m for m in sent(model))
+    assert events == []  # not a leak: nothing screened
+    records = [r for r in caplog.records if r.name == "strands_evals.optimization.search.skill_curation"]
+    assert len(records) == 3  # checked on the first turn and again after each of the two send-backs
+    for record in records:
+        assert record.levelname == "WARNING" and record.exc_info is not None and record.exc_info[0] is RecursionError
+        assert record.getMessage() == (
+            "key=<skills>, edit=<create refunds>, error_type=<RecursionError> | dropped a curator's edit that could "
+            "not be checked"
+        )

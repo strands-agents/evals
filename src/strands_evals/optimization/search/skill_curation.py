@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -42,6 +43,8 @@ from .reflection import (
     _shown_sources,
     _write_traces,
 )
+
+logger = logging.getLogger(__name__)
 
 _FALLBACK_RATIONALE = "curated by SkillCuration"  # when the agent's reply ends with no text
 _MANIFEST_CHARS = 20_000  # of the curator's manifest.json, kept in the patch's state
@@ -427,7 +430,9 @@ def _apply(
     What `_read_decisions` couldn't read is dropped first, as is every edit of a skill the curation both retires and
     revises, or both creates and updates. The rest are applied one by one, retirements first, then updates, then new
     skills, each checked against the value so far with `space.validate` (frontmatter, name, `size_cap`) and the
-    leakage screen; one that fails is dropped and the others kept. A retirement of a skill the library doesn't hold
+    leakage screen; one that fails is dropped and the others kept, and so is one whose check raises anything else
+    (`RecursionError` on deeply nested frontmatter, say), with the error as its reason and a warning logged, since an
+    edit that can't be checked is never proposed. A retirement of a skill the library doesn't hold
     is dropped; an update of one it doesn't hold is a new skill, and a new skill named like one it holds is an update
     (`applied` records what happened).
     """
@@ -458,17 +463,28 @@ def _apply(
             else:
                 if current.get(name) == text:
                     continue  # nothing to change
-                leak = _leak(text, held.get(name), names, sources)
-                if leak is not None:
-                    dropped[label] = leak
-                    screened.append(f"{name}: {leak}")
-                    continue
                 trial = {**current, name: text}
-            candidate = _skills_json(trial)
             try:
-                request.space.validate({**parent, key: candidate})
-            except ValueError as error:
-                dropped[label] = str(error)
+                leak = None if kind == "retire" else _leak(text, held.get(name), names, sources)
+                if leak is None:
+                    try:
+                        request.space.validate({**parent, key: _skills_json(trial)})
+                    except ValueError as error:
+                        dropped[label] = str(error)
+                        continue
+            except Exception as error:  # noqa: BLE001 - an edit that can't be checked is dropped, never proposed
+                dropped[label] = f"could not be checked: {type(error).__name__}: {error}"[:300]
+                logger.warning(
+                    "key=<%s>, edit=<%s>, error_type=<%s> | dropped a curator's edit that could not be checked",
+                    key,
+                    label,
+                    type(error).__name__,
+                    exc_info=True,
+                )
+                continue
+            if leak is not None:
+                dropped[label] = leak
+                screened.append(f"{name}: {leak}")
                 continue
             applied["retire" if kind == "retire" else "update" if name in current else "create"].append(name)
             current = trial
