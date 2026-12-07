@@ -157,11 +157,10 @@ class Reflection(Proposer):
     ran, whose agent raised, or whose guardrails raise, logs that spend as `proposer_usage` instead (nothing when
     cancelled). The submit tool refuses a name outside the block and an empty file, and tells the agent why.
     Guardrails run in code after the agent returns, including the leakage screen (drop a value that adds a shown
-    case's identifier-like name, or a
-    verbatim run of >= 40 characters from a shown trial's input, output, or conversation, that the
-    parent's value didn't contain), logged as `screened`; a value they fail to check is dropped. A submitted value
-    over its `size_cap` is sent back, in the same conversation, to be shortened, up to `over_limit_retries` times;
-    one still over is dropped and the parent's value kept.
+    case's identifier-like name, or a verbatim run of >= 40 characters from a shown trial's input, output, or
+    conversation, that the parent's value didn't contain), logged as `screened`; a value they fail to check is
+    dropped. A submitted value over its `size_cap` is sent back, in the same conversation, to be shortened, up to
+    `over_limit_retries` times; one still over is dropped and the parent's value kept.
 
     Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows; use WSL or a Linux container there).
 
