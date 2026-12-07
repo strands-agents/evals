@@ -1125,8 +1125,8 @@ def _messages(trajectory: Any) -> list[Any]:
 
 
 def _tool_result_block(result: ToolResult) -> dict[str, Any]:
-    """A tool's result as a Strands `toolResult` block. One form for a result read from a model call's input and one
-    read from the tool's own span, so a conversation ending on the latter is still the start of its continuation."""
+    """A tool's result as a Strands `toolResult` block, for a result read from a model call's input or from the tool's
+    own span."""
     return {
         "toolResult": {
             "toolUseId": result.tool_call_id,
@@ -1146,17 +1146,12 @@ def _trailing_results(conversation: list[dict[str, Any]], tools: Sequence[ToolEx
     interrupted tool (`tool_context.interrupt`, `handoff_to_user`) ends its span with no result, which the mapper
     reads as an empty success; a tool that returned "" is left out with it. The text is the tool's own result, which
     may differ from what the model would have been sent: a hook such as `ContextOffloader` can rewrite it, and the
-    span keeps the original; under the default conventions the mapper keeps one block of a span's output (#725 reads
-    them all).
+    span keeps the original; under the default conventions the mapper keeps one block of a span's output.
     """
     if not conversation or conversation[-1]["role"] != "assistant":
         return []
     pending = [b["toolUse"]["toolUseId"] for b in conversation[-1]["content"] if b.get("toolUse", {}).get("toolUseId")]
-    results = {
-        s.tool_call.tool_call_id: s.tool_result
-        for s in tools
-        if s.tool_call.tool_call_id in pending and (s.tool_result.content or s.tool_result.error)
-    }
+    results = {s.tool_call.tool_call_id: s.tool_result for s in tools if s.tool_result.content or s.tool_result.error}
     content = [_tool_result_block(results[call_id]) for call_id in pending if call_id in results]
     return [{"role": "user", "content": content}] if content else []
 
