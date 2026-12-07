@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import json
 import logging
 
 from strands.models.model import Model
@@ -23,6 +24,45 @@ from ..types.trace import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_BEDROCK_MODEL_ID = "global.anthropic.claude-sonnet-4-6"
+
+
+def _serializable_tools(tools: list[Any] | None) -> list[Any]:
+    """Return the tools that can be written as valid JSON in a utf-8 file.
+
+    Used by evaluators that take a `tools` argument to keep those tools in `to_dict()`.
+    Tools that cannot be written (decorated functions, NaN or Infinity floats, strings with
+    unpaired surrogates) are skipped with a warning and must be re-attached after loading.
+
+    Args:
+        tools: The tools given to the evaluator, or None.
+
+    Returns:
+        The tools that can be written, in their original order.
+    """
+    serializable_tools = []
+    for tool in tools or []:
+        try:
+            # Check each tool with the same settings Experiment.to_file() uses.
+            # The utf-8 encode rejects unpaired surrogates. allow_nan=False
+            # rejects NaN and Infinity, which are not allowed in valid JSON.
+            # UnicodeEncodeError is a subclass of ValueError.
+            json.dumps(tool, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError):
+            tool_name = getattr(tool, "tool_name", None) or getattr(tool, "__name__", None)
+            if not isinstance(tool_name, str):
+                # The tool may be a plain string or a dict with no name attribute.
+                # A short ascii() preview identifies it better than a type name.
+                tool_name = ascii(tool)
+                if len(tool_name) > 80:
+                    tool_name = tool_name[:77] + "..."
+            logger.warning(
+                "tool_name=<%s> | skipping tool that cannot be written as valid utf-8 JSON, "
+                "re-attach it via the `tools` attribute after loading",
+                tool_name,
+            )
+        else:
+            serializable_tools.append(tool)
+    return serializable_tools
 
 
 class Evaluator(Generic[InputT, OutputT]):

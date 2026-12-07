@@ -824,6 +824,29 @@ def test_experiment_to_file_round_trip_with_evaluator_tools(tmp_path):
     assert loaded.evaluators[0].tools == ["my_pkg.calculator"]
 
 
+def test_experiment_to_file_round_trip_with_trajectory_evaluator_tools(tmp_path):
+    """TrajectoryEvaluator with tools survives to_file/from_file: string tools round-trip,
+    decorated-function tools are skipped, and the default scoring tools are not written (issue #381)."""
+
+    @strands_tool
+    def verify_step(step: str) -> str:
+        """Verify a step."""
+        return "valid"
+
+    cases = [Case(name="test", input="hello")]
+    evaluator = TrajectoryEvaluator(rubric="rubric", tools=[verify_step, "my_pkg.calculator"])
+    experiment = Experiment(cases=cases, evaluators=[evaluator])
+    file_path = tmp_path / "experiment.json"
+
+    experiment.to_file(str(file_path))
+    loaded = Experiment.from_file(str(file_path))
+
+    assert len(loaded.evaluators) == 1
+    assert isinstance(loaded.evaluators[0], TrajectoryEvaluator)
+    assert loaded.evaluators[0].tools == ["my_pkg.calculator"]
+    assert loaded.evaluators[0].to_dict() == evaluator.to_dict()
+
+
 def test_experiment_to_file_rejects_nan_without_corrupting_existing_file(tmp_path):
     """to_file() raises on NaN values instead of writing invalid JSON, and leaves an
     existing file untouched (issue #380)."""
