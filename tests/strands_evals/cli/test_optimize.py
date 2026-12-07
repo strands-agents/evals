@@ -1402,8 +1402,6 @@ def test_a_constraint_table_may_set_its_bound_from_the_baseline(experiment_path,
 
 
 def test_tune_skills_dynamic_declares_the_whole_library(tmp_path):
-    from strands_evals.cli import _harness
-
     (tmp_path / "skills" / "triage").mkdir(parents=True)
     (tmp_path / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
     path = _write_config(tmp_path, skills="skills")
@@ -1424,8 +1422,6 @@ def test_only_skills_can_be_dynamic(experiment_path, tmp_path, capsys):
     [({"path": "skills", "dynamic": True}, "skills=dynamic"), ({"path": "skills"}, "skills")],
 )
 def test_a_run_files_tune_table_is_dynamic_with_dynamic_true(entry, spec):
-    from strands_evals.cli import _optimize
-
     assert _optimize._tune_spec("tune[0]", entry) == spec
     with pytest.raises(ValueError, match="dynamic must be true"):
         _optimize._tune_spec("tune[0]", {"path": "skills", "dynamic": False})
