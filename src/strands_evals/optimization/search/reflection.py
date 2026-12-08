@@ -47,6 +47,8 @@ from ...types.trace import (
     InferenceSpan,
     Session,
     ToolCallContent,
+    ToolExecutionSpan,
+    ToolResult,
     ToolResultContent,
     _to_aware_utc,
 )
@@ -154,13 +156,13 @@ class Reflection(Proposer):
     access to the model, missing credentials, an invalid model id, a rejected request), or one that outlasts those
     retries, is raised at once. Nothing submitted, or every value dropped, returns `[]`. A returned patch's `usage`
     holds its call's model spend, every retry and send-back included; a call that returns nothing after its agent
-    ran, or whose agent raised, logs that spend as `proposer_usage`
-    instead (nothing when cancelled). Guardrails run in code after the agent returns,
-    including the leakage screen (drop a value that adds a shown case's identifier-like name, or a
-    verbatim run of >= 40 characters from a shown trial's input, output, or conversation, that the
-    parent's value didn't contain), logged as `screened`. A submitted value over its `size_cap` is sent back, in the
-    same conversation, to be shortened, up to `over_limit_retries` times; one still over is dropped and the
-    parent's value kept.
+    ran, whose agent raised, or whose guardrails raise, logs that spend as `proposer_usage` instead (nothing when
+    cancelled). The submit tool refuses a name outside the block and an empty file, and tells the agent why.
+    Guardrails run in code after the agent returns, including the leakage screen (drop a value that adds a shown
+    case's identifier-like name, or a verbatim run of >= 40 characters from a shown trial's input, output, or
+    conversation, that the parent's value didn't contain), logged as `screened`; a value they fail to check is
+    dropped. A submitted value over its `size_cap` is sent back, in the same conversation, to be shortened, up to
+    `over_limit_retries` times; one still over is dropped and the parent's value kept.
 
     Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows; use WSL or a Linux container there).
 
@@ -194,7 +196,8 @@ class Reflection(Proposer):
                 working folder (the only folder it may write in). The submit instructions are appended either way.
             success_threshold: Reward a trial needs to count as a success; None splits by rank.
             over_limit_retries: How many times a submission with a value over its `size_cap` is sent back to be
-                shortened; 0 drops it at once.
+                shortened, or a turn that ended with its submission refused is sent back to be fixed; 0 sends
+                nothing back and drops a value over its cap at once.
             shell_env: Variables added to the shell's environment, which otherwise holds only `PATH` and the
                 locale variables from this process's environment; it may replace those. `HOME` and `TMPDIR` are
                 always the working folder, and `OLDPWD` is never set. Copied here: `shell_env=os.environ` gives
@@ -350,7 +353,7 @@ class Reflection(Proposer):
                 system_prompt=prompt + SUBMIT_INSTRUCTIONS,
                 tools=[
                     _confined_shell(work, [traces, versions, work], refused, root, running, shell_env=self._shell_env),
-                    _submit_tool(work, submitted, parent, rejected, caps),
+                    _submit_tool(work, submitted, keys, parent, rejected, caps),
                 ],
                 # At 85% of the model's context window the messages between the first few and the last ones (the
                 # last 4 at least) are elided; the first message, the task, is never removed, nor is a pinned
@@ -383,7 +386,11 @@ class Reflection(Proposer):
                 raise
             usage = _agent_usage(agent, time.monotonic() - started, self._model_id())
             self.refused.extend(refused)
-            updates, dropped, screened = await asyncio.to_thread(_guard, request, params or {}, keys, parent)
+            try:
+                updates, dropped, screened = await asyncio.to_thread(_guard, request, params or {}, keys, parent)
+            except Exception:
+                request.log("proposer_usage", usage=usage)  # as below: the agent ran, and no patch carries its spend
+                raise
             for key in screened:
                 request.log("screened", key=key, reason=dropped[key])
         if not updates:
@@ -680,21 +687,33 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
 def _submit_tool(
     work: str,
     submitted: dict[str, str],
+    keys: Sequence[str],
     parent: Mapping[str, Any],
     rejected: list[dict[str, str]],
     caps: Mapping[str, int | None] | None = None,
 ) -> AgentTool:
     """A tool that reads each submitted value from a file in `work` (real path checked) into `submitted`, replacing
-    only the values it names (an earlier submission's others are kept); all or nothing: one bad file, or one value
-    carrying a version's header (`_VERSION_HEADER`), and nothing from this submission is taken.
-    Each submission refused for a version's header is appended to `rejected` (value name -> why); a bad file is
-    only reported to the agent, which is told why either way.
+    only the values it names (an earlier submission's others are kept); all or nothing: one name outside `keys`, one
+    bad file, one empty value, or one value carrying a version's header (`_VERSION_HEADER`), and nothing from this
+    submission is taken. Names are checked first, so a wrong name is refused even when its file can't be read, and the
+    parameters are listed once after the reasons. A
+    value is empty when nothing is left after stripping, unless that leaves the parent's value as it was (a blank
+    parent). Each submission refused for a name, an empty value, or a version's header is appended to
+    `rejected` (value name -> why); a bad file, or an empty `file_path_dict`, is only reported to the agent, which is
+    told why either way.
 
     Each value is stripped (a shell's `echo` and heredocs add a newline the agent didn't mean), then given the leading
     and trailing whitespace of the parent's value under that key, so a file's final newline survives: an unchanged
     rewrite equals the parent's value, and the diff doesn't show a changed first or last line. The whitespace is
     restored only when the value still fits its `size_cap` (`caps`), so it never pushes a value over.
     """
+    names = ", ".join(f"`{key}`" for key in keys)
+
+    def refuse(reasons: dict[str, str], note: str = "") -> str:
+        """The refusal, `reasons` recorded; `note` is said once after them, to the agent only (`_converse` rebuilds a
+        send-back from `rejected`, so each reason stands on its own)."""
+        rejected.append(reasons)
+        return "Refused, nothing was submitted:\n" + "\n".join(f"{k}: {r}" for k, r in reasons.items()) + note
 
     @tool
     def submit_optimized_params(file_path_dict: dict[str, str]) -> str:
@@ -706,6 +725,19 @@ def _submit_tool(
             file_path_dict: Dict mapping parameter names to file paths.
                 e.g., {"system_prompt": "<working folder>/system_prompt.txt"}
         """
+        if not file_path_dict:
+            return (
+                "Errors:\nfile_path_dict is empty, so nothing was submitted. Name each value to change, mapped to its "
+                f"file in your working folder (the parameters are {names}); to change nothing, don't submit."
+            )
+        unknown = [key for key in file_path_dict if key not in keys]
+        if unknown:
+            # One short reason per name, the list once: the message would otherwise grow as unknown names x keys.
+            reason = (
+                "not one of the parameters to rewrite. Submit each value under its exact name, as your task message "
+                "gives it, and leave any other name out"
+            )
+            return refuse(dict.fromkeys(unknown, reason), note=f"\nThe parameters are {names}.")
         values = {}
         errors = []
         for key, path in file_path_dict.items():
@@ -733,7 +765,12 @@ def _submit_tool(
         reasons = {}
         for key, value in values.items():
             found = _VERSION_HEADER.search(value)
-            if found is not None:
+            if not value.strip() and value != parent.get(key):
+                reasons[key] = (
+                    "the file is empty or holds only whitespace. Write the complete new value to it and submit again, "
+                    "or leave this name out to keep the current value"
+                )
+            elif found is not None:
                 first = found.group(0).splitlines()[0].strip()
                 reasons[key] = (
                     f"it holds a version's header from the versions folder (`{first}` and the results below it), "
@@ -741,8 +778,7 @@ def _submit_tool(
                     f"its `.txt` file, never in {_VERSION_FILE}) and submit it again"
                 )
         if reasons:
-            rejected.append(reasons)
-            return "Refused, nothing was submitted:\n" + "\n".join(f"{k}: {r}" for k, r in reasons.items())
+            return refuse(reasons)
         submitted.update(values)
         summary = ", ".join(f"{k} ({len(v)} chars)" for k, v in values.items())
         return f"Parameters submitted successfully: {summary}"
@@ -990,8 +1026,8 @@ def _write_traces(
     folder: str, request: ProposalRequest, rewards: Sequence[tuple[TrialRecord, float, dict[str, Any]]]
 ) -> list[dict[str, Any]]:
     """One JSON file per trial (`rollout_0000.json`, ...): its reward, how it ended (`output`), its messages once
-    (`response.messages`), and its task (case name, run, and input: no expected field or metadata). Returns each trial's
-    row for the digest."""
+    (`response.messages`), and its task (case name, repetition counted from 1, and input: no expected field or
+    metadata). Returns each trial's row for the digest."""
     rows = []
     for i, (trial, reward, metadata) in enumerate(rewards):
         messages = _messages(trial.trajectory)
@@ -1004,7 +1040,7 @@ def _write_traces(
             "task_id": name,
             "task": {
                 "name": trial.case_name,
-                "repetition": trial.run_index,
+                "repetition": trial.run_index + 1,
                 "input": request.inputs.get(trial.case_name),
             },
             "metrics": {"reward": reward, "metadata": metadata},
@@ -1022,7 +1058,7 @@ def _write_traces(
             {
                 "file": f"{name}.json",
                 "case": trial.case_name,
-                "repetition": trial.run_index,
+                "repetition": trial.run_index + 1,
                 "reward": float(reward),
                 "status": metadata["status"],
                 "error": metadata["error"],
@@ -1039,15 +1075,19 @@ def _write_traces(
 def _messages(trajectory: Any) -> list[Any]:
     """The trial's conversation as Strands messages (`{"role", "content": [{"text"} | {"toolUse"} | {"toolResult"}]}`):
     for each agent invocation in the trial, in the order they started, the messages of its last model call (what it
-    sent, then what it answered). A trajectory that isn't a `Session` (a rollout's own list) is kept as is. Spans
-    marked as not the candidate's (`CANDIDATE_SPAN_KEY` False: a simulated user, an agent the benchmark built) are
-    left out. A `Session` with no marks (a `build_task` task, a factory that built something it couldn't tag, a
-    record saved before the marks) is read whole.
+    sent, then what it answered), then the results of the tool calls that answer makes, when the agent ran them but
+    made no further model call (a harness that stops the agent once the task is done). A trajectory that isn't a
+    `Session` (a rollout's own list) is kept as is. Spans marked as not the candidate's (`CANDIDATE_SPAN_KEY` False:
+    a simulated user, an agent the benchmark built) are left out. A `Session` with no marks (a `build_task` task, a
+    factory that built something it couldn't tag, a record saved before the marks) is read whole.
 
-    A model call belongs to the agent invocation its parent spans lead to; when they lead to none, to the innermost
-    invocation whose time contains it; model calls under no invocation form one conversation, placed first. An
-    invocation whose conversation is the start of a later one's (the same agent invoked again, its history carried
-    over) is left out, so a multi-turn rollout's messages appear once.
+    A model call or tool call belongs to the agent invocation its parent spans lead to; when they lead to none, to
+    the innermost invocation whose time contains it; calls under no invocation form one conversation, placed first.
+    An invocation whose conversation is the start of a later one's (the same agent invoked again, its history
+    carried over) is left out, so a multi-turn rollout's messages appear once. That is decided on the model calls'
+    messages alone, before the trailing results are added: a result read from a tool span can differ from the copy
+    the next model call was sent (a status or content the mapper reads differently, a hook that rewrote it), so the
+    two would never match.
 
     Messages are read by `role`, never by class: a reloaded assistant message can come back as a `UserMessage` with
     role "assistant".
@@ -1055,6 +1095,7 @@ def _messages(trajectory: Any) -> list[Any]:
     if not isinstance(trajectory, Session):
         return list(trajectory) if isinstance(trajectory, list) else []
     conversations: list[list[dict[str, Any]]] = []
+    trailing: list[list[dict[str, Any]]] = []  # each conversation's trailing results, kept apart for the dedupe
     for trace in trajectory.traces:
         spans = [s for s in trace.spans if (s.metadata or {}).get(CANDIDATE_SPAN_KEY) is not False]
         agents = sorted(
@@ -1064,8 +1105,9 @@ def _messages(trajectory: Any) -> list[Any]:
         index = {id(a): i for i, a in enumerate(agents)}
         by_id = {s.span_info.span_id: s for s in spans if s.span_info.span_id}
         last: dict[int, InferenceSpan] = {}  # agent's index -> its last model call
+        tools: dict[int, list[ToolExecutionSpan]] = {}  # agent's index -> its tool calls
         for span in spans:
-            if not isinstance(span, InferenceSpan):
+            if not isinstance(span, (InferenceSpan, ToolExecutionSpan)):
                 continue
             owner, current, seen = None, cast(Any, span), set()
             while (parent := current.span_info.parent_span_id) in by_id and parent not in seen:
@@ -1083,6 +1125,9 @@ def _messages(trajectory: Any) -> list[Any]:
                 ]
                 # The innermost.
                 owner = max(inside, key=lambda i: _to_aware_utc(agents[i].span_info.start_time)) if inside else -1
+            if isinstance(span, ToolExecutionSpan):
+                tools.setdefault(owner, []).append(span)
+                continue
             held = last.get(owner)
             if held is None or _to_aware_utc(span.span_info.end_time) >= _to_aware_utc(held.span_info.end_time):
                 last[owner] = span
@@ -1098,26 +1143,51 @@ def _messages(trajectory: Any) -> list[Any]:
                             {"toolUse": {"toolUseId": item.tool_call_id, "name": item.name, "input": item.arguments}}
                         )
                     elif isinstance(item, ToolResultContent):
-                        content.append(
-                            {
-                                "toolResult": {
-                                    "toolUseId": item.tool_call_id,
-                                    "status": "error" if item.error else "success",
-                                    "content": [{"text": item.content}],
-                                }
-                            }
-                        )
+                        content.append(_tool_result_block(item))
                     else:
                         content.append({"text": item.text})
                 role = getattr(message.role, "value", message.role)
                 conversation.append({"role": role, "content": content})
             conversations.append(conversation)
+            trailing.append(_trailing_results(conversation, tools.get(owner, [])))
     return [
         message
         for i, conversation in enumerate(conversations)
         if not any(later[: len(conversation)] == conversation for later in conversations[i + 1 :])
-        for message in conversation
+        for message in conversation + trailing[i]
     ]
+
+
+def _tool_result_block(result: ToolResult) -> dict[str, Any]:
+    """A tool's result as a Strands `toolResult` block, for a result read from a model call's input or from the tool's
+    own span."""
+    return {
+        "toolResult": {
+            "toolUseId": result.tool_call_id,
+            "status": "error" if result.error else "success",
+            "content": [{"text": result.content}],
+        }
+    }
+
+
+def _trailing_results(conversation: list[dict[str, Any]], tools: Sequence[ToolExecutionSpan]) -> list[dict[str, Any]]:
+    """The results of the tool calls `conversation`'s last message makes, read from the agent's tool spans `tools`,
+    as the one user message Strands would have sent next; [] when it makes none, or none was run.
+
+    No model call holds them: the agent made no further call after running the tools (a benchmark's harness that
+    stops it once the task is done), so a won game's trace would end on the move that won it, without the result.
+    Matched by tool call id, in the order the calls are made. A tool span with no text and no error is left out: an
+    interrupted tool (`tool_context.interrupt`, `handoff_to_user`) ends its span with no result, which the mapper
+    reads as an empty success; a tool that returned "" is left out with it. The text is the tool's own result, which
+    may differ from what the model would have been sent: a hook such as `ContextOffloader` can rewrite it, and the
+    span keeps the original; under the default conventions the mapper keeps one block of a span's output.
+    """
+    if not conversation or conversation[-1]["role"] != "assistant":
+        return []
+    pending = [b["toolUse"]["toolUseId"] for b in conversation[-1]["content"] if b.get("toolUse", {}).get("toolUseId")]
+    results = {s.tool_call.tool_call_id: s.tool_result for s in tools if s.tool_result.content or s.tool_result.error}
+    content = [_tool_result_block(results[call_id]) for call_id in pending if call_id in results]
+    return [{"role": "user", "content": content}] if content else []
 
 
 def _short(text: Any, limit: int) -> str:
@@ -1150,9 +1220,9 @@ def _trial_line(r: dict[str, Any], cap: int) -> str:
 def _digest_text(rows: Sequence[dict[str, Any]], threshold: float, limit: int) -> str:
     """The digest of every trace: a header, then every case with a conversation whose reward is below `threshold`
     (each of its conversations: its file, reward, how it ended, the evaluators' reasons, its size; in the short
-    form, one line per case naming only its failing files), then the cases where
-    every conversation succeeded. Its fields are cut until it fits in `limit` characters; every case that did not
-    succeed is always named (when even their names do not fit, the digest says how many lines are left out)."""
+    form, one line per case naming only its failing files), then the cases where every conversation succeeded. Its
+    fields are cut until it fits in `limit` characters; every case that did not succeed is always named (when even their
+    names do not fit, the digest says how many lines are left out)."""
     by_case: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by_case.setdefault(r["case"], []).append(r)
@@ -1302,7 +1372,9 @@ def _guard(
 
     In order: a key outside the block is dropped; a value equal to the parent's is left out (nothing to change); a
     value `space.validate` refuses (over its `size_cap`, a `SKILL.md` that changes its `name`, invalid JSON) is
-    dropped; a value that leaks a shown train trial (`_leak`) is dropped.
+    dropped; a value that leaks a shown train trial (`_leak`) is dropped. A value whose check raises anything else
+    (`RecursionError` on deeply nested JSON or YAML, say) is dropped too, with the error as its reason and a warning
+    logged.
     """
     shown = [
         t
@@ -1324,11 +1396,21 @@ def _guard(
         if value == parent.get(key):
             continue
         try:
-            request.space.validate({**parent, key: value})
-        except ValueError as error:
-            dropped[key] = str(error)
+            try:
+                request.space.validate({**parent, key: value})
+            except ValueError as error:
+                dropped[key] = str(error)
+                continue
+            leak = _leak(value, parent.get(key), names, sources)
+        except Exception as error:  # noqa: BLE001 - a value that can't be checked is dropped, never proposed
+            dropped[key] = f"could not be checked: {type(error).__name__}: {error}"[:300]
+            logger.warning(
+                "key=<%s>, error_type=<%s> | dropped a submitted value that could not be checked",
+                key,
+                type(error).__name__,
+                exc_info=True,
+            )
             continue
-        leak = _leak(value, parent.get(key), names, sources)
         if leak is not None:
             dropped[key] = leak
             screened.append(key)

@@ -27,6 +27,7 @@ from strands_evals.optimization import (
     AtMost,
     Block,
     Budget,
+    DynamicSkillLibrary,
     Evidence,
     FileText,
     FinalPick,
@@ -4053,3 +4054,114 @@ async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path
         warnings.simplefilter("always")
         await optimizer.run_async()
     assert not [w for w in caught if "(baseline" in str(w.message)]
+
+
+# a DynamicSkillLibrary: the whole library as one value
+
+
+class Curator(Proposer):
+    """Adds one skill to the parent's library per patch, named after the iteration."""
+
+    kinds = frozenset({"skills"})
+
+    async def propose(self, request):
+        patches = []
+        for i in range(request.n):
+            skills = json.loads(request.parent.values["skills"])
+            name = f"skill-{request.iteration}-{request.redraw}-{i}"
+            skills[name] = f"---\nname: {name}\ndescription: Use when.\n---\nDo.\n"
+            patches.append(Patch(updates={"skills": json.dumps(skills)}, rationale=f"add {name}"))
+        return patches
+
+    def observe(self, observation):
+        pass
+
+
+def _curated_factory(library):
+    @tunable(skills=DynamicSkillLibrary(library))
+    def create(skills):
+        return skills
+
+    return create
+
+
+async def _count_skills(agent_factory, case):
+    """The output is a tenth of the number of skills the agent's library holds, so more skills score higher."""
+    skills = agent_factory()
+    return str(len([p for p in skills.iterdir() if (p / "SKILL.md").is_file()]) / 10)
+
+
+def _curating(tmp_path, **kwargs):
+    library = tmp_path / "skills"
+    if not library.exists():
+        (library / "triage").mkdir(parents=True)
+        (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    return Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        _curated_factory(library),
+        rollout_fn=_count_skills,
+        search=Search([Block(Curator(), "skills")]),
+        budget=Budget(max_iterations=2),
+        proposals_per_iteration=1,
+        max_workers=64,
+        **kwargs,
+    )
+
+
+async def test_a_curated_library_is_searched_through_its_values(tmp_path):
+    optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
+    result = await optimizer.run_async()
+    # Each version holds one more skill than its parent, so the last scores highest and ships.
+    assert len(result.candidates) == 3 and result.best.id == list(result.candidates)[-1]
+    assert sorted(json.loads(result.best.values["skills"])) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    assert "skills/skill-2-0-0/SKILL.md\n" in result.best.diff() and result.best.changed == {}
+    copy = optimizer.run_dir / "candidates" / result.best.id / "optimization_files"
+    assert sorted(p.parent.name for p in copy.rglob("SKILL.md")) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    # run.json records the default as a hash, as for text.
+    (info,) = json.loads((optimizer.run_dir / "run.json").read_text())["space"]
+    assert info["kind"] == "skills" and set(info["default"]) == {"sha256", "length"}
+
+
+async def test_a_killed_curated_run_resumes_to_the_same_result(tmp_path):
+    original_optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
+    original = await original_optimizer.run_async()
+    copy = _killed(original_optimizer.run_dir, tmp_path, lambda events: _index(events, "iteration_end"))
+    resumed_optimizer = Optimizer.resume(
+        copy,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=_curated_factory(tmp_path / "skills"),
+        rollout_fn=_count_skills,
+        search=Search([Block(Curator(), "skills")]),
+    )
+    resumed = await resumed_optimizer.run_async()
+    assert list(resumed.candidates) == list(original.candidates)
+    assert resumed.best.id == original.best.id and resumed.best.diff() == original.best.diff()
+
+
+async def test_build_task_gets_a_workspace_for_a_curated_library_alone(tmp_path):
+    library = tmp_path / "skills"
+    (library / "triage").mkdir(parents=True)
+    (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    seen = []
+
+    def build_task(ctx):
+        seen.append((ctx.workspace, ctx.resolve("skills")))
+
+        async def task(case):
+            return "0.1"
+
+        return task
+
+    optimizer = Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        build_task=build_task,
+        space={"skills": DynamicSkillLibrary(library)},
+        search=Search([Block(Curator(), "skills")]),
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=1,
+        max_workers=64,
+        base_dir=tmp_path / "runs",
+    )
+    await optimizer._start()
+    workspace, resolved = seen[0]
+    assert workspace is not None and resolved.is_relative_to(workspace)

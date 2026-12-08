@@ -96,9 +96,8 @@ class _Combination:
         Raises:
             TypeError: No objectives, or one that isn't a `Maximize` / `Minimize`.
             ValueError: The same target string twice, or, in a `WeightedSum` of two or more objectives, a usage
-                metric name without `scale=`. `Criteria`
-                repeats both checks on resolved names and ranges (an evaluator with an unbounded
-                `score_range`, `"Helpfulness"` next to `HelpfulnessEvaluator`).
+                metric name without `scale=`. `Criteria` repeats both checks on resolved names and ranges (an evaluator
+                with an unbounded `score_range`, `"Helpfulness"` next to `HelpfulnessEvaluator`).
         """
         # A combination of one objective is that objective, so it needs no scale to combine with others; a Pareto
         # takes an unbounded metric's scale from the baseline.
@@ -362,11 +361,11 @@ class Criteria:
         Raises:
             ValueError: A metric name is unknown or ambiguous; inside a `WeightedSum` or `Pareto`, the same
                 metric twice after resolution; inside a `WeightedSum`, a metric with an unbounded range and no
-                `scale=` (a `Pareto` takes the baseline's mean); a lone
-                `Maximize` / `Minimize` with a non-default `weight` or `scale` (read only inside a
-                `WeightedSum` or `Pareto`, so it would be silently ignored); `feasibility_threshold` outside (0, 1);
-                no objective and no evaluators to default to; `agent_failure_score` that isn't "worst", a finite
-                number, or None, or a number outside the range of an evaluator a goal uses.
+                `scale=` (a `Pareto` takes the baseline's mean); a lone `Maximize` / `Minimize` with a non-default
+                `weight` or `scale` (read only inside a `WeightedSum` or `Pareto`, so it would be silently ignored);
+                `feasibility_threshold` outside (0, 1); no objective and no evaluators to default to;
+                `agent_failure_score` that isn't "worst", a finite number, or None, or a number outside the range of an
+                evaluator a goal uses.
             TypeError: `objective` or a constraint of an unknown type.
 
         A `WeightedSum` or `Pareto` of one objective is unwrapped to that objective, so it follows the lone

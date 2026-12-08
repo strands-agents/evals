@@ -340,8 +340,8 @@ def rank(
     Ties (equal after resolving): with `trial_counts` (the final pick), most trials, then earlier in
     `order`, so the baseline wins when nothing beats it, under `Pareto` too; without (the search), under
     `Pareto` first the larger `terms` (compared in objective order; a candidate without `terms` after
-    those with them), then earlier in `order`. Equal
-    violations among infeasible candidates go by the higher objective, then the same tie rules.
+    those with them), then earlier in `order`. Equal violations among infeasible candidates go by the higher objective,
+    then the same tie rules.
 
     Args:
         assessments: Candidate id -> its assessment.
