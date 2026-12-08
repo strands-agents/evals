@@ -603,41 +603,37 @@ def test_a_path_form_hook_resolves_against_the_run_files_folder(experiment_path,
 def test_a_node_agent_file_with_attr_resolves_against_the_run_files_folder(
     tmp_path, monkeypatch, spec, expected_file, expected_attr
 ):
-    from strands_evals.cli._optimize import apply_run_file
-    from strands_evals.cli.main import _build_parser
-
     body = f'experiment = "experiment.json"\nagent = "{spec}"\n'
     run_file = _write_run_file(tmp_path, body)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
 
-    parser = _build_parser()
-    args = parser.parse_args(["optimize", "run", str(run_file)])
-    apply_run_file(run_file, args.run_parser, args)
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
     assert args.agent == f"{tmp_path / expected_file}:{expected_attr}"
 
 
-def test_agent_section_factory_with_ts_attr_and_dotted_module_resolution(tmp_path, monkeypatch):
-    from strands_evals.cli._optimize import apply_run_file
-    from strands_evals.cli.main import _build_parser
-
+def test_an_agent_sections_node_factory_resolves_against_the_run_files_folder(tmp_path, monkeypatch):
+    run_file = _write_run_file(tmp_path, 'experiment = "experiment.json"\n[agent]\nfactory = "agent.ts:customAgent"\n')
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
-    parser = _build_parser()
 
-    ts_run = tmp_path / "ts_run.toml"
-    ts_run.write_text('experiment = "experiment.json"\n[agent]\nfactory = "agent.ts:customAgent"\n')
-    args_ts = parser.parse_args(["optimize", "run", str(ts_run)])
-    apply_run_file(ts_run, args_ts.run_parser, args_ts)
-    assert args_ts.agent == f"{tmp_path / 'agent.ts'}:customAgent"
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == f"{tmp_path / 'agent.ts'}:customAgent"
 
-    mod_run = tmp_path / "mod_run.toml"
-    mod_run.write_text('experiment = "experiment.json"\nagent = "pkg.module:factory"\n')
-    args_mod = parser.parse_args(["optimize", "run", str(mod_run)])
-    apply_run_file(mod_run, args_mod.run_parser, args_mod)
-    assert args_mod.agent == "pkg.module:factory"
+
+def test_a_dotted_agent_module_is_left_unresolved(tmp_path, monkeypatch):
+    run_file = _write_run_file(tmp_path, 'experiment = "experiment.json"\nagent = "pkg.module:factory"\n')
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == "pkg.module:factory"
 
 
 @pytest.mark.parametrize(
