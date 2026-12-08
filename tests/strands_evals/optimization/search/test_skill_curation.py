@@ -427,6 +427,16 @@ async def test_a_skill_retired_and_revised_in_one_curation_is_sent_back(space):
 BILLING = "Always quote the invoice total and the due date.\n"
 
 
+@pytest.fixture
+def billing_space(tmp_path):
+    """The library of `space`, with a rule of its own in `billing`: text no other skill holds."""
+    library = tmp_path / "skills"
+    for name, body in (("billing", BILLING), ("triage", "Do the thing.\n")):
+        (library / name).mkdir(parents=True)
+        (library / name / "SKILL.md").write_text(skill_text(name, body))
+    return Space({"skills": DynamicSkillLibrary(library)})
+
+
 @pytest.mark.parametrize(
     ("edit", "names"),
     [
@@ -435,12 +445,8 @@ BILLING = "Always quote the invoice total and the due date.\n"
     ],
     ids=["rename", "fold"],
 )
-async def test_a_skill_the_agent_loaded_can_be_renamed_or_folded(tmp_path, edit, names):
-    library = tmp_path / "skills"
-    for name, body in (("billing", BILLING), ("triage", "Do the thing.\n")):
-        (library / name).mkdir(parents=True)
-        (library / name / "SKILL.md").write_text(skill_text(name, body))
-    space = Space({"skills": DynamicSkillLibrary(library)})
+async def test_a_skill_the_agent_loaded_can_be_renamed_or_folded(billing_space, edit, names):
+    space = billing_space
     # The target agent loaded `billing` in a train trial, so its text is among those the leakage screen checks.
     result = {"toolUseId": "t1", "status": "success", "content": [{"text": skill_text("billing", BILLING)}]}
     trials = [trial("a", score=0.2, trajectory=[{"role": "user", "content": [{"toolResult": result}]}]), trial("b")]
@@ -451,21 +457,55 @@ async def test_a_skill_the_agent_loaded_can_be_renamed_or_folded(tmp_path, edit,
     assert patch.state["skills"]["dropped"] == {}
 
 
-async def test_a_dropped_edit_keeps_the_curations_retirements_out(space):
-    revised = skill_text("triage", "Sort by severity first.\n")
+@pytest.mark.parametrize(
+    ("edit", "retired", "dropped"),
+    [
+        # A rename refused for its name, and a fold written where it isn't read: billing's rule would be lost.
+        (write("create/Bad_Name/SKILL.md", skill_text("Bad_Name", BILLING)), [], {"create Bad_Name", "retire billing"}),
+        (
+            write("optimize/triage/SKILL.md", skill_text("triage", "Do the thing.\n" + BILLING)),
+            [],
+            {"file optimize/", "retire billing"},
+        ),
+        # A refused edit that holds nothing of billing's: the retirement stands.
+        (write("create/refunds/SKILL.md", COPIED), ["billing"], {"create refunds"}),
+    ],
+    ids=["carried", "misplaced", "unrelated"],
+)
+async def test_a_retirement_is_undone_only_when_a_dropped_edit_carried_the_skills_text(
+    billing_space, edit, retired, dropped
+):
     turns = [
-        write("create/refunds/SKILL.md", COPIED),  # screened: for all the screen knows, billing's text renamed
-        write("update/triage/SKILL.md", revised),
+        edit,
+        write("create/returns/SKILL.md", skill_text("returns")),
         write("retire.txt", "billing\n"),
         manifest(),
         "Done.",
     ]
-    (patch,), _ = await curate(space, turns, send_backs=0)
-    assert json.loads(patch.updates["skills"]) == {"billing": skill_text("billing"), "triage": revised}
+    (patch,), _ = await curate(billing_space, turns, send_backs=0)
     state = patch.state["skills"]
-    assert state["applied"] == {"retire": [], "update": ["triage"], "create": []}
-    assert set(state["dropped"]) == {"create refunds", "retire billing"}
-    assert state["dropped"]["retire billing"].startswith("kept: a revision or new skill of this curation was dropped")
+    assert state["applied"] == {"retire": retired, "update": [], "create": ["returns"]}
+    assert set(state["dropped"]) == dropped
+    assert sorted(json.loads(patch.updates["skills"])) == sorted({"billing", "returns", "triage"} - set(retired))
+
+
+async def test_a_retirement_is_not_undone_into_a_library_that_would_be_invalid(tmp_path):
+    library = tmp_path / "skills"
+    for name, body in (("Triage", BILLING), ("billing", "Do the thing.\n")):  # `Triage`: a baseline keeps its name
+        (library / name).mkdir(parents=True)
+        (library / name / "SKILL.md").write_text(skill_text(name, body))
+    space = Space({"skills": DynamicSkillLibrary(library)})
+    turns = [
+        write("retire.txt", "Triage\n"),
+        write("create/triage/SKILL.md", skill_text("triage")),  # Triage's folder, on a case-insensitive file system
+        write("create/Bad_Name/SKILL.md", skill_text("Bad_Name", BILLING)),  # refused, and it carried Triage's rule
+        manifest(),
+        "Done.",
+    ]
+    (patch,), _ = await curate(space, turns, send_backs=0)
+    assert sorted(json.loads(patch.updates["skills"])) == ["billing", "triage"]
+    assert set(patch.state["skills"]["dropped"]) == {"create Bad_Name"}
+    space.validate({"skills": patch.updates["skills"]})
 
 
 async def test_a_retirement_is_not_sent_back_with_the_edit_that_failed(space):

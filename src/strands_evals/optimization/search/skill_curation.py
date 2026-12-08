@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -29,6 +29,7 @@ from .reflection import (
     _DIGEST_CHARS,
     _DIGEST_FILE,
     _RATIONALE_CHARS,
+    _VERBATIM_CHARS,
     _agent_usage,
     _checked_shell_env,
     _confined_shell,
@@ -66,9 +67,9 @@ class SkillCuration(Proposer):
     folder is left out, so a revised skill keeps its other files and a new one holds only its `SKILL.md`. Each edit
     is checked on its own (the skill's frontmatter, its name, its `size_cap`, and the leakage screen `Reflection`
     uses). Edits that fail are sent back in the same conversation, naming each file and why, up to `send_backs`
-    times; one still failing is dropped with its reason while the others are kept, and when it is a revision or a
-    new skill, the curation's retirements are not applied either (the dropped edit may have carried a retired
-    skill's text).
+    times; one still failing is dropped with its reason while the others are kept. A retirement is then undone when
+    a dropped edit carried the retired skill's text (a fold or rename whose new text was refused), so the skill isn't
+    lost.
 
     The agent's tool is the shell `Reflection` uses, confined by the same path check to its own folders, with the same
     environment rules (`PATH`, the locale variables, and `shell_env`); it is not a sandbox. Its prompts are in
@@ -243,10 +244,10 @@ class SkillCuration(Proposer):
                 result = await _proposer_send(agent, message, cut_offs, pin=False, owner="SkillCuration")
                 rationale = (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
                 while True:
-                    decisions, manifest, unread = _read_decisions(work)
+                    decisions, manifest, unread, stray = _read_decisions(work)
                     final = len(sent_back) == self.send_backs
                     value, applied, dropped, screened = await asyncio.to_thread(
-                        _apply, request, key, held, decisions, unread, final
+                        _apply, request, key, held, decisions, unread, stray, final
                     )
                     if not dropped or final:
                         break
@@ -367,8 +368,9 @@ def _skill_index(skills: str, held: Mapping[str, str]) -> str:
     return "\n\n".join(blocks)
 
 
-def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str, str]]:
-    """The agent's decisions, its manifest, and what it wrote that isn't a decision the prompt describes.
+def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str, str], list[str]]:
+    """The agent's decisions, its manifest, what it wrote that isn't a decision the prompt describes, and the text
+    of each such file that may be a skill's.
 
     Decisions: `create/<name>/SKILL.md` and `update/<name>/SKILL.md` give name -> text, and `retire.txt` one name per
     line (as text ""). The manifest is its parsed JSON when it parses, else its text, cut at `_MANIFEST_CHARS`; None
@@ -376,10 +378,12 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
     a file in `create/` or `update/` where a skill's folder belongs, a skill's folder with no `SKILL.md` (or with a
     `skill.md`, or a `SKILL.md` that can't be read: a folder, a dangling symlink), a folder other than `create/`,
     `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a skill written at the top), and a `retire.*`
-    other than `retire.txt`.
+    other than `retire.txt`. The texts are those of a file where a skill's folder belongs, a `skill.md`, and a
+    `SKILL.md` in a folder that isn't read: `_apply` checks them for a retired skill's text.
     """
     decisions: dict[str, dict[str, str]] = {"retire": {}, "update": {}, "create": {}}
     unread: dict[str, str] = {}
+    misplaced: list[str] = []  # paths of what isn't read that may hold a skill's text
     for kind in ("create", "update"):
         base = os.path.join(work, kind)
         if not os.path.isdir(base):
@@ -388,6 +392,7 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
             folder = os.path.join(base, name)
             if not os.path.isdir(folder):
                 unread[f"file {kind}/{name}"] = f"a file; write each skill as {kind}/<skill-name>/{_SKILL_FILE}"
+                misplaced.append(folder)
                 continue
             files = set(os.listdir(folder))
             if _SKILL_FILE in files:
@@ -398,6 +403,7 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
                     unread[f"file {kind}/{name}"] = f"{_SKILL_FILE} can't be read ({error.strerror}); make it a file"
             elif any(f.lower() == _SKILL_FILE.lower() for f in files):
                 unread[f"file {kind}/{name}"] = f"name the skill's file {_SKILL_FILE}, in capitals"
+                misplaced += [os.path.join(folder, f) for f in files if f.lower() == _SKILL_FILE.lower()]
             else:
                 unread[f"file {kind}/{name}"] = f"no {_SKILL_FILE} in it"
     for name in sorted(os.listdir(work)):
@@ -409,6 +415,7 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
                     "not a folder that is read: move it (remove the original) to create/ for a new skill, update/ "
                     "for a revised one"
                 )
+                misplaced += [f for f in inside if os.path.isfile(f)]
         elif name.startswith("retire") and name != "retire.txt":
             unread[f"file {name}"] = "write the skills to retire in retire.txt, one name per line"
     retire = os.path.join(work, "retire.txt")
@@ -424,7 +431,14 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
             manifest = json.loads(text) if len(text) <= _MANIFEST_CHARS else text[:_MANIFEST_CHARS]
         except ValueError:
             manifest = text[:_MANIFEST_CHARS]
-    return decisions, manifest, unread
+    stray: list[str] = []
+    for path in misplaced:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                stray.append(f.read())
+        except OSError:  # not a regular file: nothing to check
+            continue
+    return decisions, manifest, unread, stray
 
 
 def _apply(
@@ -433,6 +447,7 @@ def _apply(
     held: Mapping[str, str],
     decisions: Mapping[str, Mapping[str, str]],
     unread: Mapping[str, str],
+    stray: Sequence[str],
     final: bool,
 ) -> tuple[Value | None, dict[str, list[str]], dict[str, str], list[str]]:
     """The new value of `key` (None when nothing changes), the edits applied and those dropped with why, and the
@@ -446,8 +461,14 @@ def _apply(
     on deeply nested frontmatter, say), with the error as its reason and a warning logged, since an edit that can't
     be checked is never proposed. A retirement of a skill the library doesn't hold is dropped; an update of one it
     doesn't hold is a new skill, and a new skill named like one it holds is an update (`applied` records what
-    happened). On the `final` pass (no send-back follows), a curation whose revision or new skill was dropped has
-    its retirements undone too, recorded in `dropped`: the dropped edit may have carried a retired skill's text.
+    happened).
+
+    On the `final` pass (no send-back follows), a retirement is undone, and recorded in `dropped`, when an edit
+    that was dropped carried the retired skill's text: a revision or new skill, or one of the `stray` texts, that
+    shares a run of `_VERBATIM_CHARS` characters (compared as the leakage screen compares) with the retired skill
+    that no other held skill has. So a fold or rename whose new text was refused doesn't delete the skill, while a
+    retirement next to an unrelated dropped edit stands. A retirement is not undone when the library would then
+    fail `space.validate` (a new skill took its folder on a case-insensitive file system).
     """
     names, sources = _shown_sources(request)
     current = dict(held)
@@ -502,13 +523,30 @@ def _apply(
                 continue
             applied["retire" if kind == "retire" else "update" if name in current else "create"].append(name)
             current = trial
-    if final and applied["retire"] and any(label.split(" ", 1)[0] in ("update", "create") for label in dropped):
-        for name in applied["retire"]:
-            current[name] = held[name]
-            dropped[f"retire {name}"] = (
-                "kept: a revision or new skill of this curation was dropped, and it may have carried this skill's text"
-            )
-        applied["retire"] = []
+    if final and applied["retire"]:
+
+        def runs(text: str) -> set[str]:
+            normal = " ".join(text.split()).lower()
+            return {normal[i : i + _VERBATIM_CHARS] for i in range(len(normal) - _VERBATIM_CHARS + 1)}
+
+        lost: set[str] = set().union(*(runs(text) for text in stray))  # runs of what was written and not applied
+        for label in dropped:
+            kind, name = label.split(" ", 1)
+            if kind in ("update", "create"):
+                lost |= runs(decisions.get(kind, {}).get(name, ""))
+        held_runs = {name: runs(text) for name, text in held.items()}
+        for name in list(applied["retire"]):
+            own = held_runs[name] - set().union(*(r for other, r in held_runs.items() if other != name))
+            if not own & lost:
+                continue
+            restored = {**current, name: held[name]}
+            try:
+                request.space.validate({**parent, key: _skills_json(restored)})
+            except ValueError:
+                continue  # a new skill took its folder: the library stays as the applied edits left it
+            current = restored
+            applied["retire"].remove(name)
+            dropped[f"retire {name}"] = "kept: an edit of this curation that was dropped carried this skill's text"
     if current == dict(held):
         return None, applied, dropped, screened
     return _skills_json(current), applied, dropped, screened
