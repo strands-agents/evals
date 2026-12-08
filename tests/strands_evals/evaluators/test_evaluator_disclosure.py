@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from strands_evals.detectors.constants import DEFAULT_MAX_INPUT_TOKENS
 from strands_evals.evaluators import (
     CoherenceEvaluator,
     ConcisenessEvaluator,
@@ -40,11 +41,12 @@ from strands_evals.types.trace import (
     Trace,
 )
 
-# The preflight threshold is DEFAULT_MAX_INPUT_TOKENS (200K) * PREFLIGHT_SAFETY_MARGIN
-# (0.65) ~= 130K tokens. A probe comfortably past that overflows under "auto"
+# The threshold is the judge window * PREFLIGHT_SAFETY_MARGIN (0.65). The default
+# judge (claude-sonnet-4-6) reports a 1,000,000-token window through the Strands SDK,
+# so the line is ~650K tokens. A prompt comfortably past that overflows under "auto"
 # regardless of whether tiktoken or the char/4 fallback does the counting.
-_OVERFLOW_PROBE = "token " * 300_000
-_FITS_PROBE = "a short prompt that fits any judge window"
+_OVERFLOW_PROMPT = "token " * 1_100_000
+_FITS_PROMPT = "a short prompt that fits any judge window"
 
 
 def _span_info(second: int) -> SpanInfo:
@@ -130,26 +132,26 @@ def test_constructor_validates_disclosure():
 def test_auto_fits_does_not_disclose():
     ev = Evaluator()
     ev.disclosure = "auto"
-    assert ev._resolve_disclosure_index(_case(_small_session()), _FITS_PROBE) is None
+    assert ev._resolve_disclosure_index(_case(_small_session()), _FITS_PROMPT) is None
 
 
 def test_auto_overflow_discloses():
     ev = Evaluator()
     ev.disclosure = "auto"
-    index = ev._resolve_disclosure_index(_case(_small_session()), _OVERFLOW_PROBE)
+    index = ev._resolve_disclosure_index(_case(_small_session()), _OVERFLOW_PROMPT)
     assert isinstance(index, TraceIndex)
 
 
 def test_never_does_not_disclose_even_on_overflow():
     ev = Evaluator()
     ev.disclosure = "never"
-    assert ev._resolve_disclosure_index(_case(_small_session()), _OVERFLOW_PROBE) is None
+    assert ev._resolve_disclosure_index(_case(_small_session()), _OVERFLOW_PROMPT) is None
 
 
 def test_always_discloses_when_session_present_even_if_it_fits():
     ev = Evaluator()
     ev.disclosure = "always"
-    index = ev._resolve_disclosure_index(_case(_small_session()), _FITS_PROBE)
+    index = ev._resolve_disclosure_index(_case(_small_session()), _FITS_PROMPT)
     assert isinstance(index, TraceIndex)
 
 
@@ -158,7 +160,7 @@ def test_no_session_never_discloses():
     for mode in ("auto", "always"):
         ev.disclosure = mode
         # A non-Session trajectory (e.g. a plain list of steps) has no spans to index.
-        assert ev._resolve_disclosure_index(_case(["step one", "step two"]), _OVERFLOW_PROBE) is None
+        assert ev._resolve_disclosure_index(_case(["step one", "step two"]), _OVERFLOW_PROMPT) is None
 
 
 # --- _render_with_disclosure -----------------------------------------------
@@ -169,9 +171,9 @@ def test_render_inline_path_is_byte_identical_and_toolless():
     ev.disclosure = "auto"
     prompt, tools = ev._render_with_disclosure(
         _case(_small_session()),
-        lambda idx: _FITS_PROBE if idx is None else ev._disclosed_trace_section(idx),
+        lambda idx: _FITS_PROMPT if idx is None else ev._disclosed_trace_section(idx),
     )
-    assert prompt == _FITS_PROBE
+    assert prompt == _FITS_PROMPT
     assert tools == []
 
 
@@ -180,9 +182,9 @@ def test_render_disclosure_path_swaps_prompt_and_adds_three_tools():
     ev.disclosure = "auto"
     prompt, tools = ev._render_with_disclosure(
         _case(_small_session()),
-        lambda idx: _OVERFLOW_PROBE if idx is None else ev._disclosed_trace_section(idx),
+        lambda idx: _OVERFLOW_PROMPT if idx is None else ev._disclosed_trace_section(idx),
     )
-    assert prompt != _OVERFLOW_PROBE
+    assert prompt != _OVERFLOW_PROMPT
     assert "Read it through the trace tools" in prompt
     tool_names = {getattr(t, "tool_name", getattr(t, "__name__", "")) for t in tools}
     assert {"list_spans", "get_span", "search_spans"} == tool_names
@@ -294,7 +296,7 @@ def test_auto_does_not_warn_on_non_session_trajectory(caplog):
     ev = Evaluator()
     ev.disclosure = "auto"
     with caplog.at_level("WARNING"):
-        assert ev._resolve_disclosure_index(_case(["step one"]), _OVERFLOW_PROBE) is None
+        assert ev._resolve_disclosure_index(_case(["step one"]), _OVERFLOW_PROMPT) is None
     assert not any("not a Session" in r.message for r in caplog.records)
 
 
@@ -424,3 +426,20 @@ def test_tool_level_disclosure_scopes_each_row_to_its_prior_spans():
     assert "lookup_ticket" in overviews[2]
     assert "issue_refund" in overviews[2]
     assert "notify_customer" not in overviews[2]
+
+
+# --- the judge window comes from the SDK's model data --------------------------
+
+
+def test_judge_window_reads_the_models_reported_limit():
+    """The window is the `context_window_limit` the Strands SDK fills from its model
+    data, so there is no model table here to fall out of date."""
+    ev = Evaluator()
+    ev.model = "us.amazon.nova-lite-v1:0"
+    assert ev._judge_window_tokens() == 300_000
+
+
+def test_judge_window_falls_back_when_the_model_reports_no_limit():
+    ev = Evaluator()
+    ev.model = "made.up.model-v9"
+    assert ev._judge_window_tokens() == DEFAULT_MAX_INPUT_TOKENS

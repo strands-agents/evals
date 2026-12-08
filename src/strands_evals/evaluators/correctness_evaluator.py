@@ -80,6 +80,9 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
         name: str | None = None,
         disclosure: DisclosureMode = "never",
     ):
+        # `disclosure` applies to the basic path only. The reference path (a case with
+        # `expected_assertion`) inlines no trajectory, just the user query, the response
+        # and the expected text, so there is nothing to disclose there.
         super().__init__(name=name)
         self.system_prompt = system_prompt if system_prompt is not None else get_template(version).SYSTEM_PROMPT
         self.reference_system_prompt = (

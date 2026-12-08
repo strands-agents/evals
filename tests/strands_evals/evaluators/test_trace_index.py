@@ -1,8 +1,14 @@
+import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.trace import SpanContext, SpanKind, TraceFlags
 
 from strands_evals.evaluators._trace_index import TraceIndex
+from strands_evals.mappers import OpenInferenceSessionMapper, StrandsInMemorySessionMapper
 from strands_evals.types.trace import (
     AgentInvocationSpan,
     InferenceSpan,
@@ -311,11 +317,11 @@ def test_search_still_signals_max_matches_when_budget_not_hit(session):
 
 
 def test_search_regex_anchors_match_line_boundaries(session):
-    """Finding #3: ^/$ must anchor to lines in the newline-joined haystack (MULTILINE)."""
+    """Finding #3: ^/$ must anchor to lines in the newline-joined search text (MULTILINE)."""
     index = TraceIndex(session)
     search_spans = index.tools[2]
 
-    # "lookup_ticket" is the tool name on its own line of the agent span's haystack.
+    # "lookup_ticket" is the tool name on its own line of the agent span's search text.
     assert search_spans(pattern=r"^lookup_ticket", is_regex=True).startswith("[")
     # And a value ending a line is reachable with $.
     assert "No matches" not in search_spans(pattern=r"\$150\.?$", is_regex=True)
@@ -334,7 +340,7 @@ def _inference_session(*results: ToolResult) -> Session:
 def test_search_error_no_false_positive_on_inference_span():
     """Finding #2a: a successful inference span must not match 'error'.
 
-    Rendering messages via model_dump() leaks 'error': None into the haystack, so
+    Rendering messages via model_dump() leaks 'error': None into the searched text, so
     every inference span with a tool result falsely matches an "error" search.
     """
     sess = _inference_session(ToolResult(content="payment approved"))  # error defaults None
@@ -556,6 +562,330 @@ def test_unmatched_judged_span_time_filters_every_span(session):
         tool_result=ToolResult(content=""),
     )
     overview = TraceIndex(session, judged_span=unmatched).overview()
-    # Spans completed by second 2 (agent span, lookup_ticket) stay; get_customer does not.
-    assert "2 spans" in overview.splitlines()[0]
+    # The agent span (started before second 2) stays. lookup_ticket ends exactly at
+    # second 2, and without a position in the judged span's trace the tie is hidden.
+    assert "1 spans" in overview.splitlines()[0]
+    assert "AGENT" in overview
+    assert "lookup_ticket(" not in overview
     assert "get_customer" not in overview
+
+
+def test_enclosing_agent_span_stays_visible():
+    """A real invoke_agent span wraps its tool calls and ends after all of them. The
+    judge of a tool call must still see it: it carries the user's request and the
+    system prompt, which the inline history always includes."""
+    agent = AgentInvocationSpan(
+        span_info=SpanInfo(
+            session_id="s1",
+            span_id="root",
+            start_time=datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+            end_time=datetime(2026, 1, 1, 0, 1, 0, tzinfo=timezone.utc),
+        ),
+        user_prompt="Refund ticket TKT-1042",
+        agent_response="done",
+        available_tools=[],
+    )
+    first = ToolExecutionSpan(
+        span_info=_span_info(5),
+        tool_call=ToolCall(name="lookup_ticket", arguments={}),
+        tool_result=ToolResult(content="found"),
+    )
+    second = ToolExecutionSpan(
+        span_info=_span_info(20),
+        tool_call=ToolCall(name="issue_refund", arguments={}),
+        tool_result=ToolResult(content="refunded"),
+    )
+    enclosing = Session(traces=[Trace(spans=[agent, first, second], trace_id="t1", session_id="s1")], session_id="s1")
+
+    overview_first = TraceIndex(enclosing, judged_span=first).overview()
+    assert "1 spans" in overview_first.splitlines()[0]
+    assert "Refund ticket TKT-1042" in overview_first
+    assert "issue_refund" not in overview_first
+    # The enclosing span's response is the turn's outcome, produced after the judged
+    # call, so it is redacted in the overview and in get_span alike.
+    assert "done" not in overview_first
+    assert "not yet produced" in overview_first
+    assert "done" not in TraceIndex(enclosing, judged_span=first).tools[1](index=0)
+
+    overview_second = TraceIndex(enclosing, judged_span=second).overview()
+    assert "2 spans" in overview_second.splitlines()[0]
+    assert "lookup_ticket" in overview_second
+    assert "issue_refund" not in overview_second
+
+
+def test_equal_end_time_counts_only_when_listed_earlier(session):
+    """Boundary ties follow the extractor: a span ending exactly when the judged call
+    starts is history only when it is listed earlier in the trace."""
+    spans = session.traces[0].spans
+    late_listed = ToolExecutionSpan(
+        span_info=SpanInfo(
+            session_id="s1",
+            span_id="tie",
+            start_time=spans[1].span_info.start_time,
+            end_time=spans[1].span_info.start_time,  # ends exactly when lookup_ticket starts
+        ),
+        tool_call=ToolCall(name="tie_listed_after", arguments={}),
+        tool_result=ToolResult(content=""),
+    )
+    tied = Session(traces=[Trace(spans=[*spans, late_listed], trace_id="t1", session_id="s1")], session_id="s1")
+
+    overview = TraceIndex(tied, judged_span=tied.traces[0].spans[1]).overview()
+    assert "tie_listed_after" not in overview  # listed after the judged span, so hidden
+
+
+def test_scoped_matches_a_directly_scoped_index_and_shares_the_span_work(session):
+    """`scoped()` must behave exactly like `TraceIndex(session, judged_span=...)` while
+    reusing the base index's flattened spans and descriptions, so per-decision judges
+    cost one pass per case instead of one per judged call."""
+    base = TraceIndex(session)
+    judged = session.traces[0].spans[2]
+
+    scoped = base.scoped(judged)
+
+    assert scoped.overview() == TraceIndex(session, judged_span=judged).overview()
+    assert scoped._described is base._described
+    assert scoped._all_spans is base._all_spans
+
+
+# --- a scripted judge's discovery loop ------------------------------------------
+
+
+def _big_session(refund_amount: str = "$150") -> Session:
+    """A session whose tool results are too big to inline: 30 spans x ~11K chars."""
+    spans: list = [
+        AgentInvocationSpan(
+            span_info=_span_info(0),
+            user_prompt="What was the refund for TKT-1042?",
+            agent_response=f"Ticket TKT-1042 was refunded {refund_amount}.",
+            available_tools=[],
+        )
+    ]
+    for i in range(1, 30):
+        content = ("filler row data " * 700) + (f" refund_amount={refund_amount} TKT-1042" if i == 17 else "")
+        spans.append(
+            ToolExecutionSpan(
+                span_info=_span_info(i),
+                tool_call=ToolCall(name="query_db", arguments={"page": i}),
+                tool_result=ToolResult(content=content),
+            )
+        )
+    return Session(traces=[Trace(spans=spans, trace_id="t1", session_id="s1")], session_id="s1")
+
+
+def test_scripted_judge_finds_evidence_via_discovery():
+    """Simulate the judge's tool-use loop: overview -> search -> get_span.
+
+    This is the skill-discovery flow: the overview says *what exists*, the
+    tools load *what is needed*, and the judge never sees the full 300K trace.
+    """
+    session = _big_session(refund_amount="$150")
+    index = TraceIndex(session)
+    overview, get_span, search_spans = index.tools
+
+    judge_context_chars = 0
+
+    # Step 1: judge reads the overview
+    overview = overview()
+    judge_context_chars += len(overview)
+    assert "query_db" in overview
+
+    # Step 2: judge searches for the claim from the agent's answer
+    hits = search_spans(pattern="refund_amount=$150")
+    judge_context_chars += len(hits)
+    assert hits.startswith("["), "evidence must be locatable"
+    evidence_index = int(hits.split("]")[0][1:])
+    assert evidence_index == 17
+
+    # Step 3: judge loads the evidence span, paging when told to
+    span_content = get_span(index=evidence_index)
+    judge_context_chars += len(span_content)
+    offset = 0
+    while "refund_amount=$150" not in span_content and "TRUNCATED" in span_content:
+        offset += index.max_read_chars
+        span_content = get_span(index=evidence_index, offset=offset)
+        judge_context_chars += len(span_content)
+    assert "refund_amount=$150" in span_content
+
+    # The judge verified the claim while reading a fraction of the trace
+    full_trace_chars = len(str(session.model_dump()))
+    assert judge_context_chars < full_trace_chars / 10
+
+
+# --- the index over Sessions from every trace source ---------------------------
+# (Strands-native OTEL via StrandsInMemorySessionMapper, Langfuse observations,
+# and OpenInference ADOT spans must all index identically.)
+
+
+_FIXTURES_DIR = Path(__file__).parent.parent / "mappers" / "fixtures"
+
+LARGE_RESULT = json.dumps({"rows": [{"ticket": f"TKT-{i}", "status": "resolved"} for i in range(500)]})
+
+
+# --- Strands-native OTEL (gen_ai semconv) ---
+
+
+def _otel_span(provider, trace_id, span_id, parent_id, operation, attributes, events_fn):
+    tracer = provider.get_tracer(__name__)
+    with tracer.start_as_current_span(operation, kind=SpanKind.CLIENT) as s:
+        for k, v in attributes.items():
+            s.set_attribute(k, v)
+        events_fn(s)
+    return ReadableSpan(
+        name=operation,
+        context=SpanContext(trace_id, span_id, False, TraceFlags(0x01)),
+        parent=SpanContext(trace_id, parent_id, False, TraceFlags(0x01)) if parent_id else None,
+        resource=provider.resource,
+        attributes=attributes,
+        events=tuple(s._events),
+        start_time=1700000000000000000,
+        end_time=1700000001000000000,
+    )
+
+
+@pytest.fixture
+def strands_native_session() -> Session:
+    provider = TracerProvider()
+    agent_span = _otel_span(
+        provider,
+        0xAAA,
+        0xBB1,
+        None,
+        "invoke_agent",
+        {"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": "support-agent"},
+        lambda s: (
+            s.add_event("gen_ai.user.message", {"content": '[{"text": "Check ticket TKT-42"}]'}),
+            s.add_event("gen_ai.choice", {"message": '[{"text": "TKT-42 is resolved."}]'}),
+        ),
+    )
+    tool_result_message = json.dumps([{"text": LARGE_RESULT}])
+    tool_span = _otel_span(
+        provider,
+        0xAAA,
+        0xBB2,
+        0xBB1,
+        "execute_tool lookup_ticket",
+        {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "lookup_ticket"},
+        lambda s: (
+            s.add_event("gen_ai.tool.message", {"content": '{"id": "TKT-42"}', "id": "call-1"}),
+            s.add_event("gen_ai.choice", {"message": tool_result_message, "id": "call-1"}),
+        ),
+    )
+    return StrandsInMemorySessionMapper().map_to_session([agent_span, tool_span], "native-session")
+
+
+# --- Langfuse observations ---
+
+
+def _lf_obs(obs_id, trace_id, obs_type, name=None, obs_input=None, obs_output=None, parent=None, start=None):
+    o = MagicMock()
+    o.id, o.trace_id, o.type, o.name = obs_id, trace_id, obs_type, name
+    o.start_time = start or datetime(2025, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
+    o.end_time = datetime(2025, 1, 15, 10, 0, 5, tzinfo=timezone.utc)
+    o.input, o.output = obs_input, obs_output
+    o.parent_observation_id = parent
+    o.metadata, o.model = {}, None
+    o.level, o.usage, o.usage_details = "DEFAULT", None, None
+    return o
+
+
+@pytest.fixture
+def langfuse_session() -> Session:
+    import strands_evals.providers.langfuse_provider as lf_module
+
+    with patch.object(lf_module, "Langfuse", return_value=MagicMock()):
+        provider = lf_module.LangfuseProvider(public_key="pk-test", secret_key="sk-test")
+
+    observations = [
+        _lf_obs(
+            "obs-agent",
+            "trace-1",
+            "SPAN",
+            name="invoke_agent support-agent",
+            obs_input=[{"text": "Check ticket TKT-42"}],
+            obs_output="TKT-42 is resolved.",
+            start=datetime(2025, 1, 15, 10, 0, 0, tzinfo=timezone.utc),
+        ),
+        _lf_obs(
+            "obs-tool",
+            "trace-1",
+            "TOOL",
+            name="lookup_ticket",
+            obs_input={"id": "TKT-42"},
+            obs_output=LARGE_RESULT,
+            parent="obs-agent",
+            start=datetime(2025, 1, 15, 10, 0, 1, tzinfo=timezone.utc),
+        ),
+    ]
+    spans = provider._convert_observations(observations, "lf-session")
+    spans = [s for s in spans if s is not None]
+    if not spans:
+        pytest.skip("Langfuse conversion produced no spans for this synthetic shape")
+
+    return Session(traces=[Trace(spans=spans, trace_id="trace-1", session_id="lf-session")], session_id="lf-session")
+
+
+# --- OpenInference (ADOT fixture from the repo) ---
+
+
+@pytest.fixture
+def openinference_session() -> Session:
+    fixture = _FIXTURES_DIR / "openinference_adot_spans.json"
+    if not fixture.exists():
+        pytest.skip("ADOT fixture not present")
+    with open(fixture) as f:
+        spans = json.load(f)
+    return OpenInferenceSessionMapper().map_to_session(spans, "oi-session")
+
+
+# --- Shared assertions across patterns ---
+
+
+def _assert_index_works(session: Session):
+    index = TraceIndex(session)
+    list_spans, get_span, search_spans = index.tools
+
+    overview = index.overview()
+    n_spans = sum(len(t.spans) for t in session.traces)
+    assert f"{n_spans} spans" in overview.splitlines()[0]
+    # Overview stays compact regardless of payload size
+    assert len(overview) < 400 * max(n_spans, 1) + 200
+
+    # Every span index is retrievable
+    for i in range(n_spans):
+        content = get_span(index=i)
+        assert not content.startswith("ERROR"), f"span {i} failed: {content[:80]}"
+
+    assert isinstance(list_spans(), str)
+
+
+def test_index_on_strands_native_session(strands_native_session):
+    _assert_index_works(strands_native_session)
+
+    index = TraceIndex(strands_native_session)
+    _, get_span, search_spans = index.tools
+
+    # Content-level checks: the judge can find the ticket in the tool result
+    hits = search_spans(pattern="TKT-42")
+    assert hits.startswith("[")
+
+
+def test_index_on_langfuse_session(langfuse_session):
+    _assert_index_works(langfuse_session)
+
+    index = TraceIndex(langfuse_session)
+    _, _, search_spans = index.tools
+    assert search_spans(pattern="TKT-42").startswith("[")
+
+
+def test_index_on_openinference_session(openinference_session):
+    _assert_index_works(openinference_session)
+
+
+def test_overview_compression_on_large_native_trace(strands_native_session):
+    """The overview must be dramatically smaller than the inline serialization."""
+    index = TraceIndex(strands_native_session)
+    inline_size = len(str(strands_native_session.model_dump()))
+    overview_size = len(index.overview())
+
+    assert inline_size > 10_000  # LARGE_RESULT made it big
+    assert overview_size < inline_size / 10

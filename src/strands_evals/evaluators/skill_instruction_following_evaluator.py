@@ -203,12 +203,12 @@ class SkillInstructionFollowingEvaluator(Evaluator[InputT, OutputT]):
         if self.disclosure == "never" or (self._session_of(evaluation_case) is None and self.disclosure != "always"):
             return serialize_trajectory(evaluation_case.actual_trajectory), []
         inline = serialize_trajectory(evaluation_case.actual_trajectory) if self.disclosure == "auto" else None
-        probe = (
+        largest_prompt = (
             max((self._build_prompt(s, evaluation_case, inline) for s in invoked_skills), key=len)
             if inline is not None
             else ""
         )
-        index = self._resolve_disclosure_index(evaluation_case, probe)
+        index = self._resolve_disclosure_index(evaluation_case, largest_prompt)
         if index is None:
             return (inline if inline is not None else serialize_trajectory(evaluation_case.actual_trajectory)), []
         return self._disclosed_trace_section(index), list(index.tools)

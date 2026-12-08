@@ -3,6 +3,7 @@ import inspect
 import logging
 from collections.abc import Callable
 
+from strands.models.bedrock import BedrockModel
 from strands.models.model import Model
 from typing_extensions import Any, ClassVar, Generic, Literal, TypeGuard, cast, get_args
 
@@ -34,18 +35,6 @@ DEFAULT_BEDROCK_MODEL_ID = "global.anthropic.claude-sonnet-4-6"
 DisclosureMode = Literal["auto", "always", "never"]
 DISCLOSURE_MODES: tuple[str, ...] = get_args(DisclosureMode)
 
-# Judge input context windows (tokens) by model-id substring. Intentionally
-# coarse: an unknown model falls back to DEFAULT_MAX_INPUT_TOKENS. A wrong guess
-# only shifts when disclosure engages; it does not change the score of a fitting
-# case, and under "auto" a large-enough underestimate simply inlines and lets the
-# judge raise its own context-length error (see `_render_with_disclosure`).
-_JUDGE_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
-    ("nova-micro", 128_000),
-    ("nova-lite", 300_000),
-    ("nova-pro", 300_000),
-    ("claude", 200_000),
-)
-
 
 class Evaluator(Generic[InputT, OutputT]):
     """
@@ -67,6 +56,9 @@ class Evaluator(Generic[InputT, OutputT]):
     # that accept a `disclosure` argument set it per-instance; this class default
     # keeps `self.disclosure` resolvable for evaluators that don't expose the knob.
     disclosure: DisclosureMode = "never"
+
+    # `_judge_window_tokens`'s cache: the window of `self.model`, read once per evaluator.
+    _judge_window_cache: int | None = None
 
     def __init__(self, trace_extractor: TraceExtractor | None = None, name: str | None = None):
         """Initialize evaluator with optional custom trace extractor.
@@ -147,15 +139,28 @@ class Evaluator(Generic[InputT, OutputT]):
     def _judge_window_tokens(self) -> int:
         """Resolve the judge model's input context window in tokens.
 
-        Falls back to `DEFAULT_MAX_INPUT_TOKENS` for models not in the table, so the
-        overflow preflight uses the window of the model actually judging rather than
-        assuming the default everywhere (a larger judge should disclose less often).
+        Reads `context_window_limit` from the judge model's config; the Strands SDK
+        fills it from its model data (for example 1,000,000 for the default Claude
+        Sonnet judge), so there is no model table to keep up to date here. A string or
+        unset model is resolved the way `Agent(model=...)` resolves it, as a Bedrock
+        model id. Falls back to `DEFAULT_MAX_INPUT_TOKENS` for a model that reports no
+        limit, so the overflow check uses the window of the model actually judging
+        rather than assuming the default everywhere (a larger judge should disclose
+        less often). A wrong fallback only shifts when disclosure engages; under
+        `"auto"` an underestimate simply discloses earlier, and an inline that still
+        overflows surfaces as the judge's own context-length error.
         """
-        model_id = self._get_model_id(getattr(self, "model", None)).lower()
-        for needle, window in _JUDGE_CONTEXT_WINDOWS:
-            if needle in model_id:
-                return window
-        return DEFAULT_MAX_INPUT_TOKENS
+        cached = getattr(self, "_judge_window_cache", None)
+        if cached is not None:
+            return cached
+        model = getattr(self, "model", None)
+        if not isinstance(model, Model):
+            model_id = self._get_model_id(model)
+            model = BedrockModel(model_id=model_id) if model_id else None
+        limit = model.get_config().get("context_window_limit") if model is not None else None
+        window = limit if isinstance(limit, int) and limit > 0 else DEFAULT_MAX_INPUT_TOKENS
+        self._judge_window_cache = window
+        return window
 
     @staticmethod
     def _session_of(evaluation_case: EvaluationData[InputT, OutputT]) -> Session | None:
@@ -183,8 +188,8 @@ class Evaluator(Generic[InputT, OutputT]):
         always inlines, restoring the prior behavior where a real overflow surfaces
         as the judge model's own context-length error.
 
-        Only `"auto"` needs the size probe, so the inline prompt is built once and
-        reused as both the probe and the fitting-case result. Under `"always"` /
+        Only `"auto"` needs the size check, so the inline prompt is built once and
+        reused as both the measured prompt and the fitting-case result. Under `"always"` /
         `"never"` the decision is size-independent, so the (potentially large)
         inline render is skipped unless it is the one actually returned.
 
@@ -199,23 +204,23 @@ class Evaluator(Generic[InputT, OutputT]):
             if index is None:
                 return inline_prompt, []
             return render(index), list(index.tools)
-        # "always" / "never": the probe is irrelevant, so don't serialize it.
+        # "always" / "never": the size check is irrelevant, so don't serialize it.
         index = self._resolve_disclosure_index(evaluation_case, "")
         if index is None:
             return render(None), []
         return render(index), list(index.tools)
 
     def _resolve_disclosure_index(
-        self, evaluation_case: EvaluationData[InputT, OutputT], inline_probe: str
+        self, evaluation_case: EvaluationData[InputT, OutputT], inline_prompt: str
     ) -> TraceIndex | None:
         """Decide whether to disclose, returning a `TraceIndex` to use or None to inline.
 
-        `inline_probe` is the prompt (or its trajectory-bearing part) that would be
+        `inline_prompt` is the prompt (or its trajectory-bearing part) that would be
         inlined; under `"auto"` it is preflighted against the judge model's window.
         Judges whose prompt is assembled in pieces (e.g. one row per decision) call
         this once per case and reuse the returned index across every piece.
 
-        The probe covers only the rendered user prompt, not the judge's system
+        The size check covers only the rendered user prompt, not the judge's system
         prompt or (on the disclosure path) the tool schemas, so it slightly
         under-counts the true request size. `PREFLIGHT_SAFETY_MARGIN` (< 1.0)
         absorbs that; a residual underestimate near the boundary just inlines and
@@ -227,7 +232,7 @@ class Evaluator(Generic[InputT, OutputT]):
         if session is None:
             # `"always"` asks for disclosure unconditionally, but a trace index can only be
             # built from a Session. A non-Session trajectory (e.g. a raw message list) is
-            # silently inlined instead, so warn — otherwise an explicit `"always"` looks like
+            # silently inlined instead, so warn: otherwise an explicit `"always"` looks like
             # it did nothing. `"auto"` inlining a list is just the pre-disclosure behavior.
             if self.disclosure == "always" and evaluation_case.actual_trajectory is not None:
                 logger.warning(
@@ -236,7 +241,7 @@ class Evaluator(Generic[InputT, OutputT]):
                     type(evaluation_case.actual_trajectory).__name__,
                 )
             return None
-        if self.disclosure == "auto" and not would_exceed_context(inline_probe, self._judge_window_tokens()):
+        if self.disclosure == "auto" and not would_exceed_context(inline_prompt, self._judge_window_tokens()):
             return None
         return TraceIndex(session)
 
@@ -432,10 +437,11 @@ class Evaluator(Generic[InputT, OutputT]):
         if index is None:
             prompts = inline if inline is not None else [self._format_tool_level_prompt(ti) for ti in tool_inputs]
             return [(prompt, []) for prompt in prompts]
-        session = cast(Session, self._session_of(evaluation_case))
         rows: list[tuple[str, list[Any]]] = []
         for tool_input in tool_inputs:
-            row_index = TraceIndex(session, judged_span=tool_input.tool_execution_details)
+            # scoped() shares the case index's flattened spans and overview lines, so
+            # the per-span work is done once per case, not once per judged call.
+            row_index = index.scoped(tool_input.tool_execution_details)
             rows.append((self._format_tool_level_prompt(tool_input, row_index), list(row_index.tools)))
         return rows
 
