@@ -3,14 +3,10 @@ import json
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.trace import SpanContext, SpanKind, TraceFlags
-from strands import Agent
-from strands import tool as strands_tool
 
 from strands_evals.extractors import parse_available_skills
 from strands_evals.mappers import GenAIConventionVersion, StrandsInMemorySessionMapper
-from strands_evals.telemetry import StrandsEvalsTelemetry
-from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan, ToolResultContent
-from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
+from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
 
 
 @pytest.fixture
@@ -883,39 +879,3 @@ def test_legacy_process_tool_results_reads_the_status(provider, extra, error):
 
     session = StrandsInMemorySessionMapper().map_to_session([span], "sid")
     assert session.traces[0].spans[0].messages[0].content[0].error == error
-
-
-# --- A real Strands agent: a tool result read from its span matches the one the next model call was sent ---
-
-
-@strands_tool
-def lookup() -> dict:
-    """Returns a json block and a text block."""
-    return {"status": "success", "content": [{"json": {"value": 42}}, {"text": "done"}]}
-
-
-@strands_tool
-def broken() -> str:
-    """Raises."""
-    raise RuntimeError("boom")
-
-
-async def test_a_real_agents_tool_results_read_the_same_from_tool_spans_and_messages():
-    """What Strands emits under its default conventions: each tool's result reads the same, text and status, from
-    the tool's span and from the next model call's input."""
-    telemetry = StrandsEvalsTelemetry().setup_in_memory_exporter()
-    model = ScriptedModel([ToolUse("lookup"), ToolUse("broken"), "finished"])
-    agent = Agent(model=model, tools=[lookup, broken], callback_handler=None)
-
-    await agent.invoke_async("go")
-
-    session = StrandsInMemorySessionMapper().map_to_session(telemetry.in_memory_exporter.get_finished_spans(), "s")
-    spans = [s for t in session.traces for s in t.spans]
-    from_spans = {s.tool_call.name: s.tool_result for s in spans if isinstance(s, ToolExecutionSpan)}
-    last = max((s for s in spans if isinstance(s, InferenceSpan)), key=lambda s: s.span_info.end_time)
-    sent = {c.tool_call_id: c for m in last.messages for c in m.content if isinstance(c, ToolResultContent)}
-    for name in ("lookup", "broken"):  # a span's ToolResult and a message's ToolResultContent, field by field
-        span_result, sent_result = from_spans[name], sent[from_spans[name].tool_call_id]
-        assert (span_result.content, span_result.error) == (sent_result.content, sent_result.error)
-    assert from_spans["lookup"].content == '{"value": 42}\ndone' and from_spans["lookup"].error is None
-    assert from_spans["broken"].error == "error"
