@@ -7,6 +7,7 @@ from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.trace import EvaluationLevel, SessionLevelInput
+from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.goal_success_rate import get_assertion_template, get_template
 
@@ -99,7 +100,9 @@ class GoalSuccessRateEvaluator(Evaluator[InputT, OutputT]):
     def _evaluate_basic(self, session_input: SessionLevelInput) -> list[EvaluationOutput]:
         """Evaluate goal success using the basic prompt (no criteria)."""
         prompt = self._format_prompt(session_input)
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, callback_handler=None)
+        evaluator_agent = Agent(
+            model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+        )
         result = evaluator_agent(prompt, structured_output_model=GoalSuccessRating)
         rating = cast(GoalSuccessRating, result.structured_output)
         normalized_score = self._score_mapping[rating.score]
@@ -119,7 +122,12 @@ class GoalSuccessRateEvaluator(Evaluator[InputT, OutputT]):
     ) -> list[EvaluationOutput]:
         """Evaluate goal success using assertion-based prompt."""
         prompt = self._format_assertion_prompt(session_input, evaluation_case)
-        evaluator_agent = Agent(model=self.model, system_prompt=self.assertion_system_prompt, callback_handler=None)
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.assertion_system_prompt,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = evaluator_agent(prompt, structured_output_model=GoalSuccessAssertionRating)
         rating = cast(GoalSuccessAssertionRating, result.structured_output)
         normalized_score = self._assertion_score_mapping[rating.verdict]

@@ -14,13 +14,13 @@ from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.context import Context
 from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanLimits, SpanProcessor
 from opentelemetry.sdk.trace import TracerProvider as SDKTracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import TracerProvider
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from opentelemetry.util.types import AttributeValue
+from strands.types.traces import AttributeValue
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,10 @@ class _BaggageSpanProcessor(SpanProcessor):
         ctx = parent_context if parent_context is not None else context_api.get_current()
         for key, value in baggage.get_all(ctx).items():
             # Baggage values are typed as `object`, but anything we put in
-            # via the CLI wrapper is a string; spans need an AttributeValue.
+            # via the CLI wrapper is a string; spans need an AttributeValue. The
+            # alias comes from strands rather than `opentelemetry.util.types`:
+            # since opentelemetry 1.45.0 the latter is a chained assignment that
+            # mypy rejects as a type.
             span.set_attribute(key, cast(AttributeValue, value))
 
     def on_end(self, span: ReadableSpan) -> None:  # pragma: no cover - no-op
@@ -81,6 +84,9 @@ class StrandsEvalsTelemetry:
     Args:
         tracer_provider: Optional pre-configured SDKTracerProvider. If None,
             a new one will be created and set as the global tracer provider.
+        span_limits: Optional limits (events, attributes, links per span) for the tracer provider
+            created when `tracer_provider` is None. If None, OpenTelemetry's defaults and its
+            `OTEL_SPAN_*` environment variables apply.
 
     Environment Variables:
         Environment variables are handled by the underlying OpenTelemetry SDK:
@@ -110,16 +116,28 @@ class StrandsEvalsTelemetry:
     def __init__(
         self,
         tracer_provider: SDKTracerProvider | None = None,
+        *,
+        span_limits: SpanLimits | None = None,
     ) -> None:
         """Initialize the StrandsEvalsTelemetry instance.
 
         Args:
             tracer_provider: Optional pre-configured tracer provider.
                 If None, a new one will be created and set as global.
+            span_limits: Optional limits (events, attributes, links per span) for the tracer provider
+                created when `tracer_provider` is None. If None, OpenTelemetry's defaults and its
+                `OTEL_SPAN_*` environment variables apply. Only the first global tracer provider takes
+                effect, so when one is already installed these limits aren't applied, and a warning says so.
 
         The instance is ready to use immediately after initialization, though
         trace exporters must be configured separately using the setup methods.
+
+        Raises:
+            ValueError: Both `tracer_provider` and `span_limits` are given; a provider's limits are set when
+                it is created.
         """
+        if tracer_provider is not None and span_limits is not None:
+            raise ValueError("span_limits applies only to the tracer provider created here; set it on tracer_provider")
         self.resource = get_otel_resource()
         self._in_memory_exporter: InMemorySpanExporter | None = None
         self.tracer_provider: TracerProvider
@@ -127,20 +145,27 @@ class StrandsEvalsTelemetry:
         if tracer_provider:
             self.tracer_provider = tracer_provider
         else:
-            self._initialize_tracer()
+            self._initialize_tracer(span_limits)
 
-    def _initialize_tracer(self) -> None:
+    def _initialize_tracer(self, span_limits: SpanLimits | None = None) -> None:
         """Initialize the OpenTelemetry tracer."""
         logger.info("Initializing tracer for strands-evals")
 
         # Create tracer provider
-        tracer_provider = SDKTracerProvider(resource=self.resource)
+        tracer_provider = SDKTracerProvider(resource=self.resource, span_limits=span_limits)
 
         # Set as global tracer provider
         trace_api.set_tracer_provider(tracer_provider)
 
         # Get the global tracer provider (may be wrapped in a proxy)
         self.tracer_provider = trace_api.get_tracer_provider()
+        if span_limits is not None and self.tracer_provider is not tracer_provider:
+            logger.warning(
+                "provider=<%s> | a global tracer provider was already installed so span_limits was not applied | "
+                "create StrandsEvalsTelemetry(span_limits=...) before anything else sets up tracing or set the "
+                "limits on that provider",
+                type(self.tracer_provider).__name__,
+            )
 
         # Set up propagators
         propagate.set_global_textmap(

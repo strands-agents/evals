@@ -12,6 +12,7 @@ from ..extractors.skills import (
     parse_available_skills,
 )
 from ..types.evaluation import NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
+from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.skill_selection_accuracy import get_template
 from .prompt_templates.trajectory_prompt_template import serialize_trajectory
@@ -141,7 +142,9 @@ class SkillSelectionAccuracyEvaluator(Evaluator[InputT, OutputT]):
         carry the previous verdicts into the next prompt as conversation history and resend the
         whole trajectory on top of it, growing every request.
         """
-        return Agent(model=self.model, system_prompt=self.system_prompt, callback_handler=None)
+        return Agent(
+            model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+        )
 
     def _judge(self, prompt: str) -> SkillSelectionRating:
         result = self._new_judge()(prompt, structured_output_model=SkillSelectionRating)

@@ -3,10 +3,11 @@ import inspect
 import logging
 
 from strands.models.model import Model
-from typing_extensions import Any, Generic, TypeGuard
+from typing_extensions import Any, ClassVar, Generic, TypeGuard
 
 from ..extractors import TraceExtractor
-from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
+from ..types.evaluation import NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
+from ..types.evaluation_report import EvaluationReport
 from ..types.trace import (
     AssistantMessage,
     Context,
@@ -35,6 +36,10 @@ class Evaluator(Generic[InputT, OutputT]):
     # Optional: subclasses can set this to enable trace parsing
     evaluation_level: EvaluationLevel | None = None
     _trace_extractor: TraceExtractor | None = None
+    # Constructor arguments that take a single evaluator. `Experiment.from_dict` rebuilds these
+    # from their serialized dicts and passes every other argument through unchanged. Internal for
+    # now: a class that sets it must also write those arguments in its own `to_dict`.
+    _evaluator_args: ClassVar[tuple[str, ...]] = ()
 
     def __init__(self, trace_extractor: TraceExtractor | None = None, name: str | None = None):
         """Initialize evaluator with optional custom trace extractor.
@@ -76,6 +81,34 @@ class Evaluator(Generic[InputT, OutputT]):
             return DEFAULT_BEDROCK_MODEL_ID
         else:
             return ""
+
+    def _get_label(self, score: float, passed: bool, outputs: list[EvaluationOutput] | None = None) -> str:
+        """Label a case's aggregate result for experiment telemetry.
+
+        Uses the evaluator's `_score_mapping` when the score maps to one of its labels, otherwise
+        "YES" or "NO" from the aggregate verdict, so the label always agrees with `test_pass`.
+
+        Args:
+            score: The aggregate score.
+            passed: The aggregate verdict.
+            outputs: The rows the score was aggregated from, when available. A case whose every
+                row was not-applicable has no verdict to report, and its 0.0 is a placeholder
+                rather than a score, so reverse-mapping it would emit the mapping's worst label for
+                a case that was never judged.
+
+        Returns:
+            The label for the case.
+        """
+        if outputs is not None and not EvaluationReport.is_applicable(outputs):
+            return NOT_APPLICABLE
+
+        score_mapping = getattr(self, "_score_mapping", None)
+        if score_mapping:
+            reverse_mapping = {v: k for k, v in score_mapping.items()}
+            if score in reverse_mapping:
+                return str(reverse_mapping[score])
+
+        return "YES" if passed else "NO"
 
     @staticmethod
     def _default_aggregator(outputs: list[EvaluationOutput]) -> tuple[float, bool, str]:
@@ -156,7 +189,12 @@ class Evaluator(Generic[InputT, OutputT]):
         return parsed_inputs[-1]
 
     def _extract_user_prompt(self, parsed_input: TraceLevelInput) -> str:
-        """Extract user prompt from last message in session history.
+        """Extract the most recent user prompt from session history.
+
+        Searches backward through session history for the nearest user message,
+        skipping trailing tool-execution lists and assistant messages. This keeps
+        the user query reachable when a tool call precedes the final answer, which
+        leaves the tool-execution list (not the user message) at the end of history.
 
         Args:
             parsed_input: Trace-level input containing session history
@@ -167,11 +205,14 @@ class Evaluator(Generic[InputT, OutputT]):
         if not parsed_input.session_history:
             return ""
 
-        last_msg = parsed_input.session_history[-1]
-        if not isinstance(last_msg, list) and self._has_text_content(last_msg):
-            first_content = last_msg.content[0]
-            if isinstance(first_content, TextContent):
-                return first_content.text
+        # Walk back past trailing tool-execution lists (and any assistant messages)
+        # to the most recent user message. A tool call before the final answer leaves
+        # the tool-execution list as session_history[-1], not the UserMessage.
+        # Use _extract_text_content so text is found even when it isn't the first
+        # content block (e.g. an image or tool-result precedes it).
+        for msg in reversed(parsed_input.session_history):
+            if isinstance(msg, UserMessage) and self._has_text_content(msg):
+                return self._extract_text_content(msg)
 
         return ""
 
@@ -356,11 +397,13 @@ class Evaluator(Generic[InputT, OutputT]):
                     if isinstance(v, Model):
                         # Serialize Model instance to model_id
                         _dict["model_id"] = self._get_model_id(v)
-                    elif v is None and "model" in defaults and defaults["model"] is None:
-                        # model=None is default, serialize as model_id with default value
-                        _dict["model_id"] = self._get_model_id(None)
-                    elif v is not None:
-                        # String model ID, include as-is
+                    elif v is None:
+                        # model=None means "resolve the default at runtime". Omit it (like any
+                        # other default-valued field) so reload restores None rather than pinning
+                        # the judge to whatever DEFAULT_BEDROCK_MODEL_ID happens to be.
+                        pass
+                    else:
+                        # Explicit string model ID, include as-is
                         _dict[k] = v
                 elif k not in defaults or v != defaults[k]:
                     _dict[k] = v

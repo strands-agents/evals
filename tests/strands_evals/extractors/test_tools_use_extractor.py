@@ -1,9 +1,24 @@
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
+import pytest
+
 from strands_evals.extractors.tools_use_extractor import (
+    extract_agent_tools_used,
     extract_agent_tools_used_from_messages,
     extract_agent_tools_used_from_metrics,
+    extract_agent_tools_used_from_trace,
     extract_tools_description,
+)
+from strands_evals.types.trace import (
+    AgentInvocationSpan,
+    Session,
+    SpanInfo,
+    ToolCall,
+    ToolConfig,
+    ToolExecutionSpan,
+    ToolResult,
+    Trace,
 )
 
 
@@ -408,3 +423,115 @@ def test_tools_use_extractor_extract_from_messages_reused_tool_ids():
     assert result[1]["name"] == "calculator"
     assert result[1]["input"] == {"expression": "5+5"}
     assert result[1]["tool_result"] == "10"
+
+
+def _make_span_info(span_id: str, offset_seconds: int = 0) -> SpanInfo:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=offset_seconds)
+    return SpanInfo(
+        trace_id="t1",
+        span_id=span_id,
+        session_id="s1",
+        start_time=start,
+        end_time=start + timedelta(milliseconds=100),
+    )
+
+
+def test_tools_use_extractor_extract_from_trace_includes_is_error():
+    """Trace extraction should mirror message extraction including is_error for failed and successful calls."""
+    session = Session(
+        session_id="s1",
+        traces=[
+            Trace(
+                trace_id="t1",
+                session_id="s1",
+                spans=[
+                    ToolExecutionSpan(
+                        span_info=_make_span_info("tool_ok", 0),
+                        tool_call=ToolCall(name="calculator", arguments={"expression": "2+2"}, tool_call_id="call_1"),
+                        tool_result=ToolResult(content="4", tool_call_id="call_1"),
+                    ),
+                    ToolExecutionSpan(
+                        span_info=_make_span_info("tool_err", 1),
+                        tool_call=ToolCall(
+                            name="calculator", arguments={"expression": "invalid"}, tool_call_id="call_2"
+                        ),
+                        tool_result=ToolResult(
+                            content="Invalid expression", error="Invalid expression", tool_call_id="call_2"
+                        ),
+                    ),
+                    AgentInvocationSpan(
+                        span_info=_make_span_info("agent", 2),
+                        user_prompt="Calculate 2+2 and invalid",
+                        agent_response="Done",
+                        available_tools=[ToolConfig(name="calculator")],
+                    ),
+                ],
+            )
+        ],
+    )
+
+    result = extract_agent_tools_used_from_trace(session)
+
+    assert result == [
+        {"name": "calculator", "input": {"expression": "2+2"}, "tool_result": "4", "is_error": False},
+        {
+            "name": "calculator",
+            "input": {"expression": "invalid"},
+            "tool_result": "Invalid expression",
+            "is_error": True,
+        },
+    ]
+
+
+def test_extract_agent_tools_used_dispatches_session_messages_and_invalid_type():
+    session = Session(
+        session_id="s1",
+        traces=[
+            Trace(
+                trace_id="t1",
+                session_id="s1",
+                spans=[
+                    ToolExecutionSpan(
+                        span_info=_make_span_info("tool_err", 0),
+                        tool_call=ToolCall(
+                            name="calculator", arguments={"expression": "invalid"}, tool_call_id="tool_123"
+                        ),
+                        tool_result=ToolResult(
+                            content="Invalid expression", error="Invalid expression", tool_call_id="tool_123"
+                        ),
+                    ),
+                    AgentInvocationSpan(
+                        span_info=_make_span_info("agent", 1),
+                        user_prompt="Calculate invalid",
+                        agent_response="failed",
+                        available_tools=[ToolConfig(name="calculator")],
+                    ),
+                ],
+            )
+        ],
+    )
+    messages = [
+        {
+            "role": "assistant",
+            "content": [
+                {"toolUse": {"toolUseId": "tool_123", "name": "calculator", "input": {"expression": "invalid"}}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "toolResult": {
+                        "status": "error",
+                        "content": [{"text": "Invalid expression"}],
+                        "toolUseId": "tool_123",
+                    }
+                }
+            ],
+        },
+    ]
+
+    assert extract_agent_tools_used(session) == extract_agent_tools_used(messages)
+
+    with pytest.raises(TypeError, match="source must be either a list .* or Session object, got str"):
+        extract_agent_tools_used("invalid")  # type: ignore[arg-type]

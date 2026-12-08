@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import cast
 
 from opentelemetry.trace import format_trace_id
+from strands.types.exceptions import ContextWindowOverflowException
 from tenacity import (
     RetryError,
     retry,
@@ -19,10 +20,20 @@ from typing_extensions import Any, Generic
 from .case import Case
 from .detectors.diagnosis import diagnose_session
 from .evaluation_data_store import EvaluationDataStore
+from .evaluators._judge_tools import JudgeToolCallError
+from .evaluators.cascade import Cascade
 from .evaluators.coherence_evaluator import CoherenceEvaluator
 from .evaluators.conciseness_evaluator import ConcisenessEvaluator
 from .evaluators.correctness_evaluator import CorrectnessEvaluator
-from .evaluators.deterministic import Contains, Equals, SkillInvoked, StartsWith, StateEquals, ToolCalled
+from .evaluators.deterministic import (
+    Contains,
+    Equals,
+    SkillInvoked,
+    StartsWith,
+    StateEquals,
+    StructuredOutputSimilarity,
+    ToolCalled,
+)
 from .evaluators.evaluator import Evaluator
 from .evaluators.faithfulness_evaluator import FaithfulnessEvaluator
 from .evaluators.goal_success_rate_evaluator import GoalSuccessRateEvaluator
@@ -44,11 +55,13 @@ from .evaluators.stereotyping_evaluator import StereotypingEvaluator
 from .evaluators.tool_parameter_accuracy_evaluator import ToolParameterAccuracyEvaluator
 from .evaluators.tool_selection_accuracy_evaluator import ToolSelectionAccuracyEvaluator
 from .evaluators.trajectory_evaluator import TrajectoryEvaluator
+from .evaluators.typed_rubric_evaluator import TypedRubricEvaluator
+from .experimental.context_utilization_evaluator import ContextUtilizationEvaluator
 from .telemetry import get_tracer, serialize
 from .telemetry._cloudwatch_logger import _send_to_cloudwatch
 from .types.detector import DiagnosisConfig
-from .types.evaluation import NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
-from .types.evaluation_report import EvaluationReport
+from .types.evaluation import COULD_NOT_EVALUATE, NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
+from .types.evaluation_report import EvaluationReport, ReportT
 from .types.trace import Session
 from .utils import is_throttling_error
 
@@ -61,41 +74,67 @@ _INITIAL_RETRY_DELAY = 4
 _MAX_RETRY_DELAY = 240  # 4 minutes
 
 
-def _get_label_from_score(
-    evaluator: Evaluator,
-    score: float,
-    outputs: list[EvaluationOutput] | None = None,
-) -> str:
+def _raised_from(exception: BaseException, kind: type[BaseException]) -> bool:
+    """Whether `exception` is, or was explicitly raised from, an exception of type `kind`.
+
+    Type-only on purpose. `detectors.utils._is_context_exceeded` also matches message substrings
+    such as "too long", which is fine where a false positive only triggers chunking. Here a false
+    positive would turn a real evaluator error (say `ValueError("expected_output too long")`) into
+    an unjudged row and hide it, so only the type counts.
     """
-    Get the label from score using evaluator's _score_mapping if available.
-    If no mapping exists, returns "YES" for scores >= 0.5, "NO" otherwise.
-
-    Args:
-        evaluator: The evaluator instance
-        score: The numeric score
-        outputs: The rows the score was aggregated from, when available. A case whose every row
-            was not-applicable has no verdict to report, and its 0.0 is a placeholder rather than
-            a score, so reverse-mapping it would emit the mapping's worst label for a case that
-            was never judged.
-
-    Returns:
-        The label corresponding to the score
-    """
-    if outputs is not None and not EvaluationReport.is_applicable(outputs):
-        return NOT_APPLICABLE
-
-    if hasattr(evaluator, "_score_mapping") and evaluator._score_mapping:
-        # Create reverse mapping from score to label
-        reverse_mapping = {v: k for k, v in evaluator._score_mapping.items()}
-        # Find the score in the mapping
-        if score in reverse_mapping:
-            return str(reverse_mapping[score])
-
-    # Otherwise, return YES/NO based on score
-    return "YES" if score >= 0.5 else "NO"
+    seen: set[int] = set()
+    current: BaseException | None = exception
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        # Only an explicit `raise ... from` chain. Following `__context__` would misread a real
+        # error raised after an overflow was caught and handled (e.g. a retry) as an overflow.
+        current = current.__cause__
+    return False
 
 
-class Experiment(Generic[InputT, OutputT]):
+def _builtin_evaluator_types() -> dict[str, type[Evaluator]]:
+    """The evaluator names `from_dict` resolves without any custom evaluators passed in."""
+    return {
+        "Evaluator": Evaluator,
+        "OutputEvaluator": OutputEvaluator,
+        "TrajectoryEvaluator": TrajectoryEvaluator,
+        "InteractionsEvaluator": InteractionsEvaluator,
+        "CoherenceEvaluator": CoherenceEvaluator,
+        "ConcisenessEvaluator": ConcisenessEvaluator,
+        "ContextUtilizationEvaluator": ContextUtilizationEvaluator,
+        "CorrectnessEvaluator": CorrectnessEvaluator,
+        "FaithfulnessEvaluator": FaithfulnessEvaluator,
+        "GoalSuccessRateEvaluator": GoalSuccessRateEvaluator,
+        "HarmfulnessEvaluator": HarmfulnessEvaluator,
+        "HelpfulnessEvaluator": HelpfulnessEvaluator,
+        "InstructionFollowingEvaluator": InstructionFollowingEvaluator,
+        "RefusalEvaluator": RefusalEvaluator,
+        "ResponseRelevanceEvaluator": ResponseRelevanceEvaluator,
+        "SkillInstructionFollowingEvaluator": SkillInstructionFollowingEvaluator,
+        "SkillSelectionAccuracyEvaluator": SkillSelectionAccuracyEvaluator,
+        "StereotypingEvaluator": StereotypingEvaluator,
+        "ToolParameterAccuracyEvaluator": ToolParameterAccuracyEvaluator,
+        "ToolSelectionAccuracyEvaluator": ToolSelectionAccuracyEvaluator,
+        "MultimodalCorrectnessEvaluator": MultimodalCorrectnessEvaluator,
+        "MultimodalFaithfulnessEvaluator": MultimodalFaithfulnessEvaluator,
+        "MultimodalInstructionFollowingEvaluator": MultimodalInstructionFollowingEvaluator,
+        "MultimodalOutputEvaluator": MultimodalOutputEvaluator,
+        "MultimodalOverallQualityEvaluator": MultimodalOverallQualityEvaluator,
+        "Equals": Equals,
+        "Contains": Contains,
+        "StartsWith": StartsWith,
+        "StateEquals": StateEquals,
+        "StructuredOutputSimilarity": StructuredOutputSimilarity,
+        "ToolCalled": ToolCalled,
+        "SkillInvoked": SkillInvoked,
+        "TypedRubricEvaluator": TypedRubricEvaluator,
+        "Cascade": Cascade,
+    }
+
+
+class Experiment(Generic[InputT, OutputT, ReportT]):
     """
     An evaluation experiment containing test cases and evaluators.
 
@@ -105,6 +144,13 @@ class Experiment(Generic[InputT, OutputT]):
     Attributes:
         cases: A list of test cases in the experiment.
         evaluators: The list of evaluators to be used on the test cases.
+        report_cls: The class `run_evaluations` builds its report with. Defaults to
+            `EvaluationReport`. Pass it as a keyword argument to get a richer report type
+            back without casting, e.g. one that adds evaluator-specific aggregation
+            methods over `detailed_results`; `ReportT` is inferred from it. A subclass
+            can set the class attribute as its default instead, but must also bind
+            `ReportT` (`class Mine(Experiment[str, str, MyReport])`) for the two to
+            agree: nothing checks the type parameter against the attribute.
 
     Example:
         experiment = Experiment[str, str](
@@ -130,15 +176,28 @@ class Experiment(Generic[InputT, OutputT]):
         )
     """
 
+    # The declared type is `type[ReportT]` so subclasses that bind `ReportT` can override
+    # without `# type: ignore[override]`; mypy cannot see that the default matches the
+    # TypeVar's own default, hence the assignment ignore here.
+    report_cls: type[ReportT] = EvaluationReport  # type: ignore[assignment]
+
     def __init__(
         self,
         cases: list[Case[InputT, OutputT]] | None = None,
         evaluators: list[Evaluator[InputT, OutputT]] | None = None,
         diagnosis_config: DiagnosisConfig | None = None,
+        *,
+        report_cls: type[ReportT] | None = None,
     ):
         self._cases = cases or []
         self._evaluators = evaluators or [Evaluator()]
         self._tracer = get_tracer()
+        if report_cls is not None:
+            # The kwarg binds `ReportT` and the runtime class in one declaration, so
+            # `Experiment(..., report_cls=MyReport)` needs no subclass. Note it is not
+            # carried by `to_dict`/`from_dict`, which serialize cases and evaluators
+            # only; a subclass setting the class attribute survives reload via `cls`.
+            self.report_cls = report_cls
 
         self._config_id = os.environ.get("EVALUATION_RESULTS_LOG_GROUP", "default-strands-evals")
         self._diagnosis_config = diagnosis_config
@@ -378,7 +437,7 @@ class Experiment(Generic[InputT, OutputT]):
                 ) = await _evaluate_with_retry()
 
                 try:
-                    label = _get_label_from_score(evaluator, aggregate_score, evaluation_outputs)
+                    label = evaluator._get_label(aggregate_score, aggregate_pass, evaluation_outputs)
                 except Exception:
                     label = "UNKNOWN"
 
@@ -457,6 +516,35 @@ class Experiment(Generic[InputT, OutputT]):
                 "detailed_results": [],
             }
         except Exception as e:
+            # A judge whose prompt overflowed its context window, or that kept calling tools it doesn't
+            # have, never produced a verdict. Record a NOT_APPLICABLE row marked COULD_NOT_EVALUATE:
+            # is_applicable leaves it out of averages (its 0.0 is not a judgment of the agent), and
+            # test_pass=False keeps pass/fail gates failing, since nothing was judged. Every other
+            # error keeps its score-0 failure shape.
+            unjudged = None
+            if _raised_from(e, ContextWindowOverflowException):
+                unjudged = ("judge_context_window_exceeded", "judge context window exceeded")
+            elif _raised_from(e, JudgeToolCallError):
+                unjudged = ("judge_called_missing_tools", "judge kept calling tools it doesn't have")
+            if unjudged is not None:
+                cause, description = unjudged
+                reason = f"Could not evaluate: {description} ({str(e)})"
+                return {
+                    "evaluator_name": evaluator.get_name(),
+                    "evaluator_type": evaluator.get_type_name(),
+                    "test_pass": False,
+                    "score": 0,
+                    "reason": reason,
+                    "detailed_results": [
+                        EvaluationOutput(
+                            score=0.0,
+                            test_pass=False,
+                            reason=reason,
+                            label=NOT_APPLICABLE,
+                            metadata={COULD_NOT_EVALUATE: cause},
+                        )
+                    ],
+                }
             # Catch non-throttling errors and record as failure (error isolation)
             return {
                 "evaluator_name": evaluator.get_name(),
@@ -543,13 +631,14 @@ class Experiment(Generic[InputT, OutputT]):
                                 await asyncio.to_thread(evaluation_data_store.save, case.name, evaluation_context)
                         trace_id = format_trace_id(case_span.get_span_context().trace_id)
 
-                        # Evaluate with each evaluator
-                        evaluator_results = []
-                        for evaluator in self._evaluators:
-                            result = await self._run_evaluator(
-                                evaluator, evaluation_context, case_name, trace_id, case.session_id
+                        # Evaluate with each evaluator concurrently; _run_evaluator isolates errors
+                        # and gather keeps results in evaluator order
+                        evaluator_results = await asyncio.gather(
+                            *(
+                                self._run_evaluator(evaluator, evaluation_context, case_name, trace_id, case.session_id)
+                                for evaluator in self._evaluators
                             )
-                            evaluator_results.append(result)
+                        )
 
                         # Run diagnosis on failing cases if enabled
                         diagnosis = None
@@ -596,7 +685,7 @@ class Experiment(Generic[InputT, OutputT]):
         self,
         task: Callable[[Case[InputT, OutputT]], OutputT | dict[str, Any]],
         evaluation_data_store: EvaluationDataStore | None = None,
-    ) -> EvaluationReport:
+    ) -> ReportT:
         """
         Run the evaluations for all of the test cases with all evaluators.
 
@@ -622,7 +711,7 @@ class Experiment(Generic[InputT, OutputT]):
         task: Callable,
         max_workers: int = 10,
         evaluation_data_store: EvaluationDataStore | None = None,
-    ) -> EvaluationReport:
+    ) -> ReportT:
         """
         Run evaluations asynchronously using a queue for parallel processing.
 
@@ -655,10 +744,13 @@ class Experiment(Generic[InputT, OutputT]):
             asyncio.create_task(self._worker(queue, task, results, evaluation_data_store)) for _ in range(num_workers)
         ]
 
-        await queue.join()
-        for worker in workers:
-            worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
+        try:
+            await queue.join()
+        finally:
+            # also when this call is cancelled: a worker left running would finish its case on its own
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
 
         # Organize results by evaluator (keyed on instance name so two instances
         # of the same class with distinct `name=` kwargs do not collide).
@@ -691,13 +783,13 @@ class Experiment(Generic[InputT, OutputT]):
                 evaluator_data[eval_name]["diagnoses"].append(diagnosis)
                 evaluator_data[eval_name]["recommendations"].append(recommendation)
 
-        reports = []
+        reports: list[ReportT] = []
         for evaluator in self._evaluators:
             eval_name = evaluator.get_name()
             data = evaluator_data[eval_name]
             scores = data["scores"]
-            report = EvaluationReport(
-                overall_score=EvaluationReport.calculate_overall_score(
+            report = self.report_cls(
+                overall_score=self.report_cls.calculate_overall_score(
                     scores,
                     data["detailed_results"],
                 ),
@@ -715,7 +807,7 @@ class Experiment(Generic[InputT, OutputT]):
         # single-evaluator runs return as-is and multi-evaluator runs simply concatenate.
         if len(reports) == 1:
             return reports[0]
-        return EvaluationReport.flatten(reports)
+        return self.report_cls.flatten(reports)
 
     def to_dict(self) -> dict:
         """
@@ -791,60 +883,34 @@ class Experiment(Generic[InputT, OutputT]):
         """
         custom_evaluators = custom_evaluators or []
         cases: list[Case] = [Case.model_validate(case_data) for case_data in data["cases"]]
-        default_evaluators: dict[str, type[Evaluator]] = {
-            "Evaluator": Evaluator,
-            "OutputEvaluator": OutputEvaluator,
-            "TrajectoryEvaluator": TrajectoryEvaluator,
-            "InteractionsEvaluator": InteractionsEvaluator,
-            "CoherenceEvaluator": CoherenceEvaluator,
-            "ConcisenessEvaluator": ConcisenessEvaluator,
-            "CorrectnessEvaluator": CorrectnessEvaluator,
-            "FaithfulnessEvaluator": FaithfulnessEvaluator,
-            "GoalSuccessRateEvaluator": GoalSuccessRateEvaluator,
-            "HarmfulnessEvaluator": HarmfulnessEvaluator,
-            "HelpfulnessEvaluator": HelpfulnessEvaluator,
-            "InstructionFollowingEvaluator": InstructionFollowingEvaluator,
-            "RefusalEvaluator": RefusalEvaluator,
-            "ResponseRelevanceEvaluator": ResponseRelevanceEvaluator,
-            "SkillInstructionFollowingEvaluator": SkillInstructionFollowingEvaluator,
-            "SkillSelectionAccuracyEvaluator": SkillSelectionAccuracyEvaluator,
-            "StereotypingEvaluator": StereotypingEvaluator,
-            "ToolParameterAccuracyEvaluator": ToolParameterAccuracyEvaluator,
-            "ToolSelectionAccuracyEvaluator": ToolSelectionAccuracyEvaluator,
-            "MultimodalCorrectnessEvaluator": MultimodalCorrectnessEvaluator,
-            "MultimodalFaithfulnessEvaluator": MultimodalFaithfulnessEvaluator,
-            "MultimodalInstructionFollowingEvaluator": MultimodalInstructionFollowingEvaluator,
-            "MultimodalOutputEvaluator": MultimodalOutputEvaluator,
-            "MultimodalOverallQualityEvaluator": MultimodalOverallQualityEvaluator,
-            "Equals": Equals,
-            "Contains": Contains,
-            "StartsWith": StartsWith,
-            "StateEquals": StateEquals,
-            "ToolCalled": ToolCalled,
-            "SkillInvoked": SkillInvoked,
-        }
+        default_evaluators = _builtin_evaluator_types()
         all_evaluators: dict[str, type[Evaluator]] = {
             **default_evaluators,
             **{v.get_type_name(): v for v in custom_evaluators},
         }
 
-        evaluators = []
-        for evaluator_dict in data["evaluators"]:
+        def build(evaluator_dict: dict) -> Evaluator:
             evaluator_type = evaluator_dict["evaluator_type"]
-            evaluator_args = {k: v for k, v in evaluator_dict.items() if k != "evaluator_type"}
-
-            if "model_id" in evaluator_args:
-                evaluator_args["model"] = evaluator_args.pop("model_id")
-
-            if evaluator_type in all_evaluators:
-                evaluator = all_evaluators[evaluator_type](**evaluator_args)
-                evaluators.append(evaluator)
-            else:
+            if evaluator_type not in all_evaluators:
                 raise Exception(
                     f"Cannot find {evaluator_type}. Make sure the evaluator type is spelled correctly and "
                     f"all relevant custom evaluators are passed in."
                 )
+            evaluator_class = all_evaluators[evaluator_type]
+            # Only the arguments the class declares as evaluators, such as a `Cascade`'s `fast` and
+            # `fallback`, are rebuilt; every other argument is passed through unchanged.
+            evaluator_args: dict[str, Any] = {
+                k: build(v) if k in evaluator_class._evaluator_args else v
+                for k, v in evaluator_dict.items()
+                if k != "evaluator_type"
+            }
 
+            if "model_id" in evaluator_args:
+                evaluator_args["model"] = evaluator_args.pop("model_id")
+
+            return evaluator_class(**evaluator_args)
+
+        evaluators = [build(evaluator_dict) for evaluator_dict in data["evaluators"]]
         return cls(cases=cases, evaluators=evaluators)
 
     @classmethod
