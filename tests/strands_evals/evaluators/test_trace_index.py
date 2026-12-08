@@ -497,25 +497,40 @@ def test_judged_span_keeps_earlier_completed_spans_visible(session):
     assert "get_customer" not in overview
 
 
-def test_judged_span_keeps_other_traces_whole(session):
-    """Cross-trace spans stay visible in full, mirroring ToolLevelInput.session_history."""
-    other_trace = Trace(
+def _other_trace(trace_id: str, seconds: int, name: str) -> Trace:
+    return Trace(
         spans=[
             ToolExecutionSpan(
-                span_info=_span_info(30),
-                tool_call=ToolCall(name="late_other_trace_tool", arguments={}),
-                tool_result=ToolResult(content="later, in another trace"),
+                span_info=_span_info(seconds),
+                tool_call=ToolCall(name=name, arguments={}),
+                tool_result=ToolResult(content=f"result of {name}"),
             )
         ],
-        trace_id="t2",
+        trace_id=trace_id,
         session_id="s1",
     )
-    two_trace_session = Session(traces=[session.traces[0], other_trace], session_id="s1")
+
+
+def test_judged_span_keeps_earlier_traces_whole(session):
+    """Earlier turns stay visible in full, mirroring ToolLevelInput.session_history."""
+    two_trace_session = Session(
+        traces=[_other_trace("t0", 30, "earlier_turn_tool"), session.traces[0]], session_id="s1"
+    )
+    judged = two_trace_session.traces[1].spans[1]
+
+    overview = TraceIndex(two_trace_session, judged_span=judged).overview()
+    assert "earlier_turn_tool" in overview
+    assert "get_customer" not in overview  # same-trace later span still filtered
+
+
+def test_judged_span_hides_later_traces(session):
+    """A later turn is hindsight: the inline history for an earlier call never contains it."""
+    two_trace_session = Session(traces=[session.traces[0], _other_trace("t2", 30, "later_turn_tool")], session_id="s1")
     judged = two_trace_session.traces[0].spans[1]
 
     overview = TraceIndex(two_trace_session, judged_span=judged).overview()
-    assert "late_other_trace_tool" in overview
-    assert "get_customer" not in overview  # same-trace later span still filtered
+    assert "later_turn_tool" not in overview
+    assert "get_customer" not in overview
 
 
 def test_judged_span_copy_matches_by_span_id(session):

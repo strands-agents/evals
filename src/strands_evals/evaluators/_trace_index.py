@@ -60,12 +60,13 @@ def _flatten_spans(session: Session) -> list[SpanUnion]:
 def _scope_to_before(session: Session, spans: list[SpanUnion], judged_span: SpanUnion) -> list[SpanUnion]:
     """The subset of `spans` visible to the judge of `judged_span`.
 
-    Mirrors the scoping documented on `ToolLevelInput.session_history`: within the
-    judged span's own trace, keep only spans that completed before the judged span
-    started (`end_time <= start_time`), never the judged span itself; keep other
-    traces whole. When the judged span is not found in any trace (for example a
-    hand-built input), apply the time filter to every span instead, so an unmatched
-    span can only hide history, never leak the future.
+    Mirrors how the extractor builds `ToolLevelInput.session_history`: traces that come
+    before the judged span's trace are kept whole, later traces are dropped, and within
+    the judged span's own trace only spans that completed before it started
+    (`end_time <= start_time`) are kept, never the judged span itself. When the judged
+    span is not found in any trace (for example a hand-built input), every span is
+    time-filtered instead, so an unmatched span can only hide history, never leak the
+    future.
     """
 
     def is_judged(span: SpanUnion) -> bool:
@@ -76,18 +77,20 @@ def _scope_to_before(session: Session, spans: list[SpanUnion], judged_span: Span
         span_id = judged_span.span_info.span_id
         return span_id is not None and span.span_info.span_id == span_id
 
-    own_trace_span_ids: set[int] | None = None
-    for trace in session.traces:
-        if any(is_judged(s) for s in trace.spans):
-            own_trace_span_ids = {id(s) for s in trace.spans}
-            break
+    own_trace = next((i for i, trace in enumerate(session.traces) if any(is_judged(s) for s in trace.spans)), None)
+    earlier_span_ids = (
+        {id(s) for trace in session.traces[:own_trace] for s in trace.spans} if own_trace is not None else set()
+    )
+    own_span_ids = {id(s) for s in session.traces[own_trace].spans} if own_trace is not None else None
     cutoff = _to_aware_utc(judged_span.span_info.start_time)
 
     def visible(span: SpanUnion) -> bool:
         if is_judged(span):
             return False
-        if own_trace_span_ids is not None and id(span) not in own_trace_span_ids:
+        if id(span) in earlier_span_ids:
             return True
+        if own_span_ids is not None and id(span) not in own_span_ids:
+            return False  # a later trace: the agent had not reached it when the judged call ran
         return _to_aware_utc(span.span_info.end_time) <= cutoff
 
     return [span for span in spans if visible(span)]
@@ -228,11 +231,12 @@ class TraceIndex:
             seen when this span started, mirroring how `ToolLevelInput.session_history`
             scopes the inline history: within the judged span's own trace, only spans
             that completed before it started are indexed (the judged span itself
-            excluded); spans from other traces are indexed whole. Per-decision judges
-            set this so disclosure doesn't hand them hindsight (later spans, the final
-            outcome) that the inline judge never had. When the span is not found in
-            any trace, every span is time-filtered against it, erring on the side of
-            showing less.
+            excluded). Per-decision judges
+            set this so disclosure doesn't hand them hindsight (later spans, later
+            turns, the final outcome) that the inline judge never had. Earlier traces
+            are indexed whole and later traces not at all, matching the inline
+            history. When the span is not found in any trace, every span is
+            time-filtered against it, erring on the side of showing less.
     """
 
     def __init__(
