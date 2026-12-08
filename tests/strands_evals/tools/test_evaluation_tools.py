@@ -1,3 +1,5 @@
+import pytest
+
 from strands_evals.tools.evaluation_tools import (
     any_order_match_scorer,
     exact_match_scorer,
@@ -115,3 +117,36 @@ def test_any_order_match_scorer_empty_expected():
     actual = ["step1", "step2", "step3"]
     expected = []
     assert any_order_match_scorer(actual, expected) == 1
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected_score"),
+    [
+        (["search", "search", "read"], 1.0),
+        (["read", "search", "search"], 1.0),
+        (["search", "read"], 2 / 3),
+        (["read", "extra", "search", "search", "search"], 1.0),
+        (["read", "read", "read", "search"], 2 / 3),
+        (["search"], 1 / 3),
+    ],
+)
+def test_any_order_match_scorer_repeated_actions(actual: list[str], expected_score: float) -> None:
+    """Each expected occurrence requires a distinct actual occurrence."""
+    expected = ["search", "search", "read"]
+    assert any_order_match_scorer(actual, expected) == expected_score
+
+
+def test_any_order_match_scorer_non_string_actions() -> None:
+    """Hashable non-string actions retain occurrence-based matching."""
+    assert any_order_match_scorer([2, 1, 1], [1, 1, 2]) == 1.0
+
+
+@pytest.mark.parametrize("action", [{"name": "search"}, ["search"]])
+def test_any_order_match_scorer_unhashable_actions(action: object) -> None:
+    """Unhashable actions remain unsupported."""
+    with pytest.raises(TypeError, match="unhashable type"):
+        any_order_match_scorer([action], [action])
+
+
+def test_any_order_match_scorer_both_empty() -> None:
+    assert any_order_match_scorer([], []) == 1.0
