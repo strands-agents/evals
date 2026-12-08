@@ -17,6 +17,7 @@ from tenacity import (
 )
 from typing_extensions import Any, Generic
 
+from ._file_io import write_json_atomically
 from .case import Case
 from .detectors.diagnosis import diagnose_session
 from .evaluation_data_store import EvaluationDataStore
@@ -841,33 +842,15 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
             TypeError: If the experiment contains objects that are not JSON-serializable,
                 such as a custom class instance in case data or metadata.
         """
-        file_path = Path(path)
-
-        if file_path.suffix:
-            if file_path.suffix != ".json":
-                raise ValueError(
-                    f"Only .json format is supported. Got path with extension: {path}. "
-                    f"Please use a .json extension or provide a path without an extension."
-                )
-        else:
-            file_path = file_path.with_suffix(".json")
-
-        # Serialize before touching the file. If the data cannot become valid JSON,
-        # the error is raised here and any existing file stays intact.
+        # Serialize before touching the file, then replace via a temporary file so
+        # neither serialization nor write-time failures corrupt an existing file.
         experiment_dict = self.to_dict()
-        try:
-            data = json.dumps(experiment_dict, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        except ValueError as e:
-            # UnicodeEncodeError is a subclass of ValueError, so this also catches
-            # unpaired surrogates. The original error stays attached as __cause__.
-            raise ValueError(
-                f"Cannot write experiment to {file_path}: it contains values that are not "
-                f"allowed in valid JSON, such as NaN or Infinity floats, or strings with "
-                f"unpaired surrogates. Check the case inputs, outputs, metadata, and evaluator fields."
-            ) from e
-
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_bytes(data)
+        write_json_atomically(
+            path,
+            experiment_dict,
+            item_label="experiment",
+            error_hint="Check the case inputs, outputs, metadata, and evaluator fields.",
+        )
 
     @classmethod
     def from_dict(cls, data: dict, custom_evaluators: list[type[Evaluator]] | None = None):

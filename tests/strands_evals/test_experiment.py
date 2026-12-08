@@ -1,7 +1,11 @@
 import asyncio
 import inspect
+import os
 import random
+import shutil
+import stat
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,6 +16,7 @@ from strands.types.exceptions import ContextWindowOverflowException, EventLoopEx
 
 from strands_evals import Case, DiagnosisConfig, EvaluationReport, Experiment
 from strands_evals import evaluators as builtin_evaluators
+from strands_evals._file_io import write_bytes_atomically
 from strands_evals.evaluators import (
     Contains,
     Equals,
@@ -875,6 +880,71 @@ def test_experiment_to_file_round_trips_after_skipping_unwritable_tools(tmp_path
     loaded = Experiment.from_file(str(file_path))
 
     assert loaded.evaluators[0].tools == ["my_pkg.calculator"]
+
+
+def test_experiment_to_file_preserves_existing_file_on_write_and_replace_errors(tmp_path, monkeypatch):
+    """Partial write failures and os.replace errors leave the existing file intact and delete temp files."""
+    file_path = tmp_path / "experiment.json"
+    Experiment(cases=[Case(name="orig", input="hello")]).to_file(str(file_path))
+    original = file_path.read_bytes()
+
+    real_open = Path.open
+
+    class _FailWriter:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def write(self, data):
+            self._inner.write(data[:10])
+            raise OSError("partial write error")
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            Path,
+            "open",
+            lambda self, mode="r", *a, **kw: (
+                _FailWriter(real_open(self, mode, *a, **kw))
+                if mode == "xb" and self.name.startswith(f".{file_path.name}.")
+                else real_open(self, mode, *a, **kw)
+            ),
+        )
+        with pytest.raises(OSError, match="partial write error"):
+            Experiment(cases=[Case(name="new", input="world")]).to_file(str(file_path))
+        assert file_path.read_bytes() == original and [p.name for p in tmp_path.iterdir()] == ["experiment.json"]
+
+    monkeypatch.setattr(os, "replace", MagicMock(side_effect=OSError("replace error")))
+    with pytest.raises(OSError, match="replace error"):
+        Experiment(cases=[Case(name="new", input="world")]).to_file(str(file_path))
+    assert file_path.read_bytes() == original and [p.name for p in tmp_path.iterdir()] == ["experiment.json"]
+
+
+@pytest.mark.parametrize("follow_symlinks", [True, False])
+def test_write_bytes_atomically_symlinks_and_permissions(tmp_path, monkeypatch, follow_symlinks):
+    """Atomic writer preserves POSIX permissions, follows symlinks when requested, and copies mode bits."""
+    if os.name != "nt":
+        fp = tmp_path / "perm.json"
+        Experiment(cases=[Case(name="v1", input="a")]).to_file(str(fp))
+        fp.chmod(0o640)
+        Experiment(cases=[Case(name="v2", input="b")]).to_file(str(fp))
+        assert stat.S_IMODE(fp.stat().st_mode) == 0o640 and Experiment.from_file(str(fp)).cases[0].input == "b"
+
+    link, real = tmp_path / "latest.json", tmp_path / "real.json"
+    real.write_bytes(b"old")
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == link)
+    monkeypatch.setattr(Path, "resolve", lambda self: real if self == link else self)
+    copied, real_copymode = [], shutil.copymode
+    monkeypatch.setattr(shutil, "copymode", lambda s, d: (copied.append((s, d)), real_copymode(s, d))[1])
+
+    write_bytes_atomically(link, b"new", follow_symlinks=follow_symlinks)
+    assert (real if follow_symlinks else link).read_bytes() == b"new"
+    assert (len(copied) == 1 and copied[0][0] == real) if follow_symlinks else copied == []
 
 
 @pytest.mark.asyncio

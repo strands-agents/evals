@@ -5,6 +5,7 @@ from pathlib import Path
 from pydantic import BaseModel
 from typing_extensions import Self, TypeVar
 
+from .._file_io import write_json_atomically
 from ..display.display_console import CollapsibleTableReportDisplay
 from ..types.evaluation import EvaluationOutput, all_could_not_evaluate
 
@@ -327,33 +328,15 @@ class EvaluationReport(BaseModel):
             TypeError: If the report contains objects that are not JSON-serializable,
                 such as a custom class instance in a case record.
         """
-        file_path = Path(path)
-
-        if file_path.suffix:
-            if file_path.suffix != ".json":
-                raise ValueError(
-                    f"Only .json format is supported. Got path with extension: {path}. "
-                    f"Please use a .json extension or provide a path without an extension."
-                )
-        else:
-            file_path = file_path.with_suffix(".json")
-
-        # Serialize before touching the file. If the data cannot become valid JSON,
-        # the error is raised here and any existing file stays intact.
+        # Serialize before touching the file, then replace via a temporary file so
+        # neither serialization nor write-time failures corrupt an existing file.
         report_dict = self.to_dict()
-        try:
-            data = json.dumps(report_dict, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        except ValueError as e:
-            # UnicodeEncodeError is a subclass of ValueError, so this also catches
-            # unpaired surrogates. The original error stays attached as __cause__.
-            raise ValueError(
-                f"Cannot write report to {file_path}: it contains values that are not "
-                f"allowed in valid JSON, such as NaN or Infinity floats, or strings with "
-                f"unpaired surrogates. Check the scores and case records."
-            ) from e
-
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_bytes(data)
+        write_json_atomically(
+            path,
+            report_dict,
+            item_label="report",
+            error_hint="Check the scores and case records.",
+        )
 
     @classmethod
     def from_file(cls, path: str) -> Self:
