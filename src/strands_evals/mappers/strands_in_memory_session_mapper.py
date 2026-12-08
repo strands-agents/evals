@@ -24,7 +24,7 @@ from ..types.trace import (
     UserMessage,
 )
 from .session_mapper import SessionMapper
-from .utils import bridge_parent_gaps, join_tool_result_content
+from .utils import bridge_parent_gaps, iter_assistant_content_blocks, join_tool_result_content
 
 
 def _response_to_text(response: Any) -> str:
@@ -235,11 +235,9 @@ class StrandsInMemorySessionMapper(SessionMapper):
     def _process_user_message(self, content_list: list[dict[str, Any]]) -> list[TextContent | ToolResultContent]:
         return [TextContent(text=item["text"]) for item in content_list if "text" in item]
 
-    def _process_assistant_content(self, content_list: list[dict[str, Any]]) -> list[TextContent | ToolCallContent]:
+    def _process_assistant_content(self, content_list: object) -> list[TextContent | ToolCallContent]:
         result: list[TextContent | ToolCallContent] = []
-        for item in content_list:
-            if item.get("type") == "reasoning":
-                continue
+        for item in iter_assistant_content_blocks(content_list):
             if "text" in item:
                 result.append(TextContent(text=item["text"]))
             elif "toolUse" in item:

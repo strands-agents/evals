@@ -6,7 +6,13 @@ from opentelemetry.trace import SpanContext, SpanKind, TraceFlags
 
 from strands_evals.extractors import parse_available_skills
 from strands_evals.mappers import GenAIConventionVersion, StrandsInMemorySessionMapper
-from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
+from strands_evals.types.trace import (
+    AgentInvocationSpan,
+    InferenceSpan,
+    TextContent,
+    ToolCallContent,
+    ToolExecutionSpan,
+)
 
 
 @pytest.fixture
@@ -61,6 +67,7 @@ def test_inference_span(provider):
 )
 def test_inference_excludes_reasoning_from_assistant_text(provider, event_name, attribute) -> None:
     blocks = [
+        "metadata",
         {"reasoningContent": {"reasoningText": {"text": "legacy reasoning", "signature": "sig"}}},
         {"type": "reasoning", "text": "typed reasoning"},
         {"text": "391"},
@@ -78,9 +85,10 @@ def test_inference_excludes_reasoning_from_assistant_text(provider, event_name, 
     inference = StrandsInMemorySessionMapper().map_to_session([span], "sid").traces[0].spans[0]
 
     assert isinstance(inference, InferenceSpan)
-    text, tool_call = inference.messages[0].content
-    assert text.text == "391"
-    assert tool_call.tool_call_id == "call-1"
+    assert inference.messages[0].content == [
+        TextContent(text="391"),
+        ToolCallContent(name="calculator", arguments={"expression": "17*23"}, tool_call_id="call-1"),
+    ]
 
 
 def test_agent_span(provider):
