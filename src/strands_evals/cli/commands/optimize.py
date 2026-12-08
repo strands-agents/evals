@@ -272,8 +272,12 @@ def _resume(args: argparse.Namespace) -> int:
             if args.max_rollouts is not None or args.max_iterations is not None:
                 given = _given(args, "max_rollouts", "max_iterations")
                 budget = Budget(**{**saved["budget"], **given})
+            block_order = [block["name"] for block in saved["search"]["blocks"]]
             optimizer = Optimizer.resume(
-                run_dir, **_optimize.agent_arguments(inputs), budget=budget, max_workers=args.max_workers
+                run_dir,
+                **_optimize.agent_arguments(inputs, block_order=block_order),
+                budget=budget,
+                max_workers=args.max_workers,
             )
         except (TypeError, ValueError) as error:
             emit_error(str(error), debug=debug, exc=error)

@@ -12,7 +12,18 @@ import pytest
 from strands_evals import Case, Experiment
 from strands_evals.cli import _harness, _optimize
 from strands_evals.cli.main import _build_parser, main
-from strands_evals.optimization import Float, JsonChoice, OptimizationResult, Optimizer, Patch, Proposer, Space
+from strands_evals.optimization import (
+    Block,
+    Float,
+    JsonChoice,
+    OptimizationResult,
+    Optimizer,
+    Patch,
+    Proposer,
+    Search,
+    Space,
+)
+from strands_evals.optimization.search import blocks
 from tests.strands_evals.cli.fixtures import optimize_agents
 from tests.strands_evals.cli.fixtures.optimize_agents import EXACT, Correct
 
@@ -1068,6 +1079,51 @@ def test_resume_takes_new_reflection_limits_and_keeps_them(experiment_path, tmp_
     assert calls == [{"max_tokens": 16000, "model_attempts": 3}]
     saved = json.loads((killed / "cli.json").read_text())
     assert saved["reflection_max_tokens"] == 16000 and saved["reflection_model_attempts"] == 3
+
+
+class _Reflection(AddInstruction):
+    """`AddInstruction` under `Reflection`'s name, so a run records the default search with no model to call."""
+
+    def __init__(self, **kwargs):
+        super().__init__()
+
+
+_Reflection.__name__ = "Reflection"
+
+
+def test_resume_with_a_reflection_limit_keeps_the_default_search(experiment_path, tmp_path, monkeypatch, capsys):
+    """A run started without a `--reflection-*` flag, its choice declared before its text, resumes with one: the
+    flag's search is the default one, blocks in its order, so it isn't refused as a changed search."""
+    monkeypatch.setattr(blocks, "Reflection", _Reflection)
+    monkeypatch.setattr(_optimize, "Reflection", _Reflection)
+    args = _run_args(experiment_path, tmp_path)
+    args[args.index(f"{AGENTS}:manager_agent")] = f"{AGENTS}:prompt_manager_agent"
+    assert main(args) == 0, capsys.readouterr().err
+    killed = _killed_copy(_only_run(tmp_path), tmp_path)
+    recorded = json.loads((killed / "run.json").read_text())["search"]
+    assert [block["name"] for block in recorded["blocks"]] == ["structure", "numbers", "text"]
+    capsys.readouterr()
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "12"]) == 0, (
+        capsys.readouterr().err
+    )
+    assert json.loads((killed / "cli.json").read_text())["reflection_model_attempts"] == 12
+
+
+def test_build_search_puts_the_blocks_in_a_resumed_runs_order():
+    """Without `block_order`, the default search's blocks and schedule with `Reflection` on the text keys; with a
+    run's recorded order, that order, so a run an earlier release started with `--reflection-model` (text first)
+    still resumes."""
+    space = optimize_agents.prompt_manager_agent.space
+    inputs = _optimize.Inputs(experiment_file="x", agent="m:a", reflection_model_attempts=3)
+
+    def shape(search):
+        resolved, schedule = search.resolve(space)
+        return [(block.name, type(block.proposer).__name__, keys) for block, keys in resolved], schedule.config()
+
+    assert shape(_optimize.build_search(space, inputs)) == shape(Search())
+    earlier = shape(Search([Block(_optimize.Reflection(), "system_prompt")]))
+    assert [name for name, _, _ in earlier[0]] == ["text", "structure", "numbers"]
+    assert shape(_optimize.build_search(space, inputs, ["text", "structure", "numbers"])) == earlier
 
 
 def test_ctrl_c_before_the_run_starts(experiment_path, tmp_path, monkeypatch, capsys):

@@ -20,7 +20,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -370,8 +370,14 @@ def _flag(field: str) -> str:
     return "--" + field.replace("_", "-")
 
 
-def build_search(space: Space, inputs: Inputs) -> Search | None:
-    """`--search`'s `Search`; else, with a `--reflection-*` flag, a `Reflection` built from them on the text keys."""
+def build_search(space: Space, inputs: Inputs, block_order: Sequence[str] | None = None) -> Search | None:
+    """`--search`'s `Search`; else, with a `--reflection-*` flag, the default search with a `Reflection` built from
+    them as the text block's proposer.
+
+    The blocks are the default search's, in its order, so a run started without the flags and resumed with one
+    records the same search. `block_order` (the block names `run.json` recorded) puts them in a resumed run's order
+    instead: a run an earlier release started with `--reflection-model` has its text block first.
+    """
     conflict = search_conflict(inputs)
     if conflict is not None:
         raise ValueError(conflict)
@@ -380,17 +386,26 @@ def build_search(space: Space, inputs: Inputs) -> Search | None:
     given = reflection_given(inputs)
     if not given:
         return None
-    names = list(dict.fromkeys(info.name for info in space.params() if info.kind == "text"))
-    if not names:
+    resolved, _ = Search().resolve(space)
+    is_text = [all(space.param(key).kind == "text" for key in keys) for _, keys in resolved]
+    if not any(is_text):
         raise ValueError(f"{_flag(given[0])} is set, but nothing tuned is text")
-    return Search([Block(Reflection(**{REFLECTION_FLAGS[field]: getattr(inputs, field) for field in given}), *names)])
+    reflection = Reflection(**{REFLECTION_FLAGS[field]: getattr(inputs, field) for field in given})
+    blocks = [
+        Block(reflection if text else block.proposer, *keys, name=block.name)
+        for (block, keys), text in zip(resolved, is_text, strict=True)
+    ]
+    if block_order is not None and sorted(block_order) == sorted(block.name or "" for block in blocks):
+        blocks.sort(key=lambda block: list(block_order).index(block.name or ""))
+    return Search(blocks)
 
 
-def agent_arguments(inputs: Inputs) -> dict[str, Any]:
+def agent_arguments(inputs: Inputs, *, block_order: Sequence[str] | None = None) -> dict[str, Any]:
     """Build the `Optimizer` / `Optimizer.resume` arguments that `cli.json` records, shared by `run` and `resume`.
 
     Args:
         inputs: The run's inputs, from the flags (`run`) or `cli.json` (`resume`).
+        block_order: On `resume`, the block names `run.json` recorded, for `build_search`.
 
     Returns:
         Keyword arguments for `Optimizer` and `Optimizer.resume`: always `experiment`, `objective`, `constraints`,
@@ -426,13 +441,18 @@ def agent_arguments(inputs: Inputs) -> dict[str, Any]:
             **common,
             "build_task": _harness.build_task(config, tuned, rollout),
             "space": markers,
-            "search": build_search(Space(markers), inputs),
+            "search": build_search(Space(markers), inputs, block_order),
         }
     if inputs.build_task is not None:
         assert inputs.space is not None
         build = load_hook(inputs.build_task, "--build-task", None, "a function build_task(ctx) returning a task")
         space = load_hook(inputs.space, "--space", Mapping, "a mapping of declared names to markers")
-        return {**common, "build_task": build, "space": space, "search": build_search(Space(space), inputs)}
+        return {
+            **common,
+            "build_task": build,
+            "space": space,
+            "search": build_search(Space(space), inputs, block_order),
+        }
     assert inputs.agent is not None
     if is_agent_file(inputs.agent):
         from . import _agent_file  # needs strands-harness, in the `optimization` extra
@@ -446,7 +466,7 @@ def agent_arguments(inputs: Inputs) -> dict[str, Any]:
         "factory": factory,
         "rollout_fn": rollout,
         "environment": load_hook(environment, "--environment", None, "an environment(case)") if environment else None,
-        "search": build_search(factory.space, inputs),
+        "search": build_search(factory.space, inputs, block_order),
     }
 
 
