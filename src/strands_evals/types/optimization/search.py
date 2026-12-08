@@ -130,8 +130,7 @@ class Observation(BaseModel):
             refit, that candidate's then. None if never measured.
         term_values: Each objective term's raw value (not oriented, unlike `Assessment.terms`: the resolved
             estimate, else the adjusted mean the ranking used, `Assessment.adjusted_means`, metric by metric), in
-            objective order,
-            taken with `objective`; what `TPE` is told under `Pareto`. None when `objective` is None.
+            objective order, taken with `objective`; what `TPE` is told under `Pareto`. None when `objective` is None.
         reason: One sentence from train data, e.g. "tokens <= 4000: mean 4210 violates by 210".
         violations: Per constraint, <= 0 when met, infinite when never measured (null in the event log), taken
             with `objective`; None when `objective` is None.

@@ -41,7 +41,9 @@ const strandsResult = r => [
     ? ('json' in c ? c.json : typeof c.text === 'string' ? c.text : c) : c)).join('\n'),
   r.status && r.status !== 'success' ? r.status : null,
 ];
-const recordedResult = r => [typeof r.error === 'string' ? r.error : blockText(r.content), r.error ? 'error' : null];
+/* A recorded result's text, else its `error` (a recorder may keep the message there); the Strands mapper's
+   `error` is the word "error" beside the text, so the text comes first. */
+const recordedResult = r => [blockText(r.content || r.error || ''), r.error ? 'error' : null];
 
 function contentBlock(b) {
   if (b == null || typeof b !== 'object') return `<div class="say">${clip(b)}</div>`;
