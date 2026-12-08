@@ -547,12 +547,11 @@ class Optimizer:
         Raises:
             RuntimeError: The baseline isn't eligible after its re-run passes (some train case has no
                 counted run), no train trial of it completed (every one an `agent_failure`), or a goal
-                metric has no value on any train case. A `stop` event with
-                reason `"setup"` is written first, and the message names the unmeasured cases or the
-                metric, the trial status counts, and the first error. Also: this optimizer has already started a
-                run (an Optimizer runs once; continue its run with `Optimizer.resume` and a new `Search`); or,
-                before writing to a resumed run, another process or Optimizer is writing it, or wrote to it after
-                `resume` read it.
+                metric has no value on any train case. A `stop` event with reason `"setup"` is written first, and the
+                message names the unmeasured cases or the metric, the trial status counts, and the first error. Also:
+                this optimizer has already started a run (an Optimizer runs once; continue its run with
+                `Optimizer.resume` and a new `Search`); or, before writing to a resumed run, another process or
+                Optimizer is writing it, or wrote to it after `resume` read it.
             ProposerError: A proposer raised. The search stops before the end phase, with the
                 `proposer_error` event and no `stop` event, so `Optimizer.resume` continues it as it would a
                 killed run.
@@ -2085,9 +2084,9 @@ class Optimizer:
 
         Every trial is saved as it finishes (`TrialRunner` writes the `trial` events); the caller guarantees the
         first pass fits (an explicit `can_afford`, the step's `n` cut, or the end phase's reserves), and
-        `allowance` caps the re-run passes. Candidates
-        scored at once write their `score` events afterwards, in proposal order. `sets_scales` (the baseline
-        on train only): its records first set the scales a `Pareto` leaves to the baseline.
+        `allowance` caps the re-run passes. Candidates scored at once write their `score` events afterwards, in proposal
+        order. `sets_scales` (the baseline on train only): its records first set the scales a `Pareto` leaves to the
+        baseline.
         """
         assert self._run is not None
         case_names = list(getattr(self._case_split, split))
@@ -2244,11 +2243,10 @@ class Optimizer:
         model are compared with `run.json` (`ValueError` naming the field). The names of the factory (or
         `build_task`) and `rollout_fn` are compared too, with a warning when one changed (a module run as
         `__main__` matches any module name); their code, `environment`, and the evaluators can't be compared and
-        are the caller's to keep. Everything else
-        is read from `run.json`, never passed again: the split (with the seed it used), the final pick
-        (`FinalPick.from_config`), `runs_per_candidate`, `agent_failure_score`, `feasibility_threshold`, seed,
-        `proposals_per_iteration`, and `rerun_passes`. Only `budget`, `max_workers`, and `on_iteration` may differ
-        (`None` keeps the saved value).
+        are the caller's to keep. Everything else is read from `run.json`, never passed again: the split (with the seed
+        it used), the final pick (`FinalPick.from_config`), `runs_per_candidate`, `agent_failure_score`,
+        `feasibility_threshold`, seed, `proposals_per_iteration`, and `rerun_passes`. Only `budget`, `max_workers`, and
+        `on_iteration` may differ (`None` keeps the saved value).
 
         Resume continues a run that was killed, or whose search a proposer stopped by raising (it stops as a
         killed run does, before the end phase); it never extends a finished one. Every `stop` event runs the

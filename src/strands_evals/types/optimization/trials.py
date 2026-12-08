@@ -158,15 +158,13 @@ class TrialRecord(BaseModel):
     (both are empty when it didn't), unless `Experiment` failed on the case after the task returned: then
     both are empty and `error_type` and `error` name the exception it caught. When that happens in a
     re-judge, `evaluations` keeps the earlier scores and the evaluators judged again are in neither.
-    `details` has the same
-    keys as `evaluations`: each evaluator's own outputs (one per tool call or turn for tool- and
-    turn-level evaluators), so reports rebuilt from the records match what `Experiment` returned and
-    Reflection sees per-row reasons. Status, metrics, and usage read the last attempt;
-    `previous_attempts` is for reporting and the budget only, and
-    `attempts == len(previous_attempts) + 1`. `output` is saved as returned when JSON-serializable,
-    else as `str(output)`. A list `trajectory`, `interactions`, and each `environment_state` entry's
-    `state` keep their shape; any part that isn't JSON is converted as pydantic saves it, and only what
-    pydantic can't encode becomes `str()`.
+    `details` has the same keys as `evaluations`: each evaluator's own outputs (one per tool call or turn for tool- and
+    turn-level evaluators), so reports rebuilt from the records match what `Experiment` returned and Reflection sees
+    per-row reasons. Status, metrics, and usage read the last attempt; `previous_attempts` is for reporting and the
+    budget only, and `attempts == len(previous_attempts) + 1`. `output` is saved as returned when JSON-serializable,
+    else as `str(output)`. A list `trajectory`, `interactions`, and each `environment_state` entry's `state` keep their
+    shape; any part that isn't JSON is converted as pydantic saves it, and only what pydantic can't encode becomes
+    `str()`.
 
     `rollouts` is what the last attempt cost the budget: 1 when the agent ran (a first pass or a re-run
     pass), 0 for a judge-only re-run on the saved output and for an attempt `Experiment` retried on
@@ -178,14 +176,14 @@ class TrialRecord(BaseModel):
     `evaluator_errors` (every evaluator failed is `evaluator_invalid`); `infrastructure_invalid` is the
     agent side only. `judge_usage` is keyed by evaluator name, like `evaluations`: each judge's spend
     for the score in `evaluations` (a failed evaluator's spend is under its name too, as is every evaluator's
-    when `Experiment` failed on the case), including scores
-    kept from a record a judge-only re-run replaced; the trial's judge spend is the sum.
+    when `Experiment` failed on the case), including scores kept from a record a judge-only re-run replaced; the trial's
+    judge spend is the sum.
 
     `benchmark_usage` is what the last attempt's other agents spent: its model calls outside the agents the
     factory built and their sub-agents (a simulated user, an agent the environment built). It is never a
     metric, and it is zero when the agents can't be told apart (the `build_task` path, a factory that returned
-    something else). When it is told apart, each span of a `Session`
-    trajectory says in its `metadata` whether it is the candidate's (`CANDIDATE_SPAN_KEY`).
+    something else). When it is told apart, each span of a `Session` trajectory says in its `metadata` whether it is the
+    candidate's (`CANDIDATE_SPAN_KEY`).
     """
 
     model_config = ConfigDict(frozen=True)

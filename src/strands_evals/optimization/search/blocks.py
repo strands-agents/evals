@@ -216,19 +216,17 @@ class Nested(Schedule):
     the opener's values) whose parents are the round's own eligible candidates.
     A round holds `1 + inner_iterations * ctx.proposals_per_iteration` candidates: its opener uses 1, an
     inner `Nested`'s opener 1 when it proposed something other than a repeat (a repeat of a measured
-    candidate costs only its own round), and
-    a step that saved a candidate the `n_candidates` it was given (`IterationRecord.n_candidates`). A step's
-    `n_candidates` is cut to the room left in every round around it, so the last one can be narrower, and
-    the round ends when the room is used up; an inner step that saved nothing uses none, while an opener
-    that saved nothing (every draw invalid) still uses its 1. An opener repeating a
-    measured candidate opens the round on it at no cost. At the round's end the outer proposer observes the
-    round's best candidate (`Observation.source_id` when it isn't the opener; the round's candidates in
-    `round_candidate_ids` either way); an opener that isn't eligible is observed as None with outcome
-    `ineligible`, and the round's inner steps are skipped, as they are when the opener saved nothing (every
-    draw invalid). A round also ends when the inner schedule returns None. Rounds stop after
-    `ctx.redraws + 1` in a row measure nothing new (an opener that saved nothing counts as one); then
-    `next()` returns None. When `outer` is not among `ctx.blocks` (an enclosing round narrowed it out), the
-    inner schedule runs alone. Nested inner schedules add one entry to `Step.round` per level.
+    candidate costs only its own round), and a step that saved a candidate the `n_candidates` it was given
+    (`IterationRecord.n_candidates`). A step's `n_candidates` is cut to the room left in every round around it, so the
+    last one can be narrower, and the round ends when the room is used up; an inner step that saved nothing uses none,
+    while an opener that saved nothing (every draw invalid) still uses its 1. An opener repeating a measured candidate
+    opens the round on it at no cost. At the round's end the outer proposer observes the round's best candidate
+    (`Observation.source_id` when it isn't the opener; the round's candidates in `round_candidate_ids` either way); an
+    opener that isn't eligible is observed as None with outcome `ineligible`, and the round's inner steps are skipped,
+    as they are when the opener saved nothing (every draw invalid). A round also ends when the inner schedule returns
+    None. Rounds stop after `ctx.redraws + 1` in a row measure nothing new (an opener that saved nothing counts as one);
+    then `next()` returns None. When `outer` is not among `ctx.blocks` (an enclosing round narrowed it out), the inner
+    schedule runs alone. Nested inner schedules add one entry to `Step.round` per level.
 
     Attributes:
         outer: The outer block's name (for a `Block` given unnamed, the schedule `Search.resolve` returns
@@ -404,9 +402,8 @@ class Search:
             has nothing to nest (no structural block, or one structural block and nothing else): then it is
             `Joint()`.
         redraws: Caps re-asks per block per iteration after a duplicate (of an eligible candidate, or an
-            ineligible one a re-score can't change), an
-            invalid patch, a patch touching keys outside its block, or no patches at all. A round's opener
-            is never re-asked on a duplicate: the round opens on that candidate.
+            ineligible one a re-score can't change), an invalid patch, a patch touching keys outside its block, or no
+            patches at all. A round's opener is never re-asked on a duplicate: the round opens on that candidate.
     """
 
     blocks: tuple[Block, ...]
