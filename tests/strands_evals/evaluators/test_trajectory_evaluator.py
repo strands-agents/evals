@@ -402,3 +402,32 @@ def test_trajectory_evaluator_tools_setter_stays_in_sync_with_tools():
 
     assert evaluator.tools == [verify_step]
     assert evaluator._tools == [exact_match_scorer, in_order_match_scorer, any_order_match_scorer, verify_step]
+
+
+@patch("strands_evals.evaluators.trajectory_evaluator.Agent")
+def test_trajectory_evaluator_tools_appended_in_place_reach_the_agent(mock_agent_class, evaluation_data, mock_agent):
+    """Test that a tool appended to `tools` after construction, as when re-attaching after loading, reaches the
+    evaluator agent and not only to_dict()"""
+    from strands_evals.tools.evaluation_tools import (
+        any_order_match_scorer,
+        exact_match_scorer,
+        in_order_match_scorer,
+    )
+
+    mock_agent_class.return_value = mock_agent
+
+    def verify_step(step: str) -> str:
+        return "valid"
+
+    evaluator = TrajectoryEvaluator(rubric="Test rubric", tools=["my_pkg.calculator"])
+    evaluator.tools.append(verify_step)
+    evaluator.evaluate(evaluation_data)
+
+    tools = mock_agent_class.call_args.kwargs["tools"]
+    assert tools == [
+        exact_match_scorer,
+        in_order_match_scorer,
+        any_order_match_scorer,
+        "my_pkg.calculator",
+        verify_step,
+    ]

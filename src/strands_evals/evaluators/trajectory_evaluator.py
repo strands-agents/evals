@@ -48,13 +48,12 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
         self.model = model
         self.include_inputs = include_inputs
         self._user_tools = tools
-        self._tools: list[str | dict[str, str] | Any] = [
-            exact_match_scorer,
-            in_order_match_scorer,
-            any_order_match_scorer,
-            *(tools or []),
-        ]
         self.system_prompt = system_prompt
+
+    @property
+    def _tools(self) -> list[str | dict[str, str] | Any]:
+        """The judge's tools: the built-in scorers, then `tools`, read at each call so an in-place change counts."""
+        return [exact_match_scorer, in_order_match_scorer, any_order_match_scorer, *(self._user_tools or [])]
 
     @property
     def tools(self) -> list[Any] | None:
@@ -71,7 +70,6 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
     @tools.setter
     def tools(self, value: list[Any] | None) -> None:
         self._user_tools = value
-        self._tools = [exact_match_scorer, in_order_match_scorer, any_order_match_scorer, *(value or [])]
 
     def to_dict(self) -> dict:
         """
