@@ -12,34 +12,51 @@ import math
 import os
 import re
 import select
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
 from botocore.config import Config as BotocoreConfig
 from strands import Agent, ModelRetryStrategy, tool
-from strands.agent.conversation_manager import SlidingWindowConversationManager
+from strands.agent.agent_result import AgentResult
+from strands.context_manager import ContextState, Offload
 from strands.hooks.events import AfterToolCallEvent
 from strands.models.bedrock import BedrockModel
 from strands.models.model import CacheConfig, Model
+from strands.types.content import Message
+from strands.types.exceptions import MaxTokensReachedException
 from strands.types.tools import AgentTool
 
-from ...types.optimization import CandidateSummary, Observation, Patch, TrialRecord, TrialStatus, Usage, Value
+from ...types.optimization import (
+    CANDIDATE_SPAN_KEY,
+    CandidateSummary,
+    Observation,
+    Patch,
+    TrialRecord,
+    TrialStatus,
+    Usage,
+    Value,
+)
 from ...types.trace import (
     AgentInvocationSpan,
     InferenceSpan,
     Session,
     ToolCallContent,
+    ToolExecutionSpan,
+    ToolResult,
     ToolResultContent,
     _to_aware_utc,
 )
 from ..declaration.space import ParamKind
+from ..execution.status import classify, is_credential_error
 from ..prompt_templates.reflection.reflection_v0 import (
+    CUT_OFF,
     REFUSED,
     SUBMIT_INSTRUCTIONS,
     TextVariable,
@@ -61,6 +78,23 @@ _MAX_TOKENS = 32_000
 
 # A tool result longer than this is cut, with a note telling the agent to read less at once.
 _MAX_TOOL_OUTPUT = 100_000
+
+# What the shell takes from this process's environment: what bash, coreutils, grep and python need to find programs
+# and read text in the user's locale. The model is called from this process, so the shell needs no credentials.
+_INHERITED_ENV = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+)
+
+# On a context window overflow, a tool result keeps this many characters at each end (`_ShortenToolResultsOnOverflow`).
+_OVERFLOW_KEPT_CHARS = 200
 
 # Directories where other work on the machine keeps its files: a command that names a path in one of them, outside
 # the agent's own folders, is refused.
@@ -86,7 +120,12 @@ _VERSION_HEADER = re.compile(r"^# Version \d+(?: \(the baseline\))?[ \t]*\r?\n(?
 _DIGEST_CHARS = 20_000
 _DIGEST_FILE = "DIGEST.md"
 
-_ATTEMPTS = 4  # the agent's first try, then 3 retries
+# A model call failing with a transient error is tried up to this many times in all, Strands waiting 4 s before the
+# first retry and twice as long before each next one, at most 240 s: about 8 minutes of waiting between the tries.
+_MODEL_ATTEMPTS = 8
+_RETRY_DELAY = 4
+_MAX_RETRY_DELAY = 240
+_CUT_OFF_RETRIES = 2  # replies cut at the output limit sent back per conversation; the next one is raised
 _RATIONALE_CHARS = 2_000
 _FALLBACK_RATIONALE = "rewritten by Reflection"  # when the agent's first call ends with no text
 _VERBATIM_CHARS = 40  # a run this long copied from a shown trial is a leak
@@ -99,9 +138,12 @@ class Reflection(Proposer):
     `DIGEST.md`; of each case only its input, no expected field or metadata) and every measured version
     (`request.candidates`: a versions folder plus a ranked table, re-ranked by the latest refit on every
     request), then rewrites the block's texts in full. The versions table is its only history; it keeps no
-    record of its own attempts. Its tools are a shell confined by a path check to its own folders (not a
-    sandbox: it runs with this process's environment and network) and a submit tool; tool output is cut at
-    100,000 characters.
+    record of its own attempts. Its tools are a shell confined by a path check to its own folders and a submit
+    tool; tool output is cut at 100,000 characters. The shell's environment holds only `PATH`, the locale
+    variables (`LANG`, `LC_ALL` and the six POSIX `LC_` categories) and `shell_env`, with `HOME` and `TMPDIR`
+    set to its working folder. It is not a sandbox: it has this machine's network, it can read every file and
+    process this user can (another process's environment included), and a path built at run time
+    (`$(dirname "$HOME")`) passes the path check.
 
     Which of the parent's train trials went well: each trial gets a reward in [0, 1] from the goal's
     bounded metrics (an `agent_failure` gets 0), and a trial succeeds when reward >= `success_threshold`;
@@ -111,17 +153,21 @@ class Reflection(Proposer):
     the objectives' mid-ranks in [0, 1], weighted, compared against `success_threshold` (a median split only at
     0.5).
 
-    Each `propose` call (n=1) runs one agent (`concurrent = True`). The agent is retried 3 times, each
-    failure logged as `proposer_retry`, then the last error is raised; nothing submitted, or every value
-    dropped, returns `[]`. A returned patch's `usage` holds its call's model spend, every attempt and send-back
-    included; a call that returns nothing after its agent ran, or whose agent fails on every attempt, logs that
-    spend as `proposer_usage`
-    instead (nothing when cancelled). Guardrails run in code after the agent returns,
-    including the leakage screen (drop a value that adds a shown case's identifier-like name, or a
-    verbatim run of >= 40 characters from a shown trial's input, output, or conversation, that the
-    parent's value didn't contain), logged as `screened`. A submitted value over its `size_cap` is sent back, in the
-    same conversation, to be shortened, up to `over_limit_retries` times; one still over is dropped and the
-    parent's value kept.
+    Each `propose` call (n=1) runs one agent conversation (`concurrent = True`). A model call that fails with an
+    error a trial would be re-run for (throttling from any model; with Bedrock, also the service's own errors and a
+    lost connection) is tried again in the same conversation with Strands' exponential backoff, up to 8 tries
+    (about 8 minutes of waiting between them), each such failure logged as `proposer_retry`. A reply cut at the
+    model's output limit is sent back in the same conversation to continue, up to 2 times. Any other error (no
+    access to the model, missing credentials, an invalid model id, a rejected request), or one that outlasts those
+    retries, is raised at once. Nothing submitted, or every value dropped, returns `[]`. A returned patch's `usage`
+    holds its call's model spend, every retry and send-back included; a call that returns nothing after its agent
+    ran, whose agent raised, or whose guardrails raise, logs that spend as `proposer_usage` instead (nothing when
+    cancelled). The submit tool refuses a name outside the block and an empty file, and tells the agent why.
+    Guardrails run in code after the agent returns, including the leakage screen (drop a value that adds a shown
+    case's identifier-like name, or a verbatim run of >= 40 characters from a shown trial's input, output, or
+    conversation, that the parent's value didn't contain), logged as `screened`; a value they fail to check is
+    dropped. A submitted value over its `size_cap` is sent back, in the same conversation, to be shortened, up to
+    `over_limit_retries` times; one still over is dropped and the parent's value kept.
 
     Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows; use WSL or a Linux container there).
 
@@ -140,6 +186,7 @@ class Reflection(Proposer):
         system_prompt: str | None = None,
         success_threshold: float | None = 0.5,
         over_limit_retries: int = 2,
+        shell_env: Mapping[str, str] | None = None,
         max_tokens: int | None = None,
         retry_strategy: ModelRetryStrategy | None = None,
     ):
@@ -147,29 +194,42 @@ class Reflection(Proposer):
 
         Args:
             model: The proposer's model; None means Claude Sonnet 5.5 on Bedrock
-                (`global.anthropic.claude-sonnet-5-5`) at temperature 1.0.
+                (`global.anthropic.claude-sonnet-5-5`) at temperature 1.0. For an id Strands has no context window
+                for (an inference-profile or provisioned-model ARN, a model newer than the installed Strands), pass
+                a `Model` with `context_window_limit` set: else Strands assumes 200,000 tokens and warns on almost
+                every model call (its warning is meant to fire once, but each shell command's `subprocess` call
+                resets Python's record of warnings already shown).
             system_prompt: Replaces the default prompt; each literal `{work_folder}` in it becomes the agent's
                 working folder (the only folder it may write in). The submit instructions are appended either way.
             success_threshold: Reward a trial needs to count as a success; None splits by rank.
             over_limit_retries: How many times a submission with a value over its `size_cap` is sent back to be
-                shortened; 0 drops it at once.
+                shortened, or a turn that ended with its submission refused is sent back to be fixed; 0 sends
+                nothing back and drops a value over its cap at once.
+            shell_env: Variables added to the shell's environment, which otherwise holds only `PATH` and the
+                locale variables from this process's environment; it may replace those. `HOME` and `TMPDIR` are
+                always the working folder, and `OLDPWD` is never set. Copied here: `shell_env=os.environ` gives
+                the shell this process's environment as it is now, credentials included. To pass a few through:
+                `{k: os.environ[k] for k in ("LD_LIBRARY_PATH",) if k in os.environ}`.
             max_tokens: The most output tokens per model reply, when Reflection builds the model (`model` is a
                 model id or None). None means 32,000, or the model's output limit when the installed Strands knows
                 it and it is lower; set it for a model whose lower limit Strands doesn't know. A reply that reaches
-                the limit fails that agent run, which is restarted like any other failure. Not allowed with a
-                `Model`: set the limit there.
-            retry_strategy: How the agent retries a model call that fails with a retryable error (a throttle,
-                by default). Copied here, and copied again for every agent run, so concurrent calls never share its
-                state and each run starts with a fresh count. None keeps Strands' default;
-                `ModelRetryStrategy(max_attempts=1)` makes each model call once (the model client's own retries
-                and the agent's 3 restarts still apply).
+                the limit is sent back to be continued, as any reply cut at the output limit (see `propose`). Not
+                allowed with a `Model`: set the limit there.
+            retry_strategy: How the agent retries a failed model call. Copied here, and copied again for every
+                agent, so concurrent calls never share its state and each starts with a fresh count. None keeps
+                Reflection's own retry: throttles and the other transient errors a trial is re-run for, with
+                exponential backoff, each logged as `proposer_retry`. A given strategy replaces it: only the errors
+                it retries are retried, and no `proposer_retry` is logged. `ModelRetryStrategy(max_attempts=1)`
+                makes each model call once (the model client's own retries still apply).
 
         Raises:
             TypeError: `model` is not a `Model`, a model id, or None, `system_prompt` is not a string,
-                `success_threshold` is not a number or None, `over_limit_retries` is not an integer, `max_tokens`
-                is not an integer or None, or `retry_strategy` is not a `ModelRetryStrategy` or None.
-            ValueError: `success_threshold` is outside [0, 1], `over_limit_retries` is below 0, `max_tokens` is
-                below 1, or `max_tokens` is given with a `Model`.
+                `success_threshold` is not a number or None, `over_limit_retries` is not an integer, `shell_env`
+                is not a mapping of strings to strings, `max_tokens` is not an integer or None, or
+                `retry_strategy` is not a `ModelRetryStrategy` or None.
+            ValueError: `success_threshold` is outside [0, 1], `over_limit_retries` is below 0, a `shell_env` name
+                holds `=` or NUL or a value holds NUL, the `PATH` in `shell_env` has no `bash` on it, `max_tokens`
+                is below 1, or `max_tokens` is given with a `Model`.
         """
         if model is not None and not isinstance(model, (Model, str)):
             raise TypeError(f"Reflection(model=...) takes a Model, a model id, or None, not {model!r}")
@@ -200,6 +260,26 @@ class Reflection(Proposer):
             raise TypeError(
                 f"Reflection(retry_strategy=...) must be a ModelRetryStrategy or None, not {retry_strategy!r}"
             )
+        # Error messages name a variable, never print a value: values may be secrets.
+        if shell_env is not None and not isinstance(shell_env, Mapping):
+            raise TypeError(f"Reflection(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
+        env = dict(shell_env or {})
+        for name, value in env.items():
+            if not isinstance(name, str):
+                raise TypeError(f"Reflection(shell_env=...) takes string names, not a {type(name).__name__}")
+            shown = name.partition("=")[0].partition("\0")[0]  # of a `NAME=value` key, the name only
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"Reflection(shell_env=...) takes string values; {shown!r} maps to a {type(value).__name__}"
+                )
+            if "=" in name or "\0" in name or "\0" in value:
+                raise ValueError(
+                    f"Reflection(shell_env=...): {shown!r} can't be passed (a name holds no `=` or NUL, a value no NUL)"
+                )
+        if "PATH" in env and shutil.which("bash", path=env["PATH"]) is None:
+            raise ValueError(
+                "Reflection(shell_env=...) has a PATH with no bash on it: the shell runs each command in bash"
+            )
         self.model = model
         self.system_prompt = system_prompt
         self.success_threshold = success_threshold
@@ -207,6 +287,7 @@ class Reflection(Proposer):
         self.max_tokens = max_tokens
         self.retry_strategy = copy.deepcopy(retry_strategy)
         self.refused: list[dict[str, Any]] = []
+        self._shell_env = env
         self._warned = False
 
     async def propose(self, request: ProposalRequest) -> list[Patch]:
@@ -215,8 +296,10 @@ class Reflection(Proposer):
 
         Raises:
             RuntimeError: Running on Windows: the agent's shell needs Linux or macOS.
-            Exception: The agent failed `_ATTEMPTS` times in a row: the last error, whatever it is (a wrong model id
-                or no access to the model fails every attempt, and proposing nothing would hide it).
+            Exception: The agent's error, whatever it is: one not worth retrying (a wrong model id or no access to
+                the model, which proposing nothing would hide), a transient one still failing after 8 tries, or
+                `MaxTokensReachedException` after 2 send-backs. Strands wraps an error after the conversation's
+                first tool call in `EventLoopException` (the error is its `original_exception`).
         """
         if os.name == "nt":
             raise RuntimeError(
@@ -227,10 +310,12 @@ class Reflection(Proposer):
         if not self._warned:
             self._warned = True
             warnings.warn(
-                "Reflection runs model-written shell commands on this machine, with this process's environment "
-                "(credentials included) and network. Its path check guards a cooperative model's mistakes and is "
-                "not a sandbox, and trace text can carry prompt injection. Run the optimizer in a container or VM "
-                "without credentials it doesn't need.",
+                "Reflection runs model-written shell commands on this machine. Their environment holds only PATH, "
+                "the locale variables and Reflection(shell_env=...), but they have this machine's network (a cloud "
+                "host's metadata service included) and can read every file and process this user can (credential "
+                "files and other processes' environments included). Reflection's path check guards a cooperative "
+                "model's mistakes and is not a sandbox, and trace text can carry prompt injection. Run the optimizer "
+                "in a container or VM without credentials it doesn't need.",
                 UserWarning,
                 stacklevel=1,  # here: `propose` is a coroutine, so the frame above it is the event loop's
             )
@@ -296,47 +381,58 @@ class Reflection(Proposer):
                 work_folder=work,
             )
             caps = {k: request.space.param(k).size_cap for k in keys}
-            usage = Usage.zero()
             refused: list[dict[str, Any]] = []
             rejected: list[dict[str, str]] = []
-            for attempt in range(_ATTEMPTS):
-                submitted: dict[str, str] = {}
-                # A fresh copy for each agent; None is not passed on, since `Agent` reads it as no retries.
-                retries: dict[str, Any] = {}
-                if self.retry_strategy is not None:
-                    retries["retry_strategy"] = copy.deepcopy(self.retry_strategy)
-                agent = Agent(
-                    model=self._model(),
-                    system_prompt=prompt + SUBMIT_INSTRUCTIONS,
-                    tools=[
-                        _confined_shell(work, [traces, versions, work], refused, root, running),
-                        _submit_tool(work, submitted, parent, rejected, caps),
-                    ],
-                    # Strands' 40-message window, trimmed at the end of each call and on overflow, with the task
-                    # message pinned: a send-back after a long first turn would otherwise go without it.
-                    conversation_manager=SlidingWindowConversationManager(pin_first=1),
-                    callback_handler=None,
-                    **retries,
+            submitted: dict[str, str] = {}
+            # A given strategy is copied afresh for each agent, so concurrent calls never share its attempt count.
+            retry_strategy: ModelRetryStrategy = (
+                copy.deepcopy(self.retry_strategy)
+                if self.retry_strategy is not None
+                else _TransientRetry(
+                    lambda error: request.log(
+                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
+                    )
                 )
-                agent.add_hook(_cap_tool_output, AfterToolCallEvent)
-                started = time.monotonic()
-                failure: Exception | None = None
-                try:
-                    params, rationale, revised = await self._converse(agent, message, submitted, caps, rejected)
-                except Exception as error:  # noqa: BLE001 - any failure of the agent is retried, then raised
-                    failure = error
-                finally:  # a cancellation (not an `Exception`) propagates from here, with no event
-                    usage = usage + _agent_usage(agent, time.monotonic() - started, self._model_id())
-                if failure is None:
-                    break
-                if attempt == _ATTEMPTS - 1:
-                    self.refused.extend(refused)
-                    # The agent ran (`usage` is never zero here), and no patch will carry its spend.
-                    request.log("proposer_usage", usage=usage)
-                    raise failure
-                request.log("proposer_retry", error_type=type(failure).__name__, error=str(failure)[:2000])
+            )
+            agent = Agent(
+                model=self._model(),
+                system_prompt=prompt + SUBMIT_INSTRUCTIONS,
+                tools=[
+                    _confined_shell(work, [traces, versions, work], refused, root, running, shell_env=self._shell_env),
+                    _submit_tool(work, submitted, keys, parent, rejected, caps),
+                ],
+                # At 85% of the model's context window the messages between the first few and the last ones (the
+                # last 4 at least) are elided; the first message, the task, is never removed, nor is a pinned
+                # send-back (except by the SDK's last-resort truncation, when even the last messages don't fit).
+                # Tool outputs stay whole unless the provider rejects a request as too large, nothing calls a model
+                # (so `usage` is the whole spend), and with no archive there is no retrieval tool: the agent rereads a
+                # file through its shell.
+                context_manager={
+                    "strategies": [
+                        Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
+                        _ShortenToolResultsOnOverflow(),
+                    ],
+                    "archive": False,
+                },
+                retry_strategy=retry_strategy,
+                callback_handler=None,
+            )
+            agent.add_hook(_cap_tool_output, AfterToolCallEvent)
+            started = time.monotonic()
+            try:
+                params, rationale, revised = await self._converse(agent, message, submitted, caps, rejected)
+            except Exception:  # a cancellation (not an `Exception`) propagates with no event
+                self.refused.extend(refused)
+                # The agent ran, and no patch will carry its spend.
+                request.log("proposer_usage", usage=_agent_usage(agent, time.monotonic() - started, self._model_id()))
+                raise
+            usage = _agent_usage(agent, time.monotonic() - started, self._model_id())
             self.refused.extend(refused)
-            updates, dropped, screened = await asyncio.to_thread(_guard, request, params or {}, keys, parent)
+            try:
+                updates, dropped, screened = await asyncio.to_thread(_guard, request, params or {}, keys, parent)
+            except Exception:
+                request.log("proposer_usage", usage=usage)  # as below: the agent ran, and no patch carries its spend
+                raise
             for key in screened:
                 request.log("screened", key=key, reason=dropped[key])
         if not updates:
@@ -369,12 +465,42 @@ class Reflection(Proposer):
         submission with values over their `size_cap` (`over_limit_message`) or a turn that ended with nothing
         accepted on a refused submission (`REFUSED`); each new submission replaces the values it gives.
 
+        A reply cut at the model's output limit is answered with `CUT_OFF` in the same conversation (Strands has
+        already added the reply, its tool calls replaced by notes), up to `_CUT_OFF_RETRIES` times in all.
+
         Returns:
-            What was submitted (None for nothing), the rationale (the first call's final text, capped at
-            `_RATIONALE_CHARS`; `_FALLBACK_RATIONALE` when it has none), and the lengths sent back to be shortened.
+            What was submitted (None for nothing), the rationale (the first call's final text, after any cut-off
+            send-backs, capped at `_RATIONALE_CHARS`; `_FALLBACK_RATIONALE` when it has none), and the lengths sent
+            back to be shortened.
+
+        Raises:
+            MaxTokensReachedException: A reply was cut at the output limit after `_CUT_OFF_RETRIES` send-backs.
         """
+        cut_offs = 0
+
+        async def send(text: str, *, pin: bool = True) -> AgentResult:
+            nonlocal cut_offs
+            while True:
+                # A send-back is pinned, so elision keeps it while the agent is still answering it (the SDK strips
+                # the metadata before the model call); the task message, the first, is never removed anyway.
+                pinned: Message = {
+                    "role": "user",
+                    "content": [{"text": text}],
+                    "metadata": {"custom": {"pinned": True}},
+                }
+                try:
+                    return await agent.invoke_async([pinned] if pin else text)
+                except MaxTokensReachedException as error:
+                    if cut_offs == _CUT_OFF_RETRIES:
+                        raise MaxTokensReachedException(
+                            f"the agent's reply was cut at the model's output limit {cut_offs + 1} times in one "
+                            "conversation; give Reflection a Model built with a higher max_tokens"
+                        ) from error
+                    cut_offs += 1
+                    text, pin = CUT_OFF, True
+
         before = len(rejected)
-        result = await agent.invoke_async(message)
+        result = await send(message, pin=False)
         rationale = (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
         params: dict[str, str] | None = dict(submitted) or None
         submitted.clear()
@@ -392,7 +518,7 @@ class Reflection(Proposer):
             else:
                 break
             before = len(rejected)
-            await agent.invoke_async(text)
+            await send(text)
             if submitted:
                 params = {**(params or {}), **submitted}
                 submitted.clear()
@@ -429,7 +555,8 @@ class Reflection(Proposer):
 
     def config(self) -> dict[str, Any]:
         """Model id, the sha256 of the system prompt (None for the default prompt), `success_threshold`, and
-        `over_limit_retries`."""
+        `over_limit_retries`. `shell_env` is left out (its values may be secrets), so a run may resume with a
+        different one."""
         if isinstance(self.model, str):
             model_id: str | None = self.model
         elif self.model is None:
@@ -503,16 +630,24 @@ def _confined_shell(
     refused: list[dict[str, Any]],
     home: str | None = None,
     running: set[subprocess.Popen[bytes]] | None = None,
+    *,
+    shell_env: Mapping[str, str] | None = None,
 ) -> AgentTool:
-    """A shell tool that runs each command with `bash -c` in `work` (also `HOME` and `TMPDIR`), with this process's
-    environment otherwise and no standard input, and refuses a command naming a path outside `roots` and `home`
-    (`_outside`), appending it to `refused`.
+    """A shell tool that runs each command with `bash -c` in `work` (also `HOME` and `TMPDIR`) and no standard input,
+    and refuses a command naming a path outside `roots` and `home` (`_outside`), appending it to `refused`. Its
+    environment, read when the tool is built, is `_INHERITED_ENV` from this process's environment, then
+    `shell_env`, then `HOME` and `TMPDIR`, with no `OLDPWD`: `_outside` reads `~` as `work` and resolves `~-` from
+    it, while bash expands them to `HOME` and to an inherited `OLDPWD`.
 
     Each command runs in its own process group, killed when `bash` exits or its timeout passes, so a process it left
     in the background neither holds the call open until the timeout nor outlives it; `bash` is reaped only after, so
     its process id (the group's) can't be reused first. While it runs it is in `running`, for the caller to kill when
     the call ends early (cancelled). Output that isn't valid UTF-8 (a `head -c` cutting a character) is decoded with
     replacement characters."""
+    env = {name: os.environ[name] for name in _INHERITED_ENV if name in os.environ}
+    env.update(shell_env or {})
+    env.pop("OLDPWD", None)
+    env.update(HOME=work, TMPDIR=work)
 
     @tool
     def shell(command: str, timeout: int = 300) -> str:
@@ -537,7 +672,6 @@ def _confined_shell(
                 f"folders and write only in your working folder, {work}.{shared}"
             )
         timeout = min(max(timeout, 1), 3600)
-        env = {**os.environ, "HOME": work, "TMPDIR": work}
         # Files, not pipes: a background process holding a pipe open would keep the call waiting until it exits.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             process = subprocess.Popen(
@@ -602,21 +736,33 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
 def _submit_tool(
     work: str,
     submitted: dict[str, str],
+    keys: Sequence[str],
     parent: Mapping[str, Any],
     rejected: list[dict[str, str]],
     caps: Mapping[str, int | None] | None = None,
 ) -> AgentTool:
     """A tool that reads each submitted value from a file in `work` (real path checked) into `submitted`, replacing
-    only the values it names (an earlier submission's others are kept); all or nothing: one bad file, or one value
-    carrying a version's header (`_VERSION_HEADER`), and nothing from this submission is taken.
-    Each submission refused for a version's header is appended to `rejected` (value name -> why); a bad file is
-    only reported to the agent, which is told why either way.
+    only the values it names (an earlier submission's others are kept); all or nothing: one name outside `keys`, one
+    bad file, one empty value, or one value carrying a version's header (`_VERSION_HEADER`), and nothing from this
+    submission is taken. Names are checked first, so a wrong name is refused even when its file can't be read, and the
+    parameters are listed once after the reasons. A
+    value is empty when nothing is left after stripping, unless that leaves the parent's value as it was (a blank
+    parent). Each submission refused for a name, an empty value, or a version's header is appended to
+    `rejected` (value name -> why); a bad file, or an empty `file_path_dict`, is only reported to the agent, which is
+    told why either way.
 
     Each value is stripped (a shell's `echo` and heredocs add a newline the agent didn't mean), then given the leading
     and trailing whitespace of the parent's value under that key, so a file's final newline survives: an unchanged
     rewrite equals the parent's value, and the diff doesn't show a changed first or last line. The whitespace is
     restored only when the value still fits its `size_cap` (`caps`), so it never pushes a value over.
     """
+    names = ", ".join(f"`{key}`" for key in keys)
+
+    def refuse(reasons: dict[str, str], note: str = "") -> str:
+        """The refusal, `reasons` recorded; `note` is said once after them, to the agent only (`_converse` rebuilds a
+        send-back from `rejected`, so each reason stands on its own)."""
+        rejected.append(reasons)
+        return "Refused, nothing was submitted:\n" + "\n".join(f"{k}: {r}" for k, r in reasons.items()) + note
 
     @tool
     def submit_optimized_params(file_path_dict: dict[str, str]) -> str:
@@ -628,6 +774,19 @@ def _submit_tool(
             file_path_dict: Dict mapping parameter names to file paths.
                 e.g., {"system_prompt": "<working folder>/system_prompt.txt"}
         """
+        if not file_path_dict:
+            return (
+                "Errors:\nfile_path_dict is empty, so nothing was submitted. Name each value to change, mapped to its "
+                f"file in your working folder (the parameters are {names}); to change nothing, don't submit."
+            )
+        unknown = [key for key in file_path_dict if key not in keys]
+        if unknown:
+            # One short reason per name, the list once: the message would otherwise grow as unknown names x keys.
+            reason = (
+                "not one of the parameters to rewrite. Submit each value under its exact name, as your task message "
+                "gives it, and leave any other name out"
+            )
+            return refuse(dict.fromkeys(unknown, reason), note=f"\nThe parameters are {names}.")
         values = {}
         errors = []
         for key, path in file_path_dict.items():
@@ -655,7 +814,12 @@ def _submit_tool(
         reasons = {}
         for key, value in values.items():
             found = _VERSION_HEADER.search(value)
-            if found is not None:
+            if not value.strip() and value != parent.get(key):
+                reasons[key] = (
+                    "the file is empty or holds only whitespace. Write the complete new value to it and submit again, "
+                    "or leave this name out to keep the current value"
+                )
+            elif found is not None:
                 first = found.group(0).splitlines()[0].strip()
                 reasons[key] = (
                     f"it holds a version's header from the versions folder (`{first}` and the results below it), "
@@ -663,8 +827,7 @@ def _submit_tool(
                     f"its `.txt` file, never in {_VERSION_FILE}) and submit it again"
                 )
         if reasons:
-            rejected.append(reasons)
-            return "Refused, nothing was submitted:\n" + "\n".join(f"{k}: {r}" for k, r in reasons.items())
+            return refuse(reasons)
         submitted.update(values)
         summary = ", ".join(f"{k} ({len(v)} chars)" for k, v in values.items())
         return f"Parameters submitted successfully: {summary}"
@@ -686,6 +849,42 @@ def _cap_tool_output(event: AfterToolCallEvent) -> None:
                 f"characters. Use targeted commands (grep, head, tail) to extract specific content.]"
             )
             logger.warning("original=<%d>, limit=<%d> | truncated tool output", len(text), _MAX_TOOL_OUTPUT)
+
+
+class _ShortenToolResultsOnOverflow:
+    """Only when the provider rejects a request as too large: cut the tool results of the oldest message with any
+    over `4 * _OVERFLOW_KEPT_CHARS` characters to their first and last `_OVERFLOW_KEPT_CHARS`, one message per retry.
+    A cut result is shorter than that threshold, so it is never cut again.
+
+    The context manager's own strategies remove whole messages and always keep the newest, so a turn whose tool
+    results alone overflow the window (several large reads at once) could never be sent. This runs after the
+    elision, in the same pass, so a rejected request also costs the oldest kept result even when the elision alone
+    would have made it fit. A request is rejected when the newest messages alone exceed the window, when Strands'
+    estimate of its size undercounts, or when the model's real window is smaller than Strands believes.
+    """
+
+    name = "reflection:shorten-tool-results-on-overflow"
+
+    async def apply(self, context: ContextState) -> bool:
+        if not context.overflow:
+            return False
+        for message in context.messages:
+            cut = False
+            # Text items only: both of Reflection's tools return strings.
+            for block in message["content"]:
+                for item in block.get("toolResult", {}).get("content", []):
+                    text = item.get("text")
+                    if text and len(text) > 4 * _OVERFLOW_KEPT_CHARS:
+                        removed = len(text) - 2 * _OVERFLOW_KEPT_CHARS
+                        item["text"] = (
+                            f"{text[:_OVERFLOW_KEPT_CHARS]}\n\n... [cut: {removed} characters removed because the "
+                            f"context window was full; re-read the part you need with grep, head or tail] ...\n\n"
+                            f"{text[-_OVERFLOW_KEPT_CHARS:]}"
+                        )
+                        cut = True
+            if cut:
+                return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -876,8 +1075,8 @@ def _write_traces(
     folder: str, request: ProposalRequest, rewards: Sequence[tuple[TrialRecord, float, dict[str, Any]]]
 ) -> list[dict[str, Any]]:
     """One JSON file per trial (`rollout_0000.json`, ...): its reward, how it ended (`output`), its messages once
-    (`response.messages`), and its task (case name, run, and input: no expected field or metadata). Returns each trial's
-    row for the digest."""
+    (`response.messages`), and its task (case name, repetition counted from 1, and input: no expected field or
+    metadata). Returns each trial's row for the digest."""
     rows = []
     for i, (trial, reward, metadata) in enumerate(rewards):
         messages = _messages(trial.trajectory)
@@ -890,7 +1089,7 @@ def _write_traces(
             "task_id": name,
             "task": {
                 "name": trial.case_name,
-                "repetition": trial.run_index,
+                "repetition": trial.run_index + 1,
                 "input": request.inputs.get(trial.case_name),
             },
             "metrics": {"reward": reward, "metadata": metadata},
@@ -908,7 +1107,7 @@ def _write_traces(
             {
                 "file": f"{name}.json",
                 "case": trial.case_name,
-                "repetition": trial.run_index,
+                "repetition": trial.run_index + 1,
                 "reward": float(reward),
                 "status": metadata["status"],
                 "error": metadata["error"],
@@ -925,12 +1124,19 @@ def _write_traces(
 def _messages(trajectory: Any) -> list[Any]:
     """The trial's conversation as Strands messages (`{"role", "content": [{"text"} | {"toolUse"} | {"toolResult"}]}`):
     for each agent invocation in the trial, in the order they started, the messages of its last model call (what it
-    sent, then what it answered). A trajectory that isn't a `Session` (a rollout's own list) is kept as is.
+    sent, then what it answered), then the results of the tool calls that answer makes, when the agent ran them but
+    made no further model call (a harness that stops the agent once the task is done). A trajectory that isn't a
+    `Session` (a rollout's own list) is kept as is. Spans marked as not the candidate's (`CANDIDATE_SPAN_KEY` False:
+    a simulated user, an agent the benchmark built) are left out. A `Session` with no marks (a `build_task` task, a
+    factory that built something it couldn't tag, a record saved before the marks) is read whole.
 
-    A model call belongs to the agent invocation its parent spans lead to; when they lead to none, to the innermost
-    invocation whose time contains it; model calls under no invocation form one conversation, placed first. An
-    invocation whose conversation is the start of a later one's (the same agent invoked again, its history carried
-    over) is left out, so a multi-turn rollout's messages appear once.
+    A model call or tool call belongs to the agent invocation its parent spans lead to; when they lead to none, to
+    the innermost invocation whose time contains it; calls under no invocation form one conversation, placed first.
+    An invocation whose conversation is the start of a later one's (the same agent invoked again, its history
+    carried over) is left out, so a multi-turn rollout's messages appear once. That is decided on the model calls'
+    messages alone, before the trailing results are added: a result read from a tool span can differ from the copy
+    the next model call was sent (a status or content the mapper reads differently, a hook that rewrote it), so the
+    two would never match.
 
     Messages are read by `role`, never by class: a reloaded assistant message can come back as a `UserMessage` with
     role "assistant".
@@ -938,16 +1144,19 @@ def _messages(trajectory: Any) -> list[Any]:
     if not isinstance(trajectory, Session):
         return list(trajectory) if isinstance(trajectory, list) else []
     conversations: list[list[dict[str, Any]]] = []
+    trailing: list[list[dict[str, Any]]] = []  # each conversation's trailing results, kept apart for the dedupe
     for trace in trajectory.traces:
+        spans = [s for s in trace.spans if (s.metadata or {}).get(CANDIDATE_SPAN_KEY) is not False]
         agents = sorted(
-            (s for s in trace.spans if isinstance(s, AgentInvocationSpan)),
+            (s for s in spans if isinstance(s, AgentInvocationSpan)),
             key=lambda s: _to_aware_utc(s.span_info.start_time),
         )
         index = {id(a): i for i, a in enumerate(agents)}
-        by_id = {s.span_info.span_id: s for s in trace.spans if s.span_info.span_id}
+        by_id = {s.span_info.span_id: s for s in spans if s.span_info.span_id}
         last: dict[int, InferenceSpan] = {}  # agent's index -> its last model call
-        for span in trace.spans:
-            if not isinstance(span, InferenceSpan):
+        tools: dict[int, list[ToolExecutionSpan]] = {}  # agent's index -> its tool calls
+        for span in spans:
+            if not isinstance(span, (InferenceSpan, ToolExecutionSpan)):
                 continue
             owner, current, seen = None, cast(Any, span), set()
             while (parent := current.span_info.parent_span_id) in by_id and parent not in seen:
@@ -965,6 +1174,9 @@ def _messages(trajectory: Any) -> list[Any]:
                 ]
                 # The innermost.
                 owner = max(inside, key=lambda i: _to_aware_utc(agents[i].span_info.start_time)) if inside else -1
+            if isinstance(span, ToolExecutionSpan):
+                tools.setdefault(owner, []).append(span)
+                continue
             held = last.get(owner)
             if held is None or _to_aware_utc(span.span_info.end_time) >= _to_aware_utc(held.span_info.end_time):
                 last[owner] = span
@@ -980,26 +1192,51 @@ def _messages(trajectory: Any) -> list[Any]:
                             {"toolUse": {"toolUseId": item.tool_call_id, "name": item.name, "input": item.arguments}}
                         )
                     elif isinstance(item, ToolResultContent):
-                        content.append(
-                            {
-                                "toolResult": {
-                                    "toolUseId": item.tool_call_id,
-                                    "status": "error" if item.error else "success",
-                                    "content": [{"text": item.content}],
-                                }
-                            }
-                        )
+                        content.append(_tool_result_block(item))
                     else:
                         content.append({"text": item.text})
                 role = getattr(message.role, "value", message.role)
                 conversation.append({"role": role, "content": content})
             conversations.append(conversation)
+            trailing.append(_trailing_results(conversation, tools.get(owner, [])))
     return [
         message
         for i, conversation in enumerate(conversations)
         if not any(later[: len(conversation)] == conversation for later in conversations[i + 1 :])
-        for message in conversation
+        for message in conversation + trailing[i]
     ]
+
+
+def _tool_result_block(result: ToolResult) -> dict[str, Any]:
+    """A tool's result as a Strands `toolResult` block, for a result read from a model call's input or from the tool's
+    own span."""
+    return {
+        "toolResult": {
+            "toolUseId": result.tool_call_id,
+            "status": "error" if result.error else "success",
+            "content": [{"text": result.content}],
+        }
+    }
+
+
+def _trailing_results(conversation: list[dict[str, Any]], tools: Sequence[ToolExecutionSpan]) -> list[dict[str, Any]]:
+    """The results of the tool calls `conversation`'s last message makes, read from the agent's tool spans `tools`,
+    as the one user message Strands would have sent next; [] when it makes none, or none was run.
+
+    No model call holds them: the agent made no further call after running the tools (a benchmark's harness that
+    stops it once the task is done), so a won game's trace would end on the move that won it, without the result.
+    Matched by tool call id, in the order the calls are made. A tool span with no text and no error is left out: an
+    interrupted tool (`tool_context.interrupt`, `handoff_to_user`) ends its span with no result, which the mapper
+    reads as an empty success; a tool that returned "" is left out with it. The text is the tool's own result, which
+    may differ from what the model would have been sent: a hook such as `ContextOffloader` can rewrite it, and the
+    span keeps the original; under the default conventions the mapper keeps one block of a span's output.
+    """
+    if not conversation or conversation[-1]["role"] != "assistant":
+        return []
+    pending = [b["toolUse"]["toolUseId"] for b in conversation[-1]["content"] if b.get("toolUse", {}).get("toolUseId")]
+    results = {s.tool_call.tool_call_id: s.tool_result for s in tools if s.tool_result.content or s.tool_result.error}
+    content = [_tool_result_block(results[call_id]) for call_id in pending if call_id in results]
+    return [{"role": "user", "content": content}] if content else []
 
 
 def _short(text: Any, limit: int) -> str:
@@ -1032,9 +1269,9 @@ def _trial_line(r: dict[str, Any], cap: int) -> str:
 def _digest_text(rows: Sequence[dict[str, Any]], threshold: float, limit: int) -> str:
     """The digest of every trace: a header, then every case with a conversation whose reward is below `threshold`
     (each of its conversations: its file, reward, how it ended, the evaluators' reasons, its size; in the short
-    form, one line per case naming only its failing files), then the cases where
-    every conversation succeeded. Its fields are cut until it fits in `limit` characters; every case that did not
-    succeed is always named (when even their names do not fit, the digest says how many lines are left out)."""
+    form, one line per case naming only its failing files), then the cases where every conversation succeeded. Its
+    fields are cut until it fits in `limit` characters; every case that did not succeed is always named (when even their
+    names do not fit, the digest says how many lines are left out)."""
     by_case: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by_case.setdefault(r["case"], []).append(r)
@@ -1148,14 +1385,18 @@ def _cell(x: float | None) -> str:
 
 
 def _shown(c: CandidateSummary, metric: str) -> str:
-    """A metric as the versions table shows it: the fit's estimate the ranking used, then the measured mean over the
-    version's train cases (`0.84 (measured 0.9)`); the measured mean alone when there is no estimate (no usable fit, a
-    flagged metric, an ineligible version)."""
+    """A metric as the versions table shows it: the value the ranking used, then the measured mean over the version's
+    train cases. The value used is the fit's estimate (`0.84 (measured 0.9)`), or without one the adjusted mean (its
+    N/A cases filled in from the other versions), marked so the two can't be confused (`0.65 adjusted (measured
+    0.9)`) and shown only when it differs from the measured mean; the measured mean alone otherwise (no N/A case
+    filled in, an ineligible version)."""
     measured = c.measured[metric].mean if metric in c.measured else None
-    if metric not in c.estimates:
-        return _cell(measured)
-    estimate = _cell(c.estimates[metric].mean)
-    return estimate if measured is None else f"{estimate} (measured {_cell(measured)})"
+    if metric in c.estimates:
+        estimate = _cell(c.estimates[metric].mean)
+        return estimate if measured is None else f"{estimate} (measured {_cell(measured)})"
+    shown = _cell(measured)
+    adjusted = _cell(c.adjusted_means[metric]) if metric in c.adjusted_means else shown
+    return shown if adjusted == shown else f"{adjusted} adjusted (measured {shown})"
 
 
 def _text_files(names: Sequence[str]) -> dict[str, str]:
@@ -1180,7 +1421,9 @@ def _guard(
 
     In order: a key outside the block is dropped; a value equal to the parent's is left out (nothing to change); a
     value `space.validate` refuses (over its `size_cap`, a `SKILL.md` that changes its `name`, invalid JSON) is
-    dropped; a value that leaks a shown train trial (`_leak`) is dropped.
+    dropped; a value that leaks a shown train trial (`_leak`) is dropped. A value whose check raises anything else
+    (`RecursionError` on deeply nested JSON or YAML, say) is dropped too, with the error as its reason and a warning
+    logged.
     """
     shown = [
         t
@@ -1202,11 +1445,21 @@ def _guard(
         if value == parent.get(key):
             continue
         try:
-            request.space.validate({**parent, key: value})
-        except ValueError as error:
-            dropped[key] = str(error)
+            try:
+                request.space.validate({**parent, key: value})
+            except ValueError as error:
+                dropped[key] = str(error)
+                continue
+            leak = _leak(value, parent.get(key), names, sources)
+        except Exception as error:  # noqa: BLE001 - a value that can't be checked is dropped, never proposed
+            dropped[key] = f"could not be checked: {type(error).__name__}: {error}"[:300]
+            logger.warning(
+                "key=<%s>, error_type=<%s> | dropped a submitted value that could not be checked",
+                key,
+                type(error).__name__,
+                exc_info=True,
+            )
             continue
-        leak = _leak(value, parent.get(key), names, sources)
         if leak is not None:
             dropped[key] = leak
             screened.append(key)
@@ -1266,6 +1519,27 @@ def _leak(value: str, held: Any, names: Sequence[str], sources: Sequence[str]) -
                 if text[i : i + n] in runs:
                     return f"copies {n} characters from a shown trial verbatim: {text[i : i + n]!r}"
     return None
+
+
+class _TransientRetry(ModelRetryStrategy):
+    """Strands' retry of a failed model call, with its exponential backoff (`_MODEL_ATTEMPTS` tries in all), extended
+    from throttling to the other errors a trial is re-run for (`classify`) except credential errors: the model
+    service's own errors, also inside a streamed response, and a lost connection. Each failure with one of these goes
+    to `on_retry`. Anything else is raised at once: no access to the model, an invalid model id, or credentials that
+    are missing or expired (`is_credential_error`), which waiting can't fix."""
+
+    def __init__(self, on_retry: Callable[[Exception], None]) -> None:
+        super().__init__(max_attempts=_MODEL_ATTEMPTS, initial_delay=_RETRY_DELAY, max_delay=_MAX_RETRY_DELAY)
+        self._on_retry = on_retry
+
+    def is_retryable(self, exception: Exception) -> bool:
+        """Whether the failed model call is tried again after a wait, while tries remain."""
+        retryable = super().is_retryable(exception) or (
+            classify(exception) is TrialStatus.INFRASTRUCTURE_INVALID and not is_credential_error(exception)
+        )
+        if retryable:
+            self._on_retry(exception)
+        return retryable
 
 
 def _agent_usage(agent: Agent, seconds: float, model_id: str | None) -> Usage:

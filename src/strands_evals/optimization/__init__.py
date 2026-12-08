@@ -29,6 +29,7 @@ from ..types.optimization import (
     ObservationOutcome,
     PairedComparison,
     Patch,
+    PickOutcome,
     ProposalOutcome,
     Range,
     SplitName,
@@ -42,16 +43,16 @@ from ..types.optimization import (
     Values,
 )
 from .candidate import Candidate
-from .declaration.files import FileText, JsonField, SkillLibrary
-from .declaration.markers import Choice, Component, Float, Int, OneOf, TextValue, choice, component
+from .declaration.files import DynamicSkillLibrary, FileText, JsonField, SkillLibrary
+from .declaration.markers import Choice, Component, Float, Int, JsonChoice, OneOf, TextValue, choice, component
 from .declaration.space import FileSource, Marker, ParamInfo, ParamKind, Space
 from .declaration.tools import ToolDescriptions, tool_descriptions
 from .declaration.tunable import BuildContext, TunableFactory, tunable
 from .end_phase import FinalPick
 from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn
 from .execution.status import InfrastructureError
-from .optimizer import Optimizer
-from .result import CandidateView, Grain, OptimizationResult
+from .optimizer import Optimizer, ProposerError
+from .result import AgentSpend, CandidateView, Grain, OptimizationResult, RunCost, Spend
 from .score_model.bayesbench import BayesBenchModel
 from .score_model.design import design
 from .score_model.effects import effects
@@ -81,6 +82,7 @@ from .setup.budget import Budget
 from .setup.splits import Split
 
 __all__ = [
+    "AgentSpend",
     "Alternate",
     "Assessment",
     "AtLeast",
@@ -99,6 +101,7 @@ __all__ = [
     "Component",
     "Constraint",
     "Criteria",
+    "DynamicSkillLibrary",
     "EnvironmentFn",
     "Estimate",
     "Evidence",
@@ -113,6 +116,7 @@ __all__ = [
     "Int",
     "IterationRecord",
     "Joint",
+    "JsonChoice",
     "JsonField",
     "LabelOutcome",
     "LowerBound",
@@ -136,13 +140,16 @@ __all__ = [
     "ParamKind",
     "Pareto",
     "Patch",
+    "PickOutcome",
     "PickRule",
     "ProposalOutcome",
     "ProposalRequest",
     "Proposer",
+    "ProposerError",
     "Range",
     "Reflection",
     "RolloutFn",
+    "RunCost",
     "Schedule",
     "ScheduleContext",
     "ScoreModel",
@@ -151,6 +158,7 @@ __all__ = [
     "SelectionContext",
     "SkillLibrary",
     "Space",
+    "Spend",
     "Split",
     "SplitName",
     "Step",

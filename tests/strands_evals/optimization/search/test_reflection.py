@@ -1,7 +1,9 @@
 """Tests for `Reflection`'s tools (the confined shell, the submit tool, the output cap) and its case-name screen."""
 
+import json
 import os
 import select
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -96,10 +98,35 @@ def test_shell_runs_in_the_work_folder(folders):
 
 
 @posix_only
-def test_shell_keeps_the_process_environment(folders, monkeypatch):
-    monkeypatch.setenv("REFLECTION_TEST_VAR", "kept")
+def test_shell_gets_only_path_and_the_locale_from_the_process_environment(folders, monkeypatch):
+    locale = ["LANG", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"]
+    for name in locale:
+        monkeypatch.setenv(name, "C")
+    for name in ("AWS_SECRET_ACCESS_KEY", "REFLECTION_TEST_VAR", "LC_SMUGGLED"):
+        monkeypatch.setenv(name, "fake-secret")
+    monkeypatch.setenv("OLDPWD", folders.other)
     shell = _confined_shell(folders.work, folders.roots, [])
-    assert shell(command="echo $REFLECTION_TEST_VAR").startswith("kept\n")
+    out = shell(command="env | cut -d= -f1")
+    names = set(out.removesuffix("\n[exit code 0]").split()) - {"PWD", "SHLVL", "_"}  # set by bash itself
+    assert names == {"PATH", "HOME", "TMPDIR", *locale}
+
+
+@posix_only
+def test_shell_runs_grep_cat_and_python_with_that_environment(folders, monkeypatch):
+    monkeypatch.setenv("PATH", os.pathsep.join([os.path.dirname(sys.executable), os.environ.get("PATH", os.defpath)]))
+    shell = _confined_shell(folders.work, folders.roots, [])
+    python = os.path.basename(sys.executable)
+    out = shell(command=f"printf 'a\\nb\\n' > f.txt; grep b f.txt; cat f.txt | wc -l; {python} -c 'print(\"ok\")'")
+    assert out.split() == ["b", "2", "ok", "[exit", "code", "0]"]
+
+
+@posix_only
+def test_shell_env_adds_and_replaces_variables_but_never_home_tmpdir_or_oldpwd(folders, monkeypatch):
+    monkeypatch.setenv("LANG", "C")
+    given = {"GIVEN": "given", "LANG": "en_US.UTF-8", "HOME": "/x", "TMPDIR": "/x", "OLDPWD": folders.other}
+    shell = _confined_shell(folders.work, folders.roots, [], shell_env=given)
+    out = shell(command='echo "$GIVEN $LANG $HOME $TMPDIR ${OLDPWD-unset}"')
+    assert out.startswith(f"given en_US.UTF-8 {folders.work} {folders.work} unset\n")
 
 
 @posix_only
@@ -185,7 +212,7 @@ def test_submit_reads_files_in_the_work_folder(folders):
     with open(os.path.join(folders.work, "prompt.txt"), "w") as f:
         f.write("  New prompt.\n")
     submitted = {}
-    submit = _submit_tool(folders.work, submitted, {}, [])
+    submit = _submit_tool(folders.work, submitted, ["system_prompt"], {}, [])
     out = submit(file_path_dict={"system_prompt": "prompt.txt"})
     assert out == "Parameters submitted successfully: system_prompt (11 chars)"
     assert submitted == {"system_prompt": "New prompt."}
@@ -201,15 +228,15 @@ def test_submit_reads_files_in_the_work_folder(folders):
         ("\n  Indented.\n", "Indented, again.", "\n  Indented, again.\n"),  # leading whitespace too
         ("\n  Indented.\n", "\n  Indented.\n", "\n  Indented.\n"),  # unchanged, whatever its edges
         ("\n", "", "\n"),  # a parent of whitespace alone: an empty rewrite is unchanged
+        ("", "", ""),  # an empty parent too
         ("\n", "Text.", "Text.\n"),
-        ("Old.\n", "", "\n"),  # an empty value is kept (validation decides)
     ],
 )
 def test_submit_takes_the_parents_trailing_whitespace(folders, parent, written, expected):
     with open(os.path.join(folders.work, "value.txt"), "w") as f:
         f.write(written)
     submitted = {}
-    _submit_tool(folders.work, submitted, {"prompt": parent}, [])(file_path_dict={"prompt": "value.txt"})
+    _submit_tool(folders.work, submitted, ["prompt"], {"prompt": parent}, [])(file_path_dict={"prompt": "value.txt"})
     assert submitted == {"prompt": expected}
 
 
@@ -222,7 +249,7 @@ def test_submit_rejects_a_file_outside_the_work_folder(folders, where):
     if where == "symlink":
         os.symlink(outside_file, os.path.join(folders.work, "link.txt"))
     submitted = {}
-    out = _submit_tool(folders.work, submitted, {}, [])(file_path_dict={"system_prompt": path})
+    out = _submit_tool(folders.work, submitted, ["system_prompt"], {}, [])(file_path_dict={"system_prompt": path})
     assert out.startswith(f"Errors:\nsystem_prompt: {path} is not in your working folder")
     assert submitted == {}
 
@@ -231,9 +258,19 @@ def test_submit_is_all_or_nothing(folders):
     with open(os.path.join(folders.work, "a.txt"), "w") as f:
         f.write("a")
     submitted = {"earlier": "kept"}
-    out = _submit_tool(folders.work, submitted, {}, [])(file_path_dict={"a": "a.txt", "b": "missing.txt"})
+    out = _submit_tool(folders.work, submitted, ["a", "b"], {}, [])(file_path_dict={"a": "a.txt", "b": "missing.txt"})
     assert out.startswith("Errors:\nb: file not found:")
     assert submitted == {"earlier": "kept"}
+
+
+def test_submit_reports_an_empty_mapping_instead_of_success(folders):
+    submitted, rejected = {"earlier": "kept"}, []
+    out = _submit_tool(folders.work, submitted, ["prompt", "tone"], {}, rejected)(file_path_dict={})
+    assert out == (
+        "Errors:\nfile_path_dict is empty, so nothing was submitted. Name each value to change, mapped to its file in "
+        "your working folder (the parameters are `prompt`, `tone`); to change nothing, don't submit."
+    )
+    assert submitted == {"earlier": "kept"} and rejected == []  # reported like a bad file, not a refused value
 
 
 @pytest.mark.parametrize(
@@ -246,7 +283,7 @@ def test_submit_refuses_a_value_with_a_versions_header(folders, header):
     with open(os.path.join(folders.work, "b.txt"), "w") as f:
         f.write("Searches.")
     submitted, rejected = {"earlier": "kept"}, []
-    out = _submit_tool(folders.work, submitted, {}, rejected)(file_path_dict={"a": "a.txt", "b": "b.txt"})
+    out = _submit_tool(folders.work, submitted, ["a", "b"], {}, rejected)(file_path_dict={"a": "a.txt", "b": "b.txt"})
     first = header.splitlines()[0]
     reason = (
         f"it holds a version's header from the versions folder (`{first}` and the results below it), which is not "
@@ -263,9 +300,56 @@ def test_submit_takes_a_value_that_only_looks_like_a_header(folders, text):
     with open(os.path.join(folders.work, "a.txt"), "w") as f:
         f.write(text)
     submitted, rejected = {}, []
-    _submit_tool(folders.work, submitted, {}, rejected)(file_path_dict={"a": "a.txt"})
+    _submit_tool(folders.work, submitted, ["a"], {}, rejected)(file_path_dict={"a": "a.txt"})
     assert submitted == {"a": text}
     assert rejected == []
+
+
+@pytest.mark.parametrize("name", ["system_prompt", "skills_triage_SKILL.md"])
+def test_submit_refuses_a_name_that_is_not_a_parameter(folders, name):
+    """Names are checked before files: the wrong name's missing file isn't reported, and the good value isn't taken."""
+    with open(os.path.join(folders.work, "p.txt"), "w") as f:
+        f.write("New prompt.")
+    submitted, rejected = {"earlier": "kept"}, []
+    submit = _submit_tool(folders.work, submitted, ["prompt", "skills/triage/SKILL.md"], {}, rejected)
+    out = submit(file_path_dict={"prompt": "p.txt", name: "missing.txt"})
+    reason = (
+        "not one of the parameters to rewrite. Submit each value under its exact name, as your task message gives it, "
+        "and leave any other name out"
+    )
+    assert (
+        out
+        == f"Refused, nothing was submitted:\n{name}: {reason}\nThe parameters are `prompt`, `skills/triage/SKILL.md`."
+    )
+    assert submitted == {"earlier": "kept"}
+    assert rejected == [{name: reason}]  # the list is said once to the agent, not recorded per name
+
+
+def test_submit_lists_the_parameters_once_however_many_names_are_wrong(folders):
+    keys = [f"skills/skill-{i:02d}/SKILL.md" for i in range(20)]
+    rejected = []
+    submit = _submit_tool(folders.work, {}, keys, {}, rejected)
+    out = submit(file_path_dict={f"skills_skill-{i:02d}_SKILL.md": "x.txt" for i in range(20)})
+    assert out.count("`skills/skill-00/SKILL.md`") == 1 and len(out) < 4000  # was 14,251 with the list per name
+    (reasons,) = rejected
+    assert len(reasons) == 20 and all(len(r) < 300 for r in reasons.values())  # each fits state["rejected"]'s cap
+
+
+@pytest.mark.parametrize(("parent", "written"), [({"prompt": "Old.\n"}, ""), ({"prompt": "Old."}, "  \n\n"), ({}, "")])
+def test_submit_refuses_an_empty_file(folders, parent, written):
+    for name, text in {"p.txt": written, "t.txt": "warm"}.items():
+        with open(os.path.join(folders.work, name), "w") as f:
+            f.write(text)
+    submitted, rejected = {}, []
+    submit = _submit_tool(folders.work, submitted, ["prompt", "tone"], parent, rejected)
+    out = submit(file_path_dict={"prompt": "p.txt", "tone": "t.txt"})
+    reason = (
+        "the file is empty or holds only whitespace. Write the complete new value to it and submit again, or leave "
+        "this name out to keep the current value"
+    )
+    assert out == f"Refused, nothing was submitted:\nprompt: {reason}"
+    assert submitted == {}
+    assert rejected == [{"prompt": reason}]
 
 
 def test_cap_tool_output_cuts_long_text(monkeypatch):
@@ -360,6 +444,50 @@ def test_success_threshold_must_be_a_number_or_none(threshold):
 def test_success_threshold_must_be_in_0_1(threshold):
     with pytest.raises(ValueError, match="success_threshold"):
         Reflection(success_threshold=threshold)
+
+
+@pytest.mark.parametrize(
+    "shell_env",
+    [["TOKEN=fake-secret"], {"TOKEN": b"fake-secret"}, {b"TOKEN=fake-secret": "x"}, {"TOKEN=fake-secret": b"x"}],
+)
+def test_shell_env_must_map_strings_to_strings(shell_env):
+    with pytest.raises(TypeError, match="shell_env") as error:
+        Reflection(shell_env=shell_env)
+    assert "fake-secret" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "shell_env",
+    [
+        {"TOKEN=fake-secret": ""},
+        {"TOKEN\0fake-secret": ""},
+        {"TOKEN=X": "fake-secret"},
+        {"TOKEN\0": "fake-secret"},
+        {"T": "fake-secret\0"},
+    ],
+)
+def test_shell_env_must_be_an_environment_a_process_can_take(shell_env):
+    with pytest.raises(ValueError, match="shell_env") as error:
+        Reflection(shell_env=shell_env)
+    assert "fake-secret" not in str(error.value)
+
+
+def test_shell_env_path_must_have_bash_on_it(tmp_path):
+    with pytest.raises(ValueError, match="no bash"):
+        Reflection(shell_env={"PATH": str(tmp_path)})
+
+
+def test_shell_env_is_copied_and_left_out_of_config():
+    given = {"TOKEN": "fake-secret"}
+    proposer = Reflection(shell_env=given)
+    given["TOKEN"] = "changed"
+    assert proposer._shell_env == {"TOKEN": "fake-secret"}
+    assert "TOKEN" not in json.dumps(proposer.config()) and "fake-secret" not in json.dumps(proposer.config())
+
+
+@posix_only
+def test_shell_env_takes_the_whole_process_environment():
+    assert Reflection(shell_env=os.environ)._shell_env == dict(os.environ)
 
 
 def test_observe_keeps_nothing():
@@ -509,7 +637,7 @@ def test_submit_merges_a_second_submission_in_the_same_turn(folders):
         with open(os.path.join(folders.work, name), "w") as f:
             f.write(text)
     submitted = {}
-    submit = _submit_tool(folders.work, submitted, {}, [])
+    submit = _submit_tool(folders.work, submitted, ["prompt", "tone"], {}, [])
     submit(file_path_dict={"prompt": "p.txt", "tone": "t1.txt"})
     submit(file_path_dict={"tone": "t2.txt"})
     assert submitted == {"prompt": "New prompt.", "tone": "warmer"}
@@ -519,9 +647,9 @@ def test_submit_restores_the_parents_whitespace_only_when_it_fits(folders):
     with open(os.path.join(folders.work, "p.txt"), "w") as f:
         f.write("x" * 10)
     submitted = {}
-    _submit_tool(folders.work, submitted, {"p": "old\n"}, [], {"p": 10})(file_path_dict={"p": "p.txt"})
+    _submit_tool(folders.work, submitted, ["p"], {"p": "old\n"}, [], {"p": 10})(file_path_dict={"p": "p.txt"})
     assert submitted == {"p": "x" * 10}  # "x" * 10 + "\n" would be 11, over the cap of 10
-    _submit_tool(folders.work, submitted, {"p": "old\n"}, [], {"p": 11})(file_path_dict={"p": "p.txt"})
+    _submit_tool(folders.work, submitted, ["p"], {"p": "old\n"}, [], {"p": 11})(file_path_dict={"p": "p.txt"})
     assert submitted == {"p": "x" * 10 + "\n"}
 
 
