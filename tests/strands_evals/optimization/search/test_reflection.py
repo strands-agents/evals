@@ -427,6 +427,26 @@ def test_max_tokens_must_be_at_least_1(max_tokens):
         Reflection(max_tokens=max_tokens)
 
 
+@pytest.mark.parametrize(
+    ("setting", "value", "error", "message"),
+    [
+        ("model_attempts", 0, ValueError, "must be 1 or more"),
+        ("model_attempts", 2.0, TypeError, "must be an integer"),
+        ("model_attempts", True, TypeError, "must be an integer"),
+        ("max_retry_delay", -1, ValueError, "must be 0 or more"),
+        ("max_retry_delay", "240", TypeError, "must be an integer"),
+    ],
+)
+def test_retry_settings_are_checked(setting, value, error, message):
+    with pytest.raises(error, match=rf"Reflection\({setting}=\.\.\.\) {message}"):
+        Reflection(**{setting: value})
+
+
+def test_retry_settings_are_not_in_config():
+    """They change only whether a call fails, so a run may resume with other values."""
+    assert Reflection(model_attempts=2, max_retry_delay=10).config() == Reflection().config()
+
+
 @pytest.mark.parametrize("threshold", [True, "0.5"])
 def test_success_threshold_must_be_a_number_or_none(threshold):
     with pytest.raises(TypeError, match="success_threshold"):
