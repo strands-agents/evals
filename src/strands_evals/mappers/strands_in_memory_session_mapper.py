@@ -261,11 +261,13 @@ class StrandsInMemorySessionMapper(SessionMapper):
 
             tool_result = item["toolResult"]
             result_text = join_tool_result_content(tool_result.get("content"))
+            # Strands marks a failed tool with status "error"; a tool's own "error" key wins.
+            error = tool_result.get("error") or ("error" if tool_result.get("status") == "error" else None)
 
             result.append(
                 ToolResultContent(
                     content=result_text,
-                    error=tool_result.get("error"),
+                    error=error,
                     tool_call_id=tool_result.get("toolUseId"),
                 )
             )
@@ -446,7 +448,7 @@ class StrandsInMemorySessionMapper(SessionMapper):
                         tool_arguments = self._parse_json_attr(event_attributes, "content", "{}")
                     elif event.name == "gen_ai.choice":
                         message_list = self._parse_json_attr(event_attributes, "message")
-                        tool_result_content = message_list[0].get("text", "") if message_list else ""
+                        tool_result_content = join_tool_result_content(message_list)
                 except Exception as e:
                     logger.warning("Failed to process tool event %s: %s", event.name, e)
 
