@@ -38,8 +38,11 @@ class Usage(BaseModel):
     For a trial: the last attempt's spans of the agents the factory built and of everything under them
     (sub-agents), judge spans excluded; every other agent in the attempt (a simulated user) is in
     `benchmark_usage`. On the `build_task` path, or when the factory built something other than a strands
-    `Agent` or multi-agent system, every span in the attempt counts. The same type holds `judge_usage`,
-    `benchmark_usage`, `Patch.usage`, and the run's cost by role and phase (`OptimizationResult.cost`).
+    `Agent` or multi-agent system, every span in the attempt counts. A task whose dict has `usage` (a
+    `Usage`, for an agent that runs outside the process) gives the trial's usage instead of the spans,
+    except `seconds`, which stays the measured duration.
+    The same type holds `judge_usage`, `benchmark_usage`, `Patch.usage`, and the run's cost by role and
+    phase (`OptimizationResult.cost`).
 
     Field names differ from `types.trace.TokenUsage` on purpose: they are the user-facing metric names
     (`USAGE_METRICS`), and `input_tokens` here includes cache tokens, which `TokenUsage.input_tokens`
