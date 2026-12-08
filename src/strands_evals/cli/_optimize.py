@@ -395,6 +395,7 @@ def build_search(space: Space, inputs: Inputs, block_order: Sequence[str] | None
         Block(reflection if text else block.proposer, *keys, name=block.name)
         for (block, keys), text in zip(resolved, is_text, strict=True)
     ]
+    # Names that don't match leave the default order, on purpose: `Optimizer.resume` then reports the changed search.
     if block_order is not None and sorted(block_order) == sorted(block.name or "" for block in blocks):
         blocks.sort(key=lambda block: list(block_order).index(block.name or ""))
     return Search(blocks)

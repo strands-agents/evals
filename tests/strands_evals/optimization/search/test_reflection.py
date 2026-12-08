@@ -1,6 +1,7 @@
 """Tests for `Reflection`'s tools (the confined shell, the submit tool, the output cap) and its case-name screen."""
 
 import json
+import logging
 import os
 import select
 import sys
@@ -399,10 +400,15 @@ def test_the_built_model_keeps_a_lower_output_limit_strands_knows():
     assert Reflection("us.anthropic.claude-3-5-haiku-20241022-v1:0")._model().get_config()["max_tokens"] == 8_192
 
 
-def test_max_tokens_sets_the_built_models_limit():
-    assert Reflection(max_tokens=8_000)._model().get_config()["max_tokens"] == 8_000
-    haiku = Reflection("us.anthropic.claude-3-5-haiku-20241022-v1:0", max_tokens=16_000)  # above its known limit
-    assert haiku._model().get_config()["max_tokens"] == 16_000
+def test_max_tokens_sets_the_built_models_limit(caplog):
+    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.search.reflection"):
+        assert Reflection(max_tokens=8_000)._model().get_config()["max_tokens"] == 8_000
+        assert not caplog.records
+        haiku = Reflection("us.anthropic.claude-3-5-haiku-20241022-v1:0", max_tokens=16_000)  # above its known limit
+        assert haiku._model().get_config()["max_tokens"] == 16_000  # sent as given: Strands' limits can be behind
+        assert haiku._model().get_config()["max_tokens"] == 16_000
+    (record,) = caplog.records  # once per Reflection
+    assert record.getMessage().startswith("max_tokens=<16000>, known_limit=<8192>, model_id=<us.anthropic.claude-3-5")
 
 
 def test_max_tokens_is_not_in_config():

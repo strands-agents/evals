@@ -288,6 +288,7 @@ class Reflection(Proposer):
         self.refused: list[dict[str, Any]] = []
         self._shell_env = env
         self._warned = False
+        self._warned_max_tokens = False
 
     async def propose(self, request: ProposalRequest) -> list[Patch]:
         """Up to `request.n` patches, one agent each, one after another (the optimizer calls a concurrent proposer
@@ -536,6 +537,17 @@ class Reflection(Proposer):
         )
         known = model.get_config().get("max_tokens")  # the limit Strands knows for the model, or None
         if self.max_tokens is not None:
+            # Sent as given even above `known`, since Strands' limits can be behind the model's; Bedrock refuses one
+            # above the model's real limit, so the warning names both.
+            if known is not None and self.max_tokens > known and not self._warned_max_tokens:
+                self._warned_max_tokens = True
+                logger.warning(
+                    "max_tokens=<%d>, known_limit=<%d>, model_id=<%s> | Reflection's max_tokens is above the output "
+                    "limit Strands knows for the model, which Bedrock may refuse",
+                    self.max_tokens,
+                    known,
+                    model.get_config()["model_id"],
+                )
             model.update_config(max_tokens=self.max_tokens)
         elif known is not None and known > _MAX_TOKENS:
             model.update_config(max_tokens=_MAX_TOKENS)

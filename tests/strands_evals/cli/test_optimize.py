@@ -1078,7 +1078,12 @@ def test_resume_takes_new_reflection_limits_and_keeps_them(experiment_path, tmp_
     assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "3"]) == 0
     assert calls == [{"max_tokens": 16000, "model_attempts": 3}]
     saved = json.loads((killed / "cli.json").read_text())
-    assert saved["reflection_max_tokens"] == 16000 and saved["reflection_model_attempts"] == 3
+    keys = ("reflection_max_tokens", "reflection_model_attempts", "reflection_max_retry_delay")
+    assert {key: saved[key] for key in keys} == {
+        "reflection_max_tokens": 16000,
+        "reflection_model_attempts": 3,
+        "reflection_max_retry_delay": None,
+    }
 
 
 class _Reflection(AddInstruction):
