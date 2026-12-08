@@ -153,6 +153,7 @@ def _run(args: argparse.Namespace) -> int:
         pareto=args.pareto,
         constraints=args.constraint_specs or [],
         reflection_model=args.reflection_model,
+        curation_model=args.curation_model,
         search=args.search,
         selection=args.selection,
         score_model=args.score_model,
@@ -203,7 +204,7 @@ def _check_agent_flags(args: argparse.Namespace) -> str | None:
     """Flags that need another flag, or exclude one: exactly one agent route (`--agent`, `--build-task`, `--config`,
     on the command line or in a run file); `--tune` goes with `--config`; `--build-task` with `--space`; `--rollout`
     with `--agent` or `--config`; `--environment` with `--agent`; `--final-pick` replaces `--n-finalists`,
-    `--search` replaces `--reflection-model`."""
+    `--search` replaces `--reflection-model` and `--curation-model`."""
     routes = [
         flag
         for flag, value in (("--agent", args.agent), ("--build-task", args.build_task), ("--config", args.config))
@@ -232,6 +233,8 @@ def _check_agent_flags(args: argparse.Namespace) -> str | None:
         return "--final-pick and --n-finalists: set n_finalists in the FinalPick"
     if args.search is not None and args.reflection_model is not None:
         return "--search and --reflection-model: set the model in the search's Reflection(model=...)"
+    if args.search is not None and args.curation_model is not None:
+        return "--search and --curation-model: set the model in the search's SkillCuration(model=...)"
     return None
 
 
@@ -524,10 +527,13 @@ def _add_run(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentPa
     )
     settings.add_argument("--max-workers", type=int, default=None, metavar="N", help="parallel trials (default: 4)")
     settings.add_argument(
-        "--reflection-model",
+        "--reflection-model", metavar="MODEL_ID", default=None, help="the model rewriting text values"
+    )
+    settings.add_argument(
+        "--curation-model",
         metavar="MODEL_ID",
         default=None,
-        help="the model rewriting text values and curating dynamic skill libraries",
+        help="the model curating a dynamic skill library (--tune skills=dynamic)",
     )
     settings.add_argument("--base-dir", metavar="DIR", default=None, help="parent of run folders")
     settings.add_argument("--name", default=None, help="prefix of the run folder's name")

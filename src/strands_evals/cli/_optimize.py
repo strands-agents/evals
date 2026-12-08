@@ -95,6 +95,7 @@ class Inputs:
     pareto: bool = False
     constraints: list[str] = field(default_factory=list)
     reflection_model: str | None = None
+    curation_model: str | None = None
     search: str | None = None
     selection: str | None = None
     score_model: str | None = None
@@ -343,28 +344,30 @@ def build_objective(inputs: Inputs) -> Objective | None:
 
 
 def build_search(space: Space, inputs: Inputs) -> Search | None:
-    """`--search`'s `Search`; else the default search, with `Reflection(model=...)` on the text keys and
-    `SkillCuration(model=...)` on the dynamic skill libraries when `--reflection-model` is given."""
+    """`--search`'s `Search`; else the default search, with `Reflection(model=...)` on the text keys when
+    `--reflection-model` is given and `SkillCuration(model=...)` on the dynamic skill libraries when
+    `--curation-model` is. Neither flag sets the other proposer's model."""
     if inputs.search is not None:
         if inputs.reflection_model is not None:
-            raise ValueError(
-                "--search and --reflection-model: set the model in the search's Reflection(model=...) or "
-                "SkillCuration(model=...)"
-            )
+            raise ValueError("--search and --reflection-model: set the model in the search's Reflection(model=...)")
+        if inputs.curation_model is not None:
+            raise ValueError("--search and --curation-model: set the model in the search's SkillCuration(model=...)")
         return load_hook(inputs.search, "--search", Search, "a Search")  # type: ignore[no-any-return]
-    reflection_model = inputs.reflection_model
-    if reflection_model is None:
-        return None
-    text = list(dict.fromkeys(info.name for info in space.params() if info.kind == "text"))
-    skills = list(dict.fromkeys(info.name for info in space.params() if info.kind == "skills"))
-    if not text and not skills:
-        raise ValueError("--reflection-model is set, but nothing tuned is text or a dynamic skill library")
     blocks: list[Block] = []
-    if text:
-        blocks.append(Block(Reflection(model=reflection_model), *text))
-    if skills:
-        blocks.append(Block(SkillCuration(model=reflection_model), *skills))
-    return Search(blocks)
+    if inputs.reflection_model is not None:
+        text = list(dict.fromkeys(info.name for info in space.params() if info.kind == "text"))
+        if not text:
+            raise ValueError(
+                "--reflection-model is set, but nothing tuned is text (--curation-model sets the model that "
+                "curates a dynamic skill library)"
+            )
+        blocks.append(Block(Reflection(model=inputs.reflection_model), *text))
+    if inputs.curation_model is not None:
+        skills = list(dict.fromkeys(info.name for info in space.params() if info.kind == "skills"))
+        if not skills:
+            raise ValueError("--curation-model is set, but no dynamic skill library is tuned (--tune skills=dynamic)")
+        blocks.append(Block(SkillCuration(model=inputs.curation_model), *skills))
+    return Search(blocks) if blocks else None
 
 
 def agent_arguments(inputs: Inputs) -> dict[str, Any]:
@@ -525,6 +528,8 @@ _PATH_KEYS = ("experiment", "config", "base_dir")
 _EXCLUSIVE = (
     ("search", "reflection_model"),
     ("reflection_model", "search"),
+    ("search", "curation_model"),
+    ("curation_model", "search"),
     ("final_pick", "n_finalists"),
     ("n_finalists", "final_pick"),
     ("objective_specs", "pareto"),
@@ -562,7 +567,8 @@ def apply_run_file(path: Path, parser: argparse.ArgumentParser, args: argparse.N
     are dropped, those that do are kept (with `--agent`: `rollout`, `environment`; with `--build-task`: the other
     of `build_task` / `space`; with `--config`, or `--agent` naming an agent file: `tune`, `tune_instructions`,
     `rollout`). Likewise a flag that excludes
-    another replaces the file's value of it (`--search` / `reflection_model`, `--final-pick` / `n_finalists`,
+    another replaces the file's value of it (`--search` / `reflection_model` and `curation_model`, `--final-pick` /
+    `n_finalists`,
     `--objective` / `pareto`). Paths
     (`experiment`, `config`, `base_dir`) and path-form `MODULE:ATTR`s resolve against the file's folder; dotted
     modules import from the working directory, as on the command line.

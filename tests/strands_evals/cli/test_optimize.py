@@ -89,6 +89,7 @@ def test_run_saves_its_inputs_and_prints_the_result(experiment_path, tmp_path, c
         "pareto": False,
         "constraints": ["tokens<=450"],
         "reflection_model": None,
+        "curation_model": None,
         "search": None,
         "selection": None,
         "score_model": None,
@@ -472,6 +473,7 @@ def test_an_objective_hook_must_be_an_objective_and_alone(experiment_path, tmp_p
     [
         (["--final-pick", f"{AGENTS}:final_pick", "--n-finalists", "2"], "--final-pick and --n-finalists"),
         (["--search", f"{AGENTS}:search", "--reflection-model", "m"], "--search and --reflection-model"),
+        (["--search", f"{AGENTS}:search", "--curation-model", "m"], "--search and --curation-model"),
         (["--space", f"{AGENTS}:space"], "--build-task and --space go together"),
     ],
 )
@@ -911,6 +913,7 @@ def test_ctrl_c_while_printing_says_the_run_finished(experiment_path, tmp_path, 
     ("file_key", "flag"),
     [
         ('reflection_model = "some-model"\n', ["--search", f"{AGENTS}:search"]),
+        ('curation_model = "some-model"\n', ["--search", f"{AGENTS}:search"]),
         ("n_finalists = 3\n", ["--final-pick", f"{AGENTS}:final_pick"]),
     ],
 )
@@ -1459,18 +1462,39 @@ def test_a_run_files_dynamic_skills_table_reaches_the_run(
     assert json.loads((_only_run(tmp_path) / "cli.json").read_text())["tune"] == ["skills=dynamic"]
 
 
-@pytest.mark.parametrize(("extra", "reflections"), [([], ["some-model"]), (["--no-tune-instructions"], [])])
-def test_reflection_model_reaches_the_curator_of_a_dynamic_library(
-    experiment_path, tmp_path, monkeypatch, capsys, extra, reflections
+@pytest.mark.parametrize(
+    ("flags", "reflections", "curations"),
+    [
+        ([], [], []),
+        (["--reflection-model", "a"], ["a"], []),  # the curator keeps its default model
+        (["--curation-model", "b"], [], ["b"]),
+        (["--reflection-model", "a", "--curation-model", "b"], ["a"], ["b"]),
+    ],
+)
+def test_each_proposers_model_has_its_own_flag(
+    experiment_path, tmp_path, monkeypatch, capsys, scripted_text_proposer, flags, reflections, curations
 ):
     models: dict[str, list] = {"reflection": [], "curation": []}
+    monkeypatch.setattr("strands_evals.optimization.search.blocks.SkillCuration", NoCuration)
     monkeypatch.setattr(
         _optimize, "Reflection", lambda model=None: models["reflection"].append(model) or AddInstruction()
     )
     monkeypatch.setattr(_optimize, "SkillCuration", lambda model=None: models["curation"].append(model) or NoCuration())
     config = _write_skills_config(tmp_path)
-    args = _config_args(
-        experiment_path, config, tmp_path, "--tune", "skills=dynamic", "--reflection-model", "some-model", *extra
-    )
-    assert main(args) == 0
-    assert models == {"reflection": reflections, "curation": ["some-model"]}
+    assert main(_config_args(experiment_path, config, tmp_path, "--tune", "skills=dynamic", *flags)) == 0
+    assert models == {"reflection": reflections, "curation": curations}
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (
+            ["--tune", "skills=dynamic", "--no-tune-instructions", "--reflection-model", "a"],
+            "--reflection-model is set, but nothing tuned is text (--curation-model sets the model",
+        ),
+        (["--curation-model", "b"], "--curation-model is set, but no dynamic skill library is tuned"),
+    ],
+)
+def test_a_model_flag_with_nothing_for_its_proposer_is_an_error(experiment_path, tmp_path, capsys, flags, message):
+    assert main(_config_args(experiment_path, _write_skills_config(tmp_path), tmp_path, *flags)) == 2
+    assert message in capsys.readouterr().err
