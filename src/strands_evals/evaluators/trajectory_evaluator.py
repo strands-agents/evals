@@ -6,8 +6,8 @@ from typing_extensions import Any
 
 from ..tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
-from ._trace_index import TraceIndex
 from ._judge_tools import JudgeToolGuard
+from ._trace_index import TraceIndex
 from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.case_prompt_template import compose_test_prompt
 from .prompt_templates.prompt_templates import judge_trajectory_template_tools as SYSTEM_PROMPT
@@ -80,7 +80,8 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
             model=self.model,
             system_prompt=self.system_prompt,
             tools=[*self._tools, *disclosure_tools],
-            callback_handler=None, plugins=[JudgeToolGuard()],
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         result = evaluator_agent(evaluation_prompt, structured_output_model=EvaluationOutput)
         return [cast(EvaluationOutput, result.structured_output)]
@@ -102,7 +103,8 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
             model=self.model,
             system_prompt=self.system_prompt,
             tools=[*self._tools, *disclosure_tools],
-            callback_handler=None, plugins=[JudgeToolGuard()],
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         result = await evaluator_agent.invoke_async(evaluation_prompt, structured_output_model=EvaluationOutput)
         return [cast(EvaluationOutput, result.structured_output)]

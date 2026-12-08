@@ -7,8 +7,8 @@ from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.trace import EvaluationLevel, SessionLevelInput
-from ._trace_index import TraceIndex
 from ._judge_tools import JudgeToolGuard
+from ._trace_index import TraceIndex
 from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.goal_success_rate import get_assertion_template, get_template
 
@@ -107,7 +107,13 @@ class GoalSuccessRateEvaluator(Evaluator[InputT, OutputT]):
         prompt, tools = self._render_with_disclosure(
             evaluation_case, lambda idx: self._format_prompt(session_input, idx)
         )
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()])
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = evaluator_agent(prompt, structured_output_model=GoalSuccessRating)
         rating = cast(GoalSuccessRating, result.structured_output)
         normalized_score = self._score_mapping[rating.score]
@@ -130,7 +136,11 @@ class GoalSuccessRateEvaluator(Evaluator[InputT, OutputT]):
             evaluation_case, lambda idx: self._format_assertion_prompt(session_input, evaluation_case, idx)
         )
         evaluator_agent = Agent(
-            model=self.model, system_prompt=self.assertion_system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()]
+            model=self.model,
+            system_prompt=self.assertion_system_prompt,
+            tools=tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         result = evaluator_agent(prompt, structured_output_model=GoalSuccessAssertionRating)
         rating = cast(GoalSuccessAssertionRating, result.structured_output)

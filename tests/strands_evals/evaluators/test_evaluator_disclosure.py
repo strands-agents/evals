@@ -35,6 +35,7 @@ from strands_evals.types.trace import (
     SpanInfo,
     ToolCall,
     ToolExecutionSpan,
+    ToolLevelInput,
     ToolResult,
     Trace,
 )
@@ -182,7 +183,7 @@ def test_render_disclosure_path_swaps_prompt_and_adds_three_tools():
         lambda idx: _OVERFLOW_PROBE if idx is None else ev._disclosed_trace_section(idx),
     )
     assert prompt != _OVERFLOW_PROBE
-    assert "too large to inline" in prompt
+    assert "Read it through the trace tools" in prompt
     tool_names = {getattr(t, "tool_name", getattr(t, "__name__", "")) for t in tools}
     assert {"list_spans", "get_span", "search_spans"} == tool_names
 
@@ -218,7 +219,7 @@ def test_trajectory_overflow_adds_disclosure_tools(mock_agent_class):
     assert {"list_spans", "get_span", "search_spans"} <= tool_names
     # The judge is handed the overview, not the inlined multi-hundred-K-token trajectory.
     prompt = mock_agent.call_args[0][0]
-    assert "too large to inline" in prompt
+    assert "Read it through the trace tools" in prompt
 
 
 @patch("strands_evals.evaluators.trajectory_evaluator.Agent")
@@ -234,7 +235,7 @@ def test_trajectory_never_inlines_on_overflow(mock_agent_class):
     assert not ({"list_spans", "get_span", "search_spans"} & tool_names)
     # "never" restores today's behavior: the full trajectory is inlined, so a real
     # overflow reaches the judge, which raises its own context-length error.
-    assert "too large to inline" not in mock_agent.call_args[0][0]
+    assert "Read it through the trace tools" not in mock_agent.call_args[0][0]
 
 
 # --- every judge forwards the disclosure tools to its Agent -----------------
@@ -322,11 +323,10 @@ def test_default_inlines_even_on_overflow(mock_agent_class):
 def test_tool_level_renders_each_prompt_once():
     ev = ToolSelectionAccuracyEvaluator(disclosure="auto")
     with patch.object(ev, "_format_tool_level_prompt", side_effect=lambda ti, idx=None: f"prompt {ti}") as fmt:
-        prompts, tools = ev._tool_level_prompts(_case(_small_session()), [1, 2, 3])
+        rows = ev._tool_level_prompts(_case(_small_session()), [1, 2, 3])
     # The size check and the judge call share one render per tool input.
     assert fmt.call_count == 3
-    assert prompts == ["prompt 1", "prompt 2", "prompt 3"]
-    assert tools == []
+    assert rows == [("prompt 1", []), ("prompt 2", []), ("prompt 3", [])]
 
 
 def test_tool_level_skips_the_size_check_without_a_session():
@@ -335,9 +335,9 @@ def test_tool_level_skips_the_size_check_without_a_session():
         patch.object(ev, "_format_tool_level_prompt", side_effect=lambda ti, idx=None: "p"),
         patch.object(ev, "_resolve_disclosure_index") as resolve,
     ):
-        prompts, tools = ev._tool_level_prompts(_case(["step one"]), [1, 2])
+        rows = ev._tool_level_prompts(_case(["step one"]), [1, 2])
     resolve.assert_not_called()
-    assert prompts == ["p", "p"] and tools == []
+    assert rows == [("p", []), ("p", [])]
 
 
 def test_skill_instruction_serializes_trajectory_once_per_case():
@@ -362,3 +362,65 @@ def test_skill_selection_always_does_not_build_the_inline_context():
     assert ctx.call_count == 1
     assert ctx.call_args[0][1] is not None
     assert {getattr(t, "tool_name", "") for t in tools} == {"list_spans", "get_span", "search_spans"}
+
+
+# --- per-decision scoping of the disclosed index -------------------------------
+
+
+def _multi_tool_session() -> Session:
+    """One trace with an agent span and three sequential tool calls."""
+    spans = [
+        AgentInvocationSpan(
+            span_info=_span_info(0),
+            user_prompt="Refund ticket TKT-1042.",
+            agent_response="done",
+            available_tools=[],
+        )
+    ]
+    for second, tool_name in ((1, "lookup_ticket"), (3, "issue_refund"), (5, "notify_customer")):
+        spans.append(
+            ToolExecutionSpan(
+                span_info=_span_info(second),
+                tool_call=ToolCall(name=tool_name, arguments={}),
+                tool_result=ToolResult(content=f"{tool_name} ok"),
+            )
+        )
+    return Session(traces=[Trace(spans=spans, trace_id="t1", session_id="s1")], session_id="s1")
+
+
+def test_tool_level_disclosure_scopes_each_row_to_its_prior_spans():
+    """Each judged call's trace tools expose only the spans before it: no hindsight.
+
+    Inline, row k's history contains only what preceded tool call k; the disclosed
+    index must honor the same boundary, or the judge of an early call reads the
+    later spans and the final outcome and scores the decision with hindsight.
+    """
+    session = _multi_tool_session()
+    tool_spans = session.traces[0].spans[1:]
+    tool_inputs = [
+        ToolLevelInput(
+            span_info=span.span_info,
+            available_tools=[],
+            tool_execution_details=span,
+            session_history=[],
+        )
+        for span in tool_spans
+    ]
+    ev = ToolSelectionAccuracyEvaluator(disclosure="always")
+
+    rows = ev._tool_level_prompts(_case(session), tool_inputs)
+
+    assert len(rows) == 3
+    # tools[0] is list_spans (see TraceIndex.tools); call it as the judge would.
+    overviews = [tools[0](offset=0) for _, tools in rows]
+    # Row 0 (lookup_ticket): only the agent span precedes it.
+    assert "lookup_ticket(" not in overviews[0]
+    assert "issue_refund" not in overviews[0]
+    # Row 1 (issue_refund): sees lookup_ticket, not itself, not the later call.
+    assert "lookup_ticket" in overviews[1]
+    assert "issue_refund" not in overviews[1]
+    assert "notify_customer" not in overviews[1]
+    # Row 2 (notify_customer): sees both earlier calls, not itself.
+    assert "lookup_ticket" in overviews[2]
+    assert "issue_refund" in overviews[2]
+    assert "notify_customer" not in overviews[2]

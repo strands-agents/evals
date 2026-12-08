@@ -247,7 +247,11 @@ class SkillInstructionFollowingEvaluator(Evaluator[InputT, OutputT]):
                 continue
             prompt = self._build_prompt(skill, evaluation_case, trajectory)
             evaluator_agent = Agent(
-                model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()]
+                model=self.model,
+                system_prompt=self.system_prompt,
+                tools=tools,
+                callback_handler=None,
+                plugins=[JudgeToolGuard()],
             )
             result = evaluator_agent(prompt, structured_output_model=SkillFollowingRating)
             rating = cast(SkillFollowingRating, result.structured_output)
@@ -268,7 +272,11 @@ class SkillInstructionFollowingEvaluator(Evaluator[InputT, OutputT]):
                 continue
             prompt = self._build_prompt(skill, evaluation_case, trajectory)
             evaluator_agent = Agent(
-                model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()]
+                model=self.model,
+                system_prompt=self.system_prompt,
+                tools=tools,
+                callback_handler=None,
+                plugins=[JudgeToolGuard()],
             )
             result = await evaluator_agent.invoke_async(prompt, structured_output_model=SkillFollowingRating)
             rating = cast(SkillFollowingRating, result.structured_output)

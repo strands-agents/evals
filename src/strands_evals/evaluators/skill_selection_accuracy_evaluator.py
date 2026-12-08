@@ -12,8 +12,8 @@ from ..extractors.skills import (
     parse_available_skills,
 )
 from ..types.evaluation import NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
-from ._trace_index import TraceIndex
 from ._judge_tools import JudgeToolGuard
+from ._trace_index import TraceIndex
 from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.skill_selection_accuracy import get_template
 from .prompt_templates.trajectory_prompt_template import serialize_trajectory
@@ -152,7 +152,13 @@ class SkillSelectionAccuracyEvaluator(Evaluator[InputT, OutputT]):
         whole trajectory on top of it, growing every request. `tools` carries the trace-disclosure
         tools when the trajectory is read on demand instead of inlined.
         """
-        return Agent(model=self.model, system_prompt=self.system_prompt, tools=tools or [], callback_handler=None, plugins=[JudgeToolGuard()])
+        return Agent(
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=tools or [],
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
 
     def _judge(self, prompt: str, tools: list | None = None) -> SkillSelectionRating:
         result = self._new_judge(tools)(prompt, structured_output_model=SkillSelectionRating)

@@ -7,8 +7,8 @@ from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.trace import EvaluationLevel, TraceLevelInput
-from ._trace_index import TraceIndex
 from ._judge_tools import JudgeToolGuard
+from ._trace_index import TraceIndex
 from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.correctness import get_reference_template, get_template
 
@@ -110,7 +110,13 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
         prompt, tools = self._render_with_disclosure(
             evaluation_case, lambda idx: self._format_prompt(parsed_input, idx)
         )
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()])
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = evaluator_agent(prompt, structured_output_model=CorrectnessRating)
         rating = cast(CorrectnessRating, result.structured_output)
         normalized_score = self._score_mapping[rating.score]
@@ -130,7 +136,12 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
     ) -> list[EvaluationOutput]:
         """Evaluate correctness using reference-based prompt."""
         prompt = self._format_reference_prompt(parsed_input, evaluation_case)
-        evaluator_agent = Agent(model=self.model, system_prompt=self.reference_system_prompt, callback_handler=None, plugins=[JudgeToolGuard()])
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.reference_system_prompt,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = evaluator_agent(prompt, structured_output_model=CorrectnessReferenceRating)
         rating = cast(CorrectnessReferenceRating, result.structured_output)
         normalized_score = self._reference_score_mapping[rating.verdict]

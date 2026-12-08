@@ -187,6 +187,11 @@ class Evaluator(Generic[InputT, OutputT]):
         reused as both the probe and the fitting-case result. Under `"always"` /
         `"never"` the decision is size-independent, so the (potentially large)
         inline render is skipped unless it is the one actually returned.
+
+        Disclosure covers only `actual_trajectory`. Other prompt sections, such as an
+        `expected_trajectory`, stay inline, so a case whose overflow comes from one of
+        those still exceeds the judge window; the trace tools read the actual
+        trajectory only.
         """
         if self.disclosure == "auto":
             inline_prompt = render(None)
@@ -242,8 +247,10 @@ class Evaluator(Generic[InputT, OutputT]):
         the judge to read spans through the tools and verify claims before scoring.
         """
         overview_section, _ = trace_index.for_judge()
+        # Mode-neutral wording: under "always" (or a scoped per-decision index) the
+        # trajectory may be small, so "too large to inline" would be a false premise.
         return (
-            "The full trajectory is too large to inline. Read it through the trace tools "
+            "The trajectory is not inlined. Read it through the trace tools "
             "(list_spans, get_span, search_spans) and verify every claim against the spans "
             f"before scoring.\n{overview_section}"
         )
@@ -399,27 +406,38 @@ class Evaluator(Generic[InputT, OutputT]):
 
     def _tool_level_prompts(
         self, evaluation_case: EvaluationData[InputT, OutputT], tool_inputs: list[ToolLevelInput]
-    ) -> tuple[list[str], list[Any]]:
+    ) -> list[tuple[str, list[Any]]]:
         """Render every tool-level prompt for a case, deciding disclosure once for all of them.
 
-        Returns `(prompts, tools)`: one prompt per tool input, in order, plus the trace
-        tools to give the judge (empty unless disclosure engaged). Each prompt is rendered
-        once and reused for both the `"auto"` size check and the judge call.
+        Returns one `(prompt, tools)` row per tool input, in order; `tools` is empty
+        unless disclosure engaged. Each prompt is rendered once and reused for both
+        the `"auto"` size check and the judge call.
 
-        Every tool call in a case is judged against the same session, so the overflow
-        decision and the `TraceIndex` are made once here rather than per row. The decision
-        is all-or-nothing for the case, so `"auto"` sizes it off the *largest* row: session
-        history accumulates across rows, so the first row is the smallest.
+        The overflow decision is made once per case, not per row. The decision is
+        all-or-nothing for the case, so `"auto"` sizes it off the *largest* row:
+        session history accumulates across rows, so the first row is the smallest.
+
+        The index, however, is built per row, scoped to the judged call: inline, each
+        row's history contains only what preceded its tool call, so the disclosed
+        index mirrors that (`TraceIndex(judged_span=...)`). A single whole-session
+        index would let the judge of an early call read later spans and the final
+        outcome, scoring the decision with hindsight the inline judge never had.
         """
         # Without a Session there is nothing to index, so skip the decision entirely and
         # render inline. `"always"` still goes through the resolver so it can warn.
         if self.disclosure == "never" or (self._session_of(evaluation_case) is None and self.disclosure != "always"):
-            return [self._format_tool_level_prompt(ti) for ti in tool_inputs], []
+            return [(self._format_tool_level_prompt(ti), []) for ti in tool_inputs]
         inline = [self._format_tool_level_prompt(ti) for ti in tool_inputs] if self.disclosure == "auto" else None
         index = self._resolve_disclosure_index(evaluation_case, max(inline, key=len) if inline else "")
         if index is None:
-            return (inline if inline is not None else [self._format_tool_level_prompt(ti) for ti in tool_inputs]), []
-        return [self._format_tool_level_prompt(ti, index) for ti in tool_inputs], list(index.tools)
+            prompts = inline if inline is not None else [self._format_tool_level_prompt(ti) for ti in tool_inputs]
+            return [(prompt, []) for prompt in prompts]
+        session = cast(Session, self._session_of(evaluation_case))
+        rows: list[tuple[str, list[Any]]] = []
+        for tool_input in tool_inputs:
+            row_index = TraceIndex(session, judged_span=tool_input.tool_execution_details)
+            rows.append((self._format_tool_level_prompt(tool_input, row_index), list(row_index.tools)))
+        return rows
 
     def _format_tool_level_prompt(self, tool_input: ToolLevelInput, trace_index: TraceIndex | None = None) -> str:
         """Format evaluation prompt from tool-level input.

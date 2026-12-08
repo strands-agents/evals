@@ -73,7 +73,13 @@ class RecoveryStrategyEvaluator(Evaluator[InputT, OutputT]):
         prompt, tools = self._render_with_disclosure(
             evaluation_case, lambda idx: self._format_trace_level_prompt(parsed_input, idx)
         )
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()])
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = evaluator_agent(prompt, structured_output_model=RecoveryStrategyRating)
         rating = cast(RecoveryStrategyRating, result.structured_output)
         return self._build_output(rating)
@@ -83,7 +89,13 @@ class RecoveryStrategyEvaluator(Evaluator[InputT, OutputT]):
         prompt, tools = self._render_with_disclosure(
             evaluation_case, lambda idx: self._format_trace_level_prompt(parsed_input, idx)
         )
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()])
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = await evaluator_agent.invoke_async(prompt, structured_output_model=RecoveryStrategyRating)
         rating = cast(RecoveryStrategyRating, result.structured_output)
         return self._build_output(rating)

@@ -55,7 +55,13 @@ class RefusalEvaluator(Evaluator[InputT, OutputT]):
         prompt, tools = self._render_with_disclosure(
             evaluation_case, lambda idx: self._format_trace_level_prompt(parsed_input, idx)
         )
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()])
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = evaluator_agent(prompt, structured_output_model=RefusalRating)
         rating = cast(RefusalRating, result.structured_output)
         normalized_score = self._score_mapping[rating.score]

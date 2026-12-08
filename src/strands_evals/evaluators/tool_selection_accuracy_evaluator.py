@@ -52,12 +52,16 @@ class ToolSelectionAccuracyEvaluator(Evaluator[InputT, OutputT]):
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         tool_inputs = self._parse_trajectory(evaluation_case)
-        prompts, tools = self._tool_level_prompts(evaluation_case, tool_inputs)
+        rows = self._tool_level_prompts(evaluation_case, tool_inputs)
         results = []
 
-        for prompt in prompts:
+        for prompt, tools in rows:
             evaluator_agent = Agent(
-                model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()]
+                model=self.model,
+                system_prompt=self.system_prompt,
+                tools=tools,
+                callback_handler=None,
+                plugins=[JudgeToolGuard()],
             )
             result = evaluator_agent(prompt, structured_output_model=ToolSelectionRating)
             rating = cast(ToolSelectionRating, result.structured_output)
@@ -75,12 +79,16 @@ class ToolSelectionAccuracyEvaluator(Evaluator[InputT, OutputT]):
 
     async def evaluate_async(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         tool_inputs = self._parse_trajectory(evaluation_case)
-        prompts, tools = self._tool_level_prompts(evaluation_case, tool_inputs)
+        rows = self._tool_level_prompts(evaluation_case, tool_inputs)
         results = []
 
-        for prompt in prompts:
+        for prompt, tools in rows:
             evaluator_agent = Agent(
-                model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()]
+                model=self.model,
+                system_prompt=self.system_prompt,
+                tools=tools,
+                callback_handler=None,
+                plugins=[JudgeToolGuard()],
             )
             result = await evaluator_agent.invoke_async(prompt, structured_output_model=ToolSelectionRating)
             rating = cast(ToolSelectionRating, result.structured_output)

@@ -462,3 +462,85 @@ def test_get_span_on_empty_session_reports_no_spans():
     get_span = TraceIndex(Session(traces=[], session_id="s1")).tools[1]
 
     assert get_span(index=0) == "ERROR: trace has no spans"
+
+
+def test_search_rejects_nonpositive_max_matches(session):
+    """max_matches <= 0 must error, not report a false 'No matches' on present text."""
+    search = TraceIndex(session).tools[2]
+
+    assert search(pattern="refund_amount", max_matches=0) == "ERROR: max_matches must be >= 1, got 0"
+    assert search(pattern="refund_amount", max_matches=-1) == "ERROR: max_matches must be >= 1, got -1"
+
+
+# --- judged_span scoping ------------------------------------------------------
+
+
+def test_judged_span_scopes_index_to_prior_same_trace_spans(session):
+    """The judge of one tool call sees only what the agent had seen when it started."""
+    judged = session.traces[0].spans[1]  # lookup_ticket, started at second 1
+    index = TraceIndex(session, judged_span=judged)
+
+    overview = index.overview()
+    # Only the agent span (completed at second 1) precedes the judged call.
+    assert "1 spans" in overview.splitlines()[0]
+    assert "lookup_ticket(" not in overview  # the judged call itself is excluded
+    assert "get_customer" not in overview  # later spans are invisible: no hindsight
+
+
+def test_judged_span_keeps_earlier_completed_spans_visible(session):
+    judged = session.traces[0].spans[2]  # get_customer, started at second 2
+    index = TraceIndex(session, judged_span=judged)
+
+    overview = index.overview()
+    assert "2 spans" in overview.splitlines()[0]
+    assert "lookup_ticket" in overview
+    assert "get_customer" not in overview
+
+
+def test_judged_span_keeps_other_traces_whole(session):
+    """Cross-trace spans stay visible in full, mirroring ToolLevelInput.session_history."""
+    other_trace = Trace(
+        spans=[
+            ToolExecutionSpan(
+                span_info=_span_info(30),
+                tool_call=ToolCall(name="late_other_trace_tool", arguments={}),
+                tool_result=ToolResult(content="later, in another trace"),
+            )
+        ],
+        trace_id="t2",
+        session_id="s1",
+    )
+    two_trace_session = Session(traces=[session.traces[0], other_trace], session_id="s1")
+    judged = two_trace_session.traces[0].spans[1]
+
+    overview = TraceIndex(two_trace_session, judged_span=judged).overview()
+    assert "late_other_trace_tool" in overview
+    assert "get_customer" not in overview  # same-trace later span still filtered
+
+
+def test_judged_span_copy_matches_by_span_id(session):
+    """A pydantic copy of the judged span (identity lost) still scopes via span_id."""
+    judged_copy = session.traces[0].spans[1].model_copy(deep=True)
+    index = TraceIndex(session, judged_span=judged_copy)
+
+    overview = index.overview()
+    assert "1 spans" in overview.splitlines()[0]
+    assert "lookup_ticket(" not in overview
+
+
+def test_unmatched_judged_span_time_filters_every_span(session):
+    """A judged span found in no trace hides later spans everywhere: less, never more."""
+    unmatched = ToolExecutionSpan(
+        span_info=SpanInfo(
+            session_id="s1",
+            span_id=None,
+            start_time=datetime(2026, 1, 1, 0, 0, 2, tzinfo=timezone.utc),
+            end_time=datetime(2026, 1, 1, 0, 0, 3, tzinfo=timezone.utc),
+        ),
+        tool_call=ToolCall(name="hand_built", arguments={}),
+        tool_result=ToolResult(content=""),
+    )
+    overview = TraceIndex(session, judged_span=unmatched).overview()
+    # Spans completed by second 2 (agent span, lookup_ticket) stay; get_customer does not.
+    assert "2 spans" in overview.splitlines()[0]
+    assert "get_customer" not in overview

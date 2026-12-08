@@ -5,8 +5,8 @@ inlining the whole Session into the evaluation prompt (which overflows and gets
 scored as a failure), `TraceIndex` builds a small in-memory index over the trace
 and gives the judge two things:
 
-1. An `overview()` — one line per span (index, type, tool name, sizes, truncated
-   preview) — paged so it always fits in context, and
+1. An `overview()`: one line per span (index, type, tool name, sizes, truncated
+   preview), paged so it always fits in context, and
 2. **Lookup tools** the judge calls to load only the spans it needs to verify the
    rubric: `list_spans`, `get_span`, `search_spans`.
 
@@ -55,6 +55,42 @@ def _flatten_spans(session: Session) -> list[SpanUnion]:
     spans = [span for trace in session.traces for span in trace.spans]
     spans.sort(key=lambda s: _to_aware_utc(s.span_info.start_time))
     return spans
+
+
+def _scope_to_before(session: Session, spans: list[SpanUnion], judged_span: SpanUnion) -> list[SpanUnion]:
+    """The subset of `spans` visible to the judge of `judged_span`.
+
+    Mirrors the scoping documented on `ToolLevelInput.session_history`: within the
+    judged span's own trace, keep only spans that completed before the judged span
+    started (`end_time <= start_time`), never the judged span itself; keep other
+    traces whole. When the judged span is not found in any trace (for example a
+    hand-built input), apply the time filter to every span instead, so an unmatched
+    span can only hide history, never leak the future.
+    """
+
+    def is_judged(span: SpanUnion) -> bool:
+        # Identity first (the extractor passes the session's own span object); fall
+        # back to span_id for copies, requiring a real id so None never matches None.
+        if span is judged_span:
+            return True
+        span_id = judged_span.span_info.span_id
+        return span_id is not None and span.span_info.span_id == span_id
+
+    own_trace_span_ids: set[int] | None = None
+    for trace in session.traces:
+        if any(is_judged(s) for s in trace.spans):
+            own_trace_span_ids = {id(s) for s in trace.spans}
+            break
+    cutoff = _to_aware_utc(judged_span.span_info.start_time)
+
+    def visible(span: SpanUnion) -> bool:
+        if is_judged(span):
+            return False
+        if own_trace_span_ids is not None and id(span) not in own_trace_span_ids:
+            return True
+        return _to_aware_utc(span.span_info.end_time) <= cutoff
+
+    return [span for span in spans if visible(span)]
 
 
 def _span_text(span: SpanUnion) -> str:
@@ -182,17 +218,36 @@ class TraceIndex:
 
     Attributes:
         session: The Session being evaluated.
-        max_read_chars: Cap on any single tool return, so a large span or a long
+        max_read_chars: Budget on any single tool return, so a large span or a long
             overview can't overflow the judge's context in one call. Oversized
-            content is windowed and the tool reports how to page through it.
+            content is windowed and the tool reports how to page through it. The
+            budget is approximate: the paging banner and the MORE/TRUNCATED/stop
+            markers are added on top of it, so a return can run up to roughly 200
+            characters past it.
+        judged_span: When set, the index exposes only what the agent had already
+            seen when this span started, mirroring how `ToolLevelInput.session_history`
+            scopes the inline history: within the judged span's own trace, only spans
+            that completed before it started are indexed (the judged span itself
+            excluded); spans from other traces are indexed whole. Per-decision judges
+            set this so disclosure doesn't hand them hindsight (later spans, the final
+            outcome) that the inline judge never had. When the span is not found in
+            any trace, every span is time-filtered against it, erring on the side of
+            showing less.
     """
 
-    def __init__(self, session: Session, max_read_chars: int = _DEFAULT_MAX_READ_CHARS):
+    def __init__(
+        self,
+        session: Session,
+        max_read_chars: int = _DEFAULT_MAX_READ_CHARS,
+        judged_span: SpanUnion | None = None,
+    ):
         if max_read_chars < 1:
             raise ValueError(f"max_read_chars must be >= 1, got {max_read_chars}")
         self.session = session
         self.max_read_chars = max_read_chars
         self._spans = _flatten_spans(session)
+        if judged_span is not None:
+            self._spans = _scope_to_before(session, self._spans, judged_span)
         # Precompute per-span overview lines once (recomputing per list_spans call
         # is measurable on large sessions).
         self._describe_lines = [f"[{i}] {_describe(span)}" for i, span in enumerate(self._spans)]
@@ -245,6 +300,10 @@ class TraceIndex:
             """
             if not pattern.strip():
                 return "ERROR: empty pattern; provide text to search for"
+            if max_matches < 1:
+                # Without this, the first-span break fires immediately and an existing
+                # match reads as "No matches", which a judge takes as "claim unsupported".
+                return f"ERROR: max_matches must be >= 1, got {max_matches}"
             if is_regex:
                 try:
                     # MULTILINE so ^/$ anchor to line boundaries in the newline-joined

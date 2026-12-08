@@ -7,8 +7,8 @@ from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.trace import EvaluationLevel, TextContent, ToolExecution, TraceLevelInput
-from ._trace_index import TraceIndex
 from ._judge_tools import JudgeToolGuard
+from ._trace_index import TraceIndex
 from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.coherence import get_template
 
@@ -76,7 +76,13 @@ class CoherenceEvaluator(Evaluator[InputT, OutputT]):
         prompt, tools = self._render_with_disclosure(
             evaluation_case, lambda idx: self._format_prompt(parsed_input, idx)
         )
-        evaluator_agent = Agent(model=self.model, system_prompt=self.system_prompt, tools=tools, callback_handler=None, plugins=[JudgeToolGuard()])
+        evaluator_agent = Agent(
+            model=self.model,
+            system_prompt=self.system_prompt,
+            tools=tools,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
+        )
         result = evaluator_agent(prompt, structured_output_model=CoherenceRating)
         return self._create_evaluation_output(result)
 
@@ -107,7 +113,15 @@ class CoherenceEvaluator(Evaluator[InputT, OutputT]):
         parts = []
 
         if trace_index is not None:
-            parts.append(f"# Previous turns:\n{self._disclosed_trace_section(trace_index)}")
+            # The inline path deliberately shows only the user/assistant text (tool
+            # executions are skipped below); the trace tools expose everything, so the
+            # judge is told to keep rating the conversation, not the tool activity.
+            parts.append(
+                f"# Previous turns:\n{self._disclosed_trace_section(trace_index)}\n"
+                "Rate coherence on the user and assistant messages only; treat tool calls "
+                "and tool results in the trace as background context, not as part of the "
+                "conversation being rated."
+            )
         elif parsed_input.session_history:
             history_lines = []
             for msg in parsed_input.session_history:
