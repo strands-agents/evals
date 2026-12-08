@@ -1,17 +1,21 @@
 import asyncio
 import dataclasses
 import hashlib
+import itertools
 import json
 import math
 import pickle
 import shutil
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import botocore.exceptions
 import pytest
+from strands import Agent
 
 from strands_evals import Case
 from strands_evals.evaluators import Evaluator
@@ -20,8 +24,10 @@ from strands_evals.optimization import (
     TPE,
     Alternate,
     AtLeast,
+    AtMost,
     Block,
     Budget,
+    DynamicSkillLibrary,
     Evidence,
     FileText,
     FinalPick,
@@ -53,14 +59,20 @@ from strands_evals.optimization import (
     tunable,
 )
 from strands_evals.optimization.declaration.space import Space
-from strands_evals.optimization.optimizer import _same_name, _slots_used
+from strands_evals.optimization.optimizer import _executor_threads, _loop_executor_threads, _same_name, _slots_used
 from strands_evals.optimization.record.resume import load_state
 from strands_evals.optimization.record.run_directory import RunDirectory
-from strands_evals.optimization.result import _reports
+from strands_evals.optimization.result import _reports, _run_cost
 from strands_evals.optimization.search.blocks import _saved
 from strands_evals.optimization.selection.top_ranked import TopRanked
 from strands_evals.types.evaluation import NOT_APPLICABLE, EvaluationOutput
 from strands_evals.types.optimization import CaseSplit, Estimate, TrialRecord, TrialStatus
+from strands_evals.types.trace import InferenceSpan
+from tests.strands_evals.optimization.scripted_model import ScriptedModel
+
+# Many tests here call run_async with max_workers=64 on pytest's loop, whose default executor is smaller; their
+# rollouts use no threads. The tests of that warning record warnings with the "always" filter, which overrides this.
+pytestmark = pytest.mark.filterwarnings("ignore:the event loop's default executor:UserWarning")
 
 
 class Score(Evaluator):
@@ -111,7 +123,7 @@ def test_defaults_build():
     assert config["selection"] == {"name": "top_ranked", "config": {}}
     assert config["score_model"]["name"] == "bayesbench"
     assert config["final_pick"] == {"n_finalists": 3, "rule": {"kind": "Mean"}}
-    assert config["budget"] == {"max_rollouts": 500, "max_iterations": None}
+    assert config["budget"] == {"max_rollouts": 500, "max_iterations": None, "patience": None}
     assert config["split"]["seed"] == 0
     assert {role: len(names) for role, names in config["split"]["cases"].items()} == {
         "train": 8,
@@ -335,6 +347,13 @@ async def test_run_dir_is_set_before_the_baseline_is_scored(tmp_path):
     assert resumed.run_dir == optimizer.run_dir
 
 
+def test_runs_go_under_optimization_runs_in_the_working_directory_by_default(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    optimizer = _quiet(rollout_fn=_rollout())
+    optimizer._setup()
+    assert optimizer.run_dir.parent == (tmp_path / "optimization" / "runs").resolve()
+
+
 async def test_the_baseline_is_saved_and_scored_on_train(tmp_path):
     optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(), name="quick")
     optimizer._setup()
@@ -347,6 +366,7 @@ async def test_the_baseline_is_saved_and_scored_on_train(tmp_path):
     assert [e["event"] for e in events] == ["config", "propose"] + ["trial"] * 8 + ["score"]
     assert events[1]["number"] == 0 and events[1]["origin"] == ["baseline"] and events[1]["parent_id"] is None
     assert events[-1]["rollouts"] == 8 and events[-1]["statuses"] == {"completed": 8}
+    assert "baseline_scales" not in events[-1]  # only a Pareto leaving a scale to the baseline records one
     assert {e["record"]["split"] for e in events if e["event"] == "trial"} == {"train"}
     assert optimizer._budget.spent == 8
 
@@ -549,6 +569,77 @@ def test_setup_warns_when_a_step_runs_in_batches(tmp_path):
     optimizer = _optimizer(base_dir=tmp_path)
     with pytest.warns(UserWarning, match=r"4 candidates x 8 train cases x 1 runs = 32 trials, but max_workers is 4"):
         optimizer._setup()
+
+
+# run() and the event loop's default executor
+
+
+def test_run_gives_its_loop_a_default_executor_wider_than_max_workers(tmp_path):
+    # 40 calls must all be in a thread at once: more than max_workers, and more than asyncio's default (at most 32)
+    n = 40
+    optimizer = _optimizer(base_dir=tmp_path, max_workers=5)
+    barrier = threading.Barrier(n, timeout=10)
+    threads = []
+
+    def wait():
+        threads.append(threading.current_thread())
+        barrier.wait()  # breaks unless all n calls are running at once
+
+    async def run_async():
+        await asyncio.gather(*(asyncio.to_thread(wait) for _ in range(n)))
+        return "done"
+
+    optimizer.run_async = run_async
+    assert optimizer.run() == "done"
+    assert not any(thread.is_alive() for thread in threads)  # the executor is shut down with the loop
+
+
+def test_run_does_not_warn_about_the_default_executor(tmp_path):
+    optimizer = _searching(
+        Block(Scripted({"temperature": 0.5}), "temperature"),
+        schedule=Alternate(),
+        base_dir=tmp_path,
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=1,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = optimizer.run()
+    assert isinstance(result, OptimizationResult)
+    assert not [w for w in caught if "default executor" in str(w.message)]
+
+
+async def test_run_async_warns_when_the_loops_default_executor_is_smaller_than_max_workers(tmp_path):
+    optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(InfrastructureError("sandbox down")), rerun_passes=0)
+    warning = (
+        r"default executor has \d+ threads but max_workers is 64: .*set_default_executor\(ThreadPoolExecutor\(256\)\)"
+    )
+    with pytest.warns(UserWarning, match=warning), pytest.raises(RuntimeError, match="unmeasured"):
+        await optimizer.run_async()
+
+
+def test_run_async_does_not_warn_once_the_loop_has_max_workers_threads(tmp_path):
+    optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(InfrastructureError("sandbox down")), rerun_passes=0)
+
+    async def main():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(64))
+        with pytest.raises(RuntimeError, match="unmeasured"):
+            await optimizer.run_async()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(main())
+    assert not [w for w in caught if "default executor" in str(w.message)]
+
+
+def test_executor_sizes():
+    assert [_executor_threads(n) for n in (1, 5, 32, 64)] == [32, 40, 256, 256]  # 8 per trial, 32 to 256
+    small = ThreadPoolExecutor(max_workers=3)
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=small)) == 3
+    # not created yet: asyncio will create ThreadPoolExecutor() with its default size
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=None)) == ThreadPoolExecutor()._max_workers
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=object())) is None  # another kind of executor
+    assert _loop_executor_threads(object()) is None  # a loop that doesn't expose the attribute
 
 
 # the search loop
@@ -901,6 +992,12 @@ async def test_a_round_opener_is_told_the_rounds_best_at_its_end(tmp_path):
     assert [e.candidate_id for e in outer.evidenced] == [optimizer._baseline.id]
 
 
+def _proposer_tokens(root):
+    """Each block's proposer tokens, as the result of the run, or of its resume, counts them from the record."""
+    cost = _run_cost([], RunDirectory.open(root).events.read(), blocks=[])
+    return {block: spend.usage.tokens for block, spend in cost.proposers.items()}
+
+
 async def test_every_proposer_calls_spend_counts_on_resume(tmp_path):
     spend = Usage(
         input_tokens=9,
@@ -927,19 +1024,16 @@ async def test_every_proposer_calls_spend_counts_on_resume(tmp_path):
         proposals_per_iteration=1,
     )
     await _search(optimizer)
-    assert optimizer._search_cost.tokens == 40  # opener, inner, inner, opener
+    assert _proposer_tokens(optimizer._run.root) == {"structure": 20, "numbers": 20}  # the openers; the inners
 
-    def search_cost(where, keep):
-        copy = _killed(optimizer._run.root, tmp_path / where, keep)
-        return load_state(RunDirectory.open(copy), config=optimizer._config()).search_cost.tokens
+    def killed_at(where, keep):
+        return _proposer_tokens(_killed(optimizer._run.root, tmp_path / where, keep))
 
     # Round 0 open: its opener is observed only at the round's end, but was paid for.
-    assert search_cost("open round", lambda events: _index(events, "iteration_end")) == 10
+    assert killed_at("open round", lambda events: _index(events, "iteration_end")) == {"structure": 10}
     # Killed in iteration 2 after its proposal was scored: the iteration runs again, its spend still counts.
-    killed = search_cost("killed", lambda events: _index(events, "score", after=_index(events, "iteration_end")))
-    assert killed == 20
-    state = load_state(RunDirectory.open(optimizer._run.root), config=optimizer._config())
-    assert state.search_cost == optimizer._search_cost
+    killed = killed_at("killed", lambda events: _index(events, "score", after=_index(events, "iteration_end")))
+    assert killed == {"structure": 10, "numbers": 10}
 
 
 async def test_a_run_killed_in_its_first_iteration_keeps_that_proposer_spend(tmp_path):
@@ -971,8 +1065,8 @@ async def test_a_run_killed_in_its_first_iteration_keeps_that_proposer_spend(tmp
     copy = _killed(original._run.root, tmp_path, lambda events: _index(events, "proposer_usage"))
     search = Search([Block(Spending(), "temperature"), Block(Scripted(), "manager")], schedule=Alternate())
     result = await _resume(copy, search=search, budget=Budget(max_iterations=1)).run_async()
-    assert result.search_cost.tokens == 10
-    assert OptimizationResult.from_file(copy / "result.json").search_cost.tokens == 10
+    assert result.cost.proposers["numbers"].usage.tokens == 10
+    assert OptimizationResult.from_file(copy / "result.json").cost == result.cost
 
 
 async def test_on_iteration_may_be_async_and_its_error_stops_the_run(tmp_path):
@@ -1271,7 +1365,7 @@ async def test_the_end_phase_ships_the_best_finalist_and_writes_the_run_files(tm
     assert test.ratio == {"Temperature": None}  # the baseline's mean is 0
     assert test.missing == {result.best.id: 0, result.baseline_id: 0} and result.test_failed_ids == []
     assert result.rollouts_spent == optimizer._budget.spent == 8 * 3 + 6 * 3 + 6 * 2
-    assert set(result.agent_cost) == {"train", "validation", "test"}
+    assert set(result.cost.agent) == set(result.cost.judges) == {"train", "validation", "test"}
 
     root = optimizer._run.root
     assert json.loads((root / "best.values.json").read_text()) == {"temperature": {"old": 0.0, "new": 1.0}}
@@ -1633,6 +1727,18 @@ def _index(events, name, nth=1, after=0):
     return hits[nth - 1] + 1
 
 
+def _close(value):
+    """`value` with every float replaced by `pytest.approx` at 1e-12, for comparing reported diagnostics: the
+    fit's linear algebra (numpy's BLAS) may round its last bit differently from one run to the next."""
+    if isinstance(value, dict):
+        return {key: _close(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_close(item) for item in value]
+    if isinstance(value, float):
+        return pytest.approx(value, rel=1e-12, abs=1e-12)
+    return value
+
+
 def _assert_same(resumed, original, *, rerun=None):
     """Everything a run decides is the same; timings (seconds) and paths aren't compared. The iteration a kill
     interrupted (`rerun`) is run again on its saved trials, so it spends 0 rollouts the second time."""
@@ -1646,7 +1752,7 @@ def _assert_same(resumed, original, *, rerun=None):
             assert again == first
     assert resumed.stop_reason == original.stop_reason
     assert resumed.rollouts_spent == original.rollouts_spent
-    assert resumed.effects == original.effects
+    assert resumed.effects == _close(original.effects)  # what the fit reports, to the last bit or two
     validation_fields = ("champion_id", "front", "objectives", "estimates", "adjusted_means", "infeasible")
     for field in (*validation_fields, "p_met", "problem", "rule", "outcome", "reason"):
         assert getattr(resumed.validation, field) == getattr(original.validation, field)
@@ -1784,7 +1890,7 @@ async def test_costs_after_resume_count_a_killed_iterations_trials(tmp_path):
     trials = [e["record"] for e in _events_at(copy) if e["event"] == "trial"]
     for split in ("train", "validation", "test"):
         seconds = sum(r["usage"]["seconds"] for r in trials if r["split"] == split)
-        assert result.agent_cost[split].seconds == pytest.approx(seconds)
+        assert result.cost.agent[split].usage.seconds == pytest.approx(seconds)
     assert result.rollouts_spent == len(trials)
 
 
@@ -1863,7 +1969,7 @@ async def test_a_killed_iteration_runs_again_on_the_proposals_it_drew(tmp_path, 
     # Told every patch as the uninterrupted run's proposer was, the replayed invalid one included.
     told = [(o.patch, o.outcome) for o in original_optimizer._proposer("numbers").observed]
     assert [(o.patch, o.outcome) for o in proposer.observed] == told
-    assert resumed.search_cost == original.search_cost  # every patch paid for once
+    assert resumed.cost.proposers == original.cost.proposers  # every patch paid for once
     trials = {e["record"]["candidate_id"] for e in _events_at(copy) if e["event"] == "trial"}
     assert trials <= set(resumed.candidates)
 
@@ -2574,7 +2680,7 @@ class _OneStep(Schedule):
         return Step(blocks=(block,), **{**fields, **self.step})
 
 
-async def test_a_proposers_spend_on_no_patch_is_counted_and_survives_resume(tmp_path):
+async def test_a_proposers_spend_on_no_patch_is_counted_under_its_block(tmp_path):
     spend = Usage(
         input_tokens=90,
         output_tokens=10,
@@ -2594,9 +2700,22 @@ async def test_a_proposers_spend_on_no_patch_is_counted_and_survives_resume(tmp_
     optimizer = _searching(Block(Spender(), "temperature"), schedule=Alternate(), base_dir=tmp_path)
     await _search(optimizer)
     logged = [e for e in _events(optimizer) if e["event"] == "proposer_usage"]
-    assert logged and optimizer._search_cost.tokens == 100 * len(logged)
-    state = load_state(RunDirectory.open(optimizer._run.root), config=optimizer._config())
-    assert state.search_cost == optimizer._search_cost
+    assert logged and _proposer_tokens(optimizer._run.root) == {"numbers": 100 * len(logged)}
+
+
+async def test_a_proposer_usage_event_without_a_usage_is_refused_before_it_is_written(tmp_path):
+    class Miscounting(Scripted):
+        async def propose(self, request):
+            request.log("proposer_usage", usage={"tokens": 1})
+            return []
+
+    optimizer = _searching(Block(Miscounting(), "temperature"), schedule=Alternate(), base_dir=tmp_path)
+    with pytest.raises(ProposerError, match="needs usage= a Usage"):
+        await _search(optimizer)
+    events = _events(optimizer)
+    error = next(e for e in events if e["event"] == "proposer_error")
+    assert error["error_type"] == "TypeError" and "needs usage= a Usage" in error["error"]
+    assert "proposer_usage" not in _names(events)
 
 
 async def test_a_concurrent_proposer_that_raises_cancels_its_sibling_calls(tmp_path):
@@ -2737,7 +2856,9 @@ def test_reports_keep_a_re_judges_earlier_scores():
     )
     evaluators = [Score(), Score(name="Second")]
 
-    report = _reports({"c": {("a", 0): record}}, cases=[case], evaluators=evaluators, split=split)["c"]["train"]
+    report = _reports(
+        {"c": {("a", 0): record}}, {"c": {("a", 0): None}}, cases=[case], evaluators=evaluators, split=split
+    )["c"]["train"]
 
     assert report.scores == [1.0, 0.0]
     assert report.reasons == ["right", "An error occurred: can't dump"]
@@ -2826,6 +2947,62 @@ async def test_a_re_judge_that_leaves_the_candidate_unmeasured_saves_nothing(tmp
     assert any(e["event"] == "propose" and e["rescore"] for e in _events(optimizer))
     assert len(result.iterations) == 2 and result.stop_reason == "exhausted"  # the step saved nothing
     assert evaluator.raised == 16  # 8 train trials, judged twice
+
+
+async def test_a_failed_record_kept_on_resume_names_no_transcript_of_a_killed_rerun(tmp_path):
+    # temperature 0.5's trials hit infrastructure in step 1; step 2 re-runs them, saving transcripts, and is killed.
+    failing = {"left": 8}
+
+    async def rollout(agent_factory, case):
+        _, temperature = agent_factory()
+        if temperature == 0.5 and failing["left"] > 0:
+            failing["left"] -= 1
+            raise InfrastructureError("sandbox down")
+        return {"output": str(temperature), "trajectory": [case.name, temperature]}
+
+    def search(*updates):
+        return Search([Block(Scripted(*updates), "temperature"), Block(Scripted(), "manager")], schedule=Joint())
+
+    original = _optimizer(
+        _experiment(evaluators=[Temperature()]),
+        rollout_fn=rollout,
+        search=search({"temperature": 0.5}, {"temperature": 0.5}, {"temperature": 1.0}),
+        max_workers=64,
+        rerun_passes=0,
+        proposals_per_iteration=1,
+        base_dir=tmp_path / "runs",
+        budget=Budget(max_iterations=3),
+    )
+    await original.run_async()
+    copy = _killed(
+        original._run.root, tmp_path, lambda events: _index(events, "score", after=_index(events, "iteration_end"))
+    )
+    # Without the killed step's `draw` event, the resumed step 2 asks its proposers again (as a resumed step that
+    # is wider than the killed one does) and gets 1.0 instead, so 0.5 keeps step 1's failed records.
+    lines = (copy / "events.jsonl").read_text().splitlines()
+    draws = [i for i, line in enumerate(lines) if json.loads(line)["event"] == "draw"]
+    del lines[draws[-1]]
+    (copy / "events.jsonl").write_text("\n".join(lines) + "\n")
+    result = await Optimizer.resume(
+        copy,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=rollout,
+        search=search({"temperature": 1.0}),
+    ).run_async()
+
+    half = next(c for c, view in result.candidates.items() if view.values["temperature"] == 0.5)
+    last = {}
+    for event in _events_at(copy):
+        if event["event"] == "trial" and event["record"]["candidate_id"] == half:
+            last[(event["record"]["case_name"], event["record"]["run_index"])] = event["record"]
+    # The last trial events are the killed step's re-runs, which saved transcripts.
+    assert last and all(saved["transcript"] is not None for saved in last.values())
+    cases = [row for row in result.to_rows("case") if row["candidate_id"] == half]
+    assert len(cases) == len(last) and all(row["status"] == "infrastructure_invalid" for row in cases)
+    assert all(row["transcript"] is None for row in cases)
+    rows = result.reports[half]["train"].cases
+    assert len(rows) == len(cases) and all(row["transcript"] is None for row in rows)
 
 
 async def test_max_iterations_counts_candidate_slots_not_steps(tmp_path):
@@ -2941,7 +3118,9 @@ async def test_reports_match_what_experiment_returns_for_the_same_trials(tmp_pat
     report = result.reports[result.baseline_id]["train"]
     assert report.overall_score == pytest.approx(expected["overall_score"])
     assert report.scores == expected["scores"] and report.test_passes == expected["test_passes"]
-    assert [{k: v for k, v in row.items() if k != "run_index"} for row in report.cases] == expected["cases"]
+    assert all(row["transcript"] is None for row in report.cases)  # this rollout saves no trajectory
+    tags = ("run_index", "transcript")
+    assert [{k: v for k, v in row.items() if k not in tags} for row in report.cases] == expected["cases"]
     # Experiment keeps the evaluator's message; the trial record keeps only its type.
     reasons = [r.replace("flaky judge", "ValueError") for r in expected["reasons"]]
     assert report.reasons == reasons
@@ -2978,7 +3157,9 @@ async def test_reports_match_experiment_for_a_case_it_failed_on_after_the_task_r
     )
 
     split = CaseSplit(train=("a",), validation=(), test=())
-    report = _reports({"c": {("a", 0): record}}, cases=[case], evaluators=[Score()], split=split)["c"]["train"]
+    report = _reports(
+        {"c": {("a", 0): record}}, {"c": {("a", 0): None}}, cases=[case], evaluators=[Score()], split=split
+    )["c"]["train"]
 
     assert expected.reasons[0].startswith("An error occurred: keys must be str")
     assert (report.scores, report.test_passes, report.reasons) == (
@@ -2986,7 +3167,129 @@ async def test_reports_match_experiment_for_a_case_it_failed_on_after_the_task_r
         expected.test_passes,
         expected.reasons,
     )
-    assert [{k: v for k, v in row.items() if k != "run_index"} for row in report.cases] == expected.cases
+    assert [{k: v for k, v in row.items() if k not in ("run_index", "transcript")} for row in report.cases] == (
+        expected.cases
+    )
+
+
+async def _listing_rollout(agent_factory, case):
+    """Returns its own trajectory, the case and the temperature, so where it is read back can be checked."""
+    _, temperature = agent_factory()
+    return {"output": str(temperature), "trajectory": [case.name, str(temperature)]}
+
+
+async def _agent_rollout(agent_factory, case):
+    """A real agent on a scripted model that answers with the temperature, so each trial has a `Session`."""
+    _, temperature = agent_factory()
+    agent = Agent(model=ScriptedModel([str(temperature)]), callback_handler=None)
+    return str(await agent.invoke_async(case.input)).strip()
+
+
+def _texts(session):
+    """The text of each message the session's last model call was sent or answered."""
+    last = [s for t in session.traces for s in t.spans if isinstance(s, InferenceSpan)][-1]
+    return [block.text for message in last.messages for block in message.content]
+
+
+def _two_step_optimizer(proposer, base_dir, rollout_fn=_listing_rollout):
+    return _optimizer(
+        _experiment(evaluators=[Temperature()]),
+        rollout_fn=rollout_fn,
+        search=Search([Block(proposer, "temperature"), Block(Scripted(), "manager")], schedule=Joint()),
+        budget=Budget(max_iterations=2),
+        proposals_per_iteration=1,
+        max_workers=64,
+        base_dir=base_dir,
+    )
+
+
+def _assert_parents_trajectories(requests, train):
+    assert requests
+    for request in requests:
+        temperature = str(request.parent.values["temperature"])
+        assert sorted(t.case_name for t in request.trials) == sorted(train)
+        assert all(t.trajectory == [t.case_name, temperature] for t in request.trials)
+
+
+async def test_trial_records_drop_their_trajectories_and_proposers_read_the_parents_back(tmp_path):
+    proposer = Scripted({"temperature": 0.5}, {"temperature": 1.0})
+    optimizer = _two_step_optimizer(proposer, tmp_path, rollout_fn=_agent_rollout)
+    result = await optimizer.run_async()
+
+    assert all(r.trajectory is None for records in optimizer._records.values() for r in records.values())
+    inputs = {case.name: case.input for case in optimizer._cases}
+    assert proposer.requests
+    kept = dict(optimizer._transcripts[result.best.id])
+    # Read only now, after the run: from the records as each step started, not as the optimizer holds them later.
+    optimizer._records.clear()
+    optimizer._transcripts.clear()
+    for request in proposer.requests:
+        temperature = str(request.parent.values["temperature"])
+        assert sorted(t.case_name for t in request.trials) == sorted(optimizer._case_split.train)
+        assert all(_texts(t.trajectory) == [inputs[t.case_name], temperature] for t in request.trials)
+    # The reports name each trial's session by its transcript.
+    rows = result.reports[result.best.id]["test"].cases
+    assert rows and all(r["actual_trajectory"] is None for r in rows)
+    assert all(r["transcript"] == kept[(r["name"], r["run_index"])]["hash"] for r in rows)
+    sessions = [result.load_transcript(r["transcript"]) for r in rows]
+    assert all(_texts(session) == [r["input"], "1.0"] for session, r in zip(sessions, rows, strict=True))
+    # A whole `Session` dump, as earlier versions saved it, reads back too.
+    (result.run_dir / "transcripts" / "0123456789abcdef.json").write_text(sessions[0].model_dump_json())
+    assert result.load_transcript("0123456789abcdef") == sessions[0]
+
+
+async def test_resume_reads_no_transcript_and_proposers_still_get_the_parents(tmp_path, monkeypatch):
+    original = _two_step_optimizer(Scripted({"temperature": 0.5}, {"temperature": 1.0}), tmp_path / "runs")
+    await original.run_async()
+    # Killed before the second iteration's `draw` event, so the resumed run asks its proposers again instead of
+    # replaying what the killed attempt drew.
+    copy = _killed(
+        original._run.root, tmp_path, lambda events: _index(events, "draw", after=_index(events, "iteration_end")) - 1
+    )
+    # The killed iteration also replaced one of its parent's train trials: the resumed run's proposers must still
+    # get the trial the closed iterations left, not the replacement the run directory's index now holds.
+    events = _events_at(copy)
+    parent = original._iterations[1].parent_id
+    first = next(e for e in events if e["event"] == "trial" and e["record"]["candidate_id"] == parent)
+    (copy / "transcripts" / "0123456789abcdef.json").write_text('["replaced"]')
+    replaced = {**first["record"], "transcript": {"hash": "0123456789abcdef", "format": "list"}}
+    with (copy / "events.jsonl").open("a") as log:
+        log.write(json.dumps({**first, "iteration": 2, "record": replaced}) + "\n")
+    proposer = Scripted({"temperature": 1.0})
+    resumed = Optimizer.resume(
+        copy,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=_listing_rollout,
+        search=Search([Block(proposer, "temperature"), Block(Scripted(), "manager")], schedule=Joint()),
+    )
+    read = []
+    load_transcript = resumed._run.load_transcript
+    monkeypatch.setattr(resumed._run, "load_transcript", lambda t: read.append(t) or load_transcript(t))
+
+    await resumed._start()
+    assert read == [] and len(resumed._records) == 2
+    assert all(r.trajectory is None for records in resumed._records.values() for r in records.values())
+    await resumed._run_search()
+    assert read == []  # nothing has read the requests' trials yet
+    _assert_parents_trajectories(proposer.requests, resumed._case_split.train)
+    _assert_parents_trajectories(proposer.requests, resumed._case_split.train)
+    # Read when first used, once for the step: exactly the parent's train trials, as the closed iterations left them.
+    assert sorted(map(str, read)) == sorted(
+        str(resumed._transcripts[parent][(c, 0)]) for c in resumed._case_split.train
+    )
+
+
+async def test_a_search_whose_proposers_never_read_trials_reads_no_transcript(tmp_path, monkeypatch):
+    proposer = Scripted({"temperature": 0.5}, {"temperature": 1.0})
+    optimizer = _two_step_optimizer(proposer, tmp_path, rollout_fn=_agent_rollout)
+    read = []
+    await optimizer._start()
+    load_transcript = optimizer._run.load_transcript
+    monkeypatch.setattr(optimizer._run, "load_transcript", lambda t: read.append(t) or load_transcript(t))
+
+    await optimizer._run_search()
+    assert len(proposer.requests) >= 2 and read == []
 
 
 async def test_the_result_reloads_whole_without_the_run_folder_and_summarizes(tmp_path):
@@ -3041,6 +3344,108 @@ async def test_the_summary_names_the_flagged_metrics_or_why_there_are_no_effects
     empty = {"effects": [], "factors": [], "omitted": [], "metrics": metrics, "reason": "flagged: tokens, seconds"}
     assert effects_lines(empty) == ["flagged: tokens, seconds"]
     assert effects_lines({"metrics": {"tokens": {"diagnostics": {"flagged": False}}}, "reason": None}) == []
+
+
+def _with_transcripts(experiment=None):
+    """What a run passes, and resume passes again: two evaluators; each trial a distinct trajectory, except on a
+    crashed case and on a case whose rollout returns none (those two case names are returned too)."""
+    train = list(_optimizer()._case_split.train)  # the same seed and cases give the same split
+    crashes_on, bare = train[1], train[2]
+    calls = itertools.count()
+
+    async def rollout(agent_factory, case):
+        _, temperature = agent_factory()
+        if case.name == crashes_on:
+            raise ValueError("boom")
+        if case.name == bare:
+            return str(temperature)
+        return {"output": str(temperature), "trajectory": [f"only in the transcript {next(calls)}", temperature]}
+
+    passed = {
+        "experiment": _experiment(evaluators=[Temperature(), Score()]) if experiment is None else experiment,
+        "factory": create_agent,
+        "rollout_fn": rollout,
+        "objective": Maximize("Temperature"),
+        "search": Search(
+            [Block(Scripted({"temperature": 0.5}), "temperature"), Block(Scripted(), "manager")], schedule=Joint()
+        ),
+    }
+    return passed, {crashes_on, bare}
+
+
+def _run_with_transcripts(base_dir):
+    passed, without = _with_transcripts()
+    optimizer = Optimizer(
+        **passed,
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=1,
+        runs_per_candidate=2,
+        max_workers=64,
+        base_dir=base_dir,
+    )
+    return optimizer, without
+
+
+async def test_the_result_names_each_trajectory_by_its_transcript_hash_and_is_written_compact(tmp_path):
+    optimizer, without = _run_with_transcripts(tmp_path / "runs")
+    result = await optimizer.run_async()
+    root = result.run_dir
+    text = (root / "result.json").read_text(encoding="utf-8")
+    assert "only in the transcript" not in text
+    assert text.count("\n") == 1  # compact
+    assert result.to_file(tmp_path / "copy.json").read_text(encoding="utf-8") == text
+
+    hashes = {(r["candidate_id"], r["case_name"], r["run_index"]): r["transcript"] for r in result.to_rows("case")}
+    saved = [digest for digest in hashes.values() if digest is not None]
+    assert len(set(saved)) == len(saved)  # one distinct trajectory per trial
+    rows = [(c, row) for c, splits in result.reports.items() for report in splits.values() for row in report.cases]
+    assert len(rows) == 2 * len(hashes)  # one row per evaluator per trial
+    assert {row["name"] for _, row in rows if row["transcript"] is None} == without
+    for candidate_id, row in rows:
+        digest = hashes[(candidate_id, row["name"], row["run_index"])]
+        assert row.get("actual_trajectory") is None and row["transcript"] == digest  # a failed row has no key
+        if digest is not None:
+            kept = optimizer._transcripts[candidate_id][(row["name"], row["run_index"])]
+            assert kept == {"hash": digest, "format": "list"}  # the kept record's own transcript
+            trajectory = result.load_transcript(digest)
+            temperature = result.candidates[candidate_id].values["temperature"]
+            assert trajectory[0].startswith("only in the transcript") and trajectory[1] == temperature
+    assert OptimizationResult.from_file(root / "result.json") == result
+    assert result.load_transcript(None) is None
+    with pytest.raises(ValueError, match="not a transcript hash"):  # a result.json from elsewhere
+        result.load_transcript("../../run")
+
+    # Moved, the run folder is passed in.
+    moved = shutil.copytree(root, tmp_path / "moved")
+    shutil.rmtree(root)
+    reloaded = OptimizationResult.from_file(moved / "result.json")
+    with pytest.raises(FileNotFoundError):
+        reloaded.load_transcript(saved[0])
+    assert reloaded.load_transcript(saved[0], run_dir=moved)[0].startswith("only in the transcript")
+
+    # A result written with the trajectories inline still loads.
+    old = result.to_dict()
+    for splits in old["reports"].values():
+        for report in splits.values():
+            for row in report["cases"]:
+                row["actual_trajectory"] = ["inline"]
+                del row["transcript"]
+    (tmp_path / "old.json").write_text(json.dumps(old, indent=2), encoding="utf-8")
+    reloaded = OptimizationResult.from_file(tmp_path / "old.json")
+    assert reloaded.reports[result.baseline_id]["train"].cases[0]["actual_trajectory"] == ["inline"]
+
+
+async def test_a_finished_run_resumed_rewrites_the_same_transcript_hashes(tmp_path):
+    optimizer, _ = _run_with_transcripts(tmp_path)
+    original = await optimizer.run_async()
+
+    # Fresh proposers, as a new process would pass them; the same cases, since a failed trial's row holds the
+    # case's session id.
+    passed, _ = _with_transcripts(optimizer._experiment)
+    again = await Optimizer.resume(original.run_dir, **passed).run_async()
+    assert any(row["transcript"] for splits in again.reports.values() for r in splits.values() for row in r.cases)
+    assert again.reports == original.reports
+    assert OptimizationResult.from_file(original.run_dir / "result.json") == again
 
 
 # ---- concurrent vs. one-at-a-time scoring ---------------------------------------------------------------
@@ -3154,6 +3559,75 @@ async def test_pareto_ships_the_front_s_max_gain_member_and_tests_every_member(t
         (report.champion_id, report.baseline_id) == (member, result.baseline_id)
         for member, report in result.front_test.items()
     )
+
+
+class Cost(Evaluator):
+    """An unbounded cost that grows with the agent's temperature: 3 at the baseline's 0.0."""
+
+    score_range = (0.0, None)
+
+    async def evaluate_async(self, evaluation_case):
+        return [EvaluationOutput(score=3 + 10 * float(evaluation_case.actual_output), test_pass=True, reason="c")]
+
+
+_COST_PARETO = Pareto(Maximize("Temperature"), Minimize("Cost"))
+
+
+def test_a_pareto_scale_left_to_the_baseline_is_stored_as_none():
+    experiment = _experiment(evaluators=[Temperature(), Cost()])
+    optimizer = _optimizer(experiment, objective=Pareto(Maximize("Temperature"), Minimize("Cost"), Minimize("tokens")))
+    metrics = optimizer._config()["metrics"]
+    assert (metrics["Temperature"]["scale"], metrics["Cost"]["scale"], metrics["tokens"]["scale"]) == (1.0, None, None)
+
+
+async def test_the_baseline_sets_the_scale_a_pareto_leaves_to_it(tmp_path):
+    optimizer = _quiet(
+        experiment=_experiment(evaluators=[Temperature(), Cost()]),
+        base_dir=tmp_path,
+        rollout_fn=_temperature_rollout,
+        objective=_COST_PARETO,
+    )
+    optimizer._setup()
+    scores = await optimizer._score_baseline()
+    # Cost's scale is the baseline's mean, 3, so the baseline at temperature 0 is (0 - 3 / 3) / 2.
+    assert optimizer._criteria.baseline_scales == {"Cost": 3.0}
+    assert scores.objective == pytest.approx(-0.5)
+    assert optimizer._criteria.objective_value({"Temperature": 1.0, "Cost": 13.0}) == pytest.approx((1 - 13 / 3) / 2)
+    event = _events(optimizer)[-1]
+    assert event["event"] == "score" and event["baseline_scales"] == {"Cost": 3.0}
+    assert all(v == pytest.approx(-0.5) for runs in event["objective_by_run"].values() for v in runs)
+
+
+@pytest.mark.parametrize("where", ["during setup", "mid-iteration"])
+async def test_a_resumed_run_sets_the_same_baseline_scale(tmp_path, where):
+    experiment = _experiment(evaluators=[Temperature(), Cost()])
+    original_optimizer = _optimizer(
+        experiment,
+        rollout_fn=_temperature_rollout,
+        objective=_COST_PARETO,
+        max_workers=64,
+        base_dir=tmp_path / "runs",
+        proposals_per_iteration=2,
+        budget=Budget(max_iterations=4),
+    )
+    original = await original_optimizer.run_async()
+    cuts = {
+        "during setup": lambda events: _index(events, "trial", nth=3),
+        "mid-iteration": lambda events: _index(events, "score", after=_index(events, "iteration_end", nth=2)),
+    }
+    copy = _killed(original_optimizer._run.root, tmp_path, cuts[where])
+    killed = 1 + sum(1 for e in _events_at(copy) if e["event"] == "iteration_end")
+    resumed_optimizer = Optimizer.resume(
+        copy, experiment=experiment, factory=create_agent, rollout_fn=_temperature_rollout, objective=_COST_PARETO
+    )
+    resumed = await resumed_optimizer.run_async()
+    _assert_same(resumed, original, rerun=killed if where == "mid-iteration" else None)
+    assert resumed_optimizer._criteria.baseline_scales == original_optimizer._criteria.baseline_scales == {"Cost": 3.0}
+    # Recorded on the baseline's train score and no other event, in both logs (the resumed one scores the
+    # baseline again only when the cut left no closed iteration).
+    for events in (_events(original_optimizer), _events_at(copy)):
+        recorded = [(e["candidate_id"], e["split"], e["baseline_scales"]) for e in events if "baseline_scales" in e]
+        assert recorded == [(original.baseline_id, "train", {"Cost": 3.0})]
 
 
 async def test_pareto_a_test_report_the_budget_skipped_names_the_budget_for_every_front_member(tmp_path):
@@ -3392,3 +3866,500 @@ async def test_resume_inside_a_two_level_nested_matches_the_uninterrupted_run(tm
         search=_two_structural_search(),
     ).run_async()
     _assert_same(resumed, original, rerun=killed)
+
+
+def _baseline_bound_search():
+    return Search(
+        [Block(Scripted({"temperature": 0.5}, {"temperature": 1.0}), "temperature"), Block(Scripted(), "manager")],
+        schedule=Alternate(),
+    )
+
+
+def _baseline_bound(base_dir, constraint):
+    return _optimizer(
+        _experiment(evaluators=[Temperature()]),
+        rollout_fn=_temperature_rollout,
+        search=_baseline_bound_search(),
+        objective=Maximize("Temperature"),
+        constraints=[constraint],
+        base_dir=base_dir,
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=2,
+        max_workers=64,
+    )
+
+
+async def test_a_baseline_constraint_takes_its_bound_from_the_baselines_train_mean(tmp_path):
+    # The baseline's temperature is 0, so the bound is 0 + 0.6: 0.5 meets it and 1.0 doesn't.
+    optimizer = _baseline_bound(tmp_path, AtMost("Temperature", baseline_offset=0.6))
+    result = await optimizer.run_async()
+    assert result.best.values["temperature"] == 0.5
+    assert result.constraints == ["Temperature <= 0.6 (baseline 0 + 0.6)"]
+    assert json.loads((optimizer.run_dir / "run.json").read_text())["constraints"] == ["Temperature <= baseline + 0.6"]
+    (setup_label,) = [e for e in _events(optimizer) if e["event"] == "label" and e["iteration"] == 0]
+    assert setup_label["constraints"] == ["Temperature <= 0.6 (baseline 0 + 0.6)"]
+
+
+async def _shifted_rollout(agent_factory, case):
+    """The temperature plus a per-case offset, so the baseline's train mean isn't 0 and its cases differ."""
+    _, temperature = agent_factory()
+    return str(min(1.0, temperature + 0.2 + 0.01 * int(case.name[-2:])))
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "during setup",  # some baseline trials saved, no iteration closed
+        "mid-iteration",  # iteration 3 proposed and scored, not closed
+        "after the search",  # stopped, finalists chosen, nothing validated
+    ],
+)
+async def test_a_killed_run_sets_its_baseline_bounds_again_and_resumes_to_the_same_result(tmp_path, where):
+    constraints = [AtLeast("Temperature", baseline_offset=-0.1), AtMost("Temperature", baseline_ratio=3)]
+    original_optimizer = _default_search(tmp_path / "runs", rollout_fn=_shifted_rollout, constraints=constraints)
+    original = await original_optimizer.run_async()
+    assert all("(baseline 0." in c for c in original.constraints)  # set from a non-zero baseline
+    assert json.loads((original.run_dir / "run.json").read_text())["constraint_bounds"] == original.constraints
+    cuts = {
+        "during setup": lambda events: _index(events, "trial", nth=3),
+        "mid-iteration": lambda events: _index(events, "score", after=_index(events, "iteration_end", nth=2)),
+        "after the search": lambda events: _index(events, "finalists"),
+    }
+    copy = _killed(original_optimizer._run.root, tmp_path, cuts[where])
+    trials_cut = len(_events_at(copy))
+    resumed = await Optimizer.resume(
+        copy,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=_shifted_rollout,
+        constraints=[AtLeast("Temperature", baseline_offset=-0.1), AtMost("Temperature", baseline_ratio=3)],
+    ).run_async()
+    killed = 1 + sum(1 for e in _events_at(copy)[:trials_cut] if e["event"] == "iteration_end")
+    _assert_same(resumed, original, rerun=killed if where == "mid-iteration" else None)
+
+
+async def test_resume_without_the_baselines_train_trials_says_the_bounds_cant_be_set(tmp_path):
+    optimizer = _baseline_bound(tmp_path, AtMost("Temperature", baseline_offset=0.6))
+    await _search(optimizer)
+    optimizer._run.unlock()
+    resumed = Optimizer.resume(
+        optimizer.run_dir,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=_temperature_rollout,
+        search=_baseline_bound_search(),
+        objective=Maximize("Temperature"),
+        constraints=[AtMost("Temperature", baseline_offset=0.6)],
+    )
+    resumed._resumed.trials = {
+        k: v for k, v in resumed._resumed.trials.items() if k[0] != resumed._resumed.candidates[0]
+    }
+    with pytest.raises(RuntimeError, match="the baseline has no saved train trials"):
+        await resumed.run_async()
+
+
+async def test_a_baseline_bound_outside_the_metrics_range_warns(tmp_path):
+    optimizer = _baseline_bound(tmp_path, AtLeast("Temperature", baseline_offset=1.5))
+    with pytest.warns(UserWarning, match=r"Temperature >= 1.5 \(baseline 0 \+ 1.5\): the bound is outside"):
+        result = await optimizer.run_async()
+    assert result.best.id == result.baseline_id
+
+
+@pytest.mark.parametrize(
+    ("constraint", "message"),
+    [
+        (AtLeast("Temperature", baseline_offset=0), r"from the baseline's mean, within the baseline's own noise"),
+        (AtMost("Temperature", baseline_ratio=1.2), r"a ratio of a mean <= 0 doesn't bound what it says"),
+        (AtLeast("Temperature", baseline_offset=0.2), r"the baseline misses it by 0.2, so it is a target, not a guard"),
+    ],
+)
+async def test_a_baseline_bound_the_baseline_cant_reliably_meet_warns_once(tmp_path, constraint, message):
+    optimizer = _baseline_bound(tmp_path, constraint)
+    with pytest.warns(UserWarning, match=message) as caught:
+        await _search(optimizer)
+    assert sum(1 for w in caught if "(baseline" in str(w.message)) == 1
+    optimizer._run.unlock()
+    resumed = Optimizer.resume(
+        optimizer.run_dir,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=create_agent,
+        rollout_fn=_temperature_rollout,
+        search=_baseline_bound_search(),
+        objective=Maximize("Temperature"),
+        constraints=[constraint],
+    )
+    with warnings.catch_warnings(record=True) as again:
+        warnings.simplefilter("always")
+        await resumed.run_async()
+    assert not [w for w in again if "(baseline" in str(w.message)]  # resume sets the bound again, quietly
+
+
+async def test_a_baseline_ratio_below_1_on_a_positive_mean_warns_that_it_is_a_target(tmp_path):
+    optimizer = _default_search(
+        tmp_path, rollout_fn=_shifted_rollout, constraints=[AtMost("Temperature", baseline_ratio=0.8)]
+    )
+    with pytest.warns(UserWarning, match=r"Temperature <= .* \(baseline .* \* 0.8\): the baseline misses it by"):
+        await optimizer.run_async()
+
+
+async def test_the_final_pick_sets_a_baseline_bound_again_from_the_baselines_validation_mean(tmp_path):
+    # The per-case offset makes the baseline's validation mean differ from its train mean.
+    optimizer = _default_search(
+        tmp_path, rollout_fn=_shifted_rollout, constraints=[AtLeast("Temperature", baseline_offset=-0.1)]
+    )
+    result = await optimizer.run_async()
+    v = result.validation
+    train_mean = optimizer._criteria.constraints[0].baseline
+    validation_mean = v.measured[result.baseline_id]["Temperature"].mean
+    assert validation_mean != pytest.approx(train_mean)
+    assert result.constraints == [f"Temperature >= {train_mean - 0.1:.6g} (baseline {train_mean:.6g} - 0.1)"]
+    assert v.constraints == [f"Temperature >= {validation_mean - 0.1:.6g} (baseline {validation_mean:.6g} - 0.1)"]
+    assert all(set(p) == set(v.constraints) for p in v.p_met.values())
+    assert f"On validation:  {v.constraints[0]}" in result.summary()
+
+
+async def test_the_final_pick_keeps_the_train_bound_when_the_baseline_isnt_eligible_on_validation(tmp_path):
+    # The baseline's first validation case fails on infrastructure every time, so its validation mean would cover
+    # fewer cases than an eligible finalist's.
+    failing: dict[str, str] = {}
+
+    async def rollout(agent_factory, case):
+        manager, temperature = agent_factory()
+        is_baseline = isinstance(manager, Window) and manager.size == 10 and temperature == 0.0
+        if is_baseline and case.name == failing["case"]:
+            raise InfrastructureError("sandbox down")
+        return await _shifted_rollout(agent_factory, case)
+
+    optimizer = _default_search(
+        tmp_path, rollout_fn=rollout, rerun_passes=0, constraints=[AtLeast("Temperature", baseline_offset=-0.1)]
+    )
+    failing["case"] = optimizer._case_split.validation[0]
+    result = await optimizer.run_async()
+    assert result.validation.infeasible[result.baseline_id].startswith("not eligible on validation")
+    assert result.validation.constraints == result.constraints
+    assert "(baseline" in result.constraints[0]
+    assert "On validation" not in result.summary()
+
+
+async def test_the_final_pick_keeps_a_fixed_bound(tmp_path):
+    optimizer = _default_search(tmp_path, rollout_fn=_shifted_rollout, constraints=[AtLeast("Temperature", 0.1)])
+    result = await optimizer.run_async()
+    assert result.validation.constraints == result.constraints == ["Temperature >= 0.1"]
+    assert "On validation" not in result.summary()
+
+
+async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path):
+    optimizer = _baseline_bound(tmp_path, AtLeast("Temperature", baseline_offset=-0.1))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await optimizer.run_async()
+    assert not [w for w in caught if "(baseline" in str(w.message)]
+
+
+# a DynamicSkillLibrary: the whole library as one value
+
+
+class Curator(Proposer):
+    """Adds one skill to the parent's library per patch, named after the iteration."""
+
+    kinds = frozenset({"skills"})
+
+    async def propose(self, request):
+        patches = []
+        for i in range(request.n):
+            skills = json.loads(request.parent.values["skills"])
+            name = f"skill-{request.iteration}-{request.redraw}-{i}"
+            skills[name] = f"---\nname: {name}\ndescription: Use when.\n---\nDo.\n"
+            patches.append(Patch(updates={"skills": json.dumps(skills)}, rationale=f"add {name}"))
+        return patches
+
+    def observe(self, observation):
+        pass
+
+
+def _curated_factory(library):
+    @tunable(skills=DynamicSkillLibrary(library))
+    def create(skills):
+        return skills
+
+    return create
+
+
+async def _count_skills(agent_factory, case):
+    """The output is a tenth of the number of skills the agent's library holds, so more skills score higher."""
+    skills = agent_factory()
+    return str(len([p for p in skills.iterdir() if (p / "SKILL.md").is_file()]) / 10)
+
+
+def _curating(tmp_path, **kwargs):
+    library = tmp_path / "skills"
+    if not library.exists():
+        (library / "triage").mkdir(parents=True)
+        (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    return Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        _curated_factory(library),
+        rollout_fn=_count_skills,
+        search=Search([Block(Curator(), "skills")]),
+        budget=Budget(max_iterations=2),
+        proposals_per_iteration=1,
+        max_workers=64,
+        **kwargs,
+    )
+
+
+async def test_a_curated_library_is_searched_through_its_values(tmp_path):
+    optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
+    result = await optimizer.run_async()
+    # Each version holds one more skill than its parent, so the last scores highest and ships.
+    assert len(result.candidates) == 3 and result.best.id == list(result.candidates)[-1]
+    assert sorted(json.loads(result.best.values["skills"])) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    assert "skills/skill-2-0-0/SKILL.md\n" in result.best.diff() and result.best.changed == {}
+    copy = optimizer.run_dir / "candidates" / result.best.id / "optimization_files"
+    assert sorted(p.parent.name for p in copy.rglob("SKILL.md")) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    # run.json records the default as a hash, as for text.
+    (info,) = json.loads((optimizer.run_dir / "run.json").read_text())["space"]
+    assert info["kind"] == "skills" and set(info["default"]) == {"sha256", "length"}
+
+
+async def test_a_killed_curated_run_resumes_to_the_same_result(tmp_path):
+    original_optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
+    original = await original_optimizer.run_async()
+    copy = _killed(original_optimizer.run_dir, tmp_path, lambda events: _index(events, "iteration_end"))
+    resumed_optimizer = Optimizer.resume(
+        copy,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=_curated_factory(tmp_path / "skills"),
+        rollout_fn=_count_skills,
+        search=Search([Block(Curator(), "skills")]),
+    )
+    resumed = await resumed_optimizer.run_async()
+    assert list(resumed.candidates) == list(original.candidates)
+    assert resumed.best.id == original.best.id and resumed.best.diff() == original.best.diff()
+
+
+async def test_build_task_gets_a_workspace_for_a_curated_library_alone(tmp_path):
+    library = tmp_path / "skills"
+    (library / "triage").mkdir(parents=True)
+    (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    seen = []
+
+    def build_task(ctx):
+        seen.append((ctx.workspace, ctx.resolve("skills")))
+
+        async def task(case):
+            return "0.1"
+
+        return task
+
+    optimizer = Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        build_task=build_task,
+        space={"skills": DynamicSkillLibrary(library)},
+        search=Search([Block(Curator(), "skills")]),
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=1,
+        max_workers=64,
+        base_dir=tmp_path / "runs",
+    )
+    await optimizer._start()
+    workspace, resolved = seen[0]
+    assert workspace is not None and resolved.is_relative_to(workspace)
+
+
+# ---- patience -------------------------------------------------------------------------------------------
+
+# 0.5, then 1.0, each become the best; the three after them are worse.
+_PATIENCE_UPDATES = (
+    {"temperature": 0.5},
+    {"temperature": 1.0},
+    {"temperature": 0.5, "manager.Window.size": 20},
+    {"temperature": 0.0, "manager.Window.size": 30},
+    {"temperature": 0.5, "manager.Window.size": 40},
+)
+
+
+def _patience_search(*updates):
+    """One scripted update per step over temperature and the window size; the manager block proposes nothing."""
+    return Search(
+        [Block(Scripted(*updates), "temperature", "manager.Window.size"), Block(Scripted(), "manager")],
+        schedule=Joint(),
+    )
+
+
+def _patient(search, *, base_dir, evaluators=None, **kwargs):
+    """One candidate per step, ranked by measured means (the score model returns no fit), so ties are exact."""
+    kwargs.setdefault("budget", Budget(max_iterations=10, patience=2))
+    return _optimizer(
+        _experiment(evaluators=[Temperature()] if evaluators is None else evaluators),
+        rollout_fn=_temperature_rollout,
+        search=search,
+        score_model=_Sequence(),
+        proposals_per_iteration=1,
+        max_workers=64,
+        base_dir=base_dir,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "caps",
+    [
+        {"max_iterations": 10},
+        {"max_iterations": 4},  # the iteration cap is reached at the same step
+        {"max_rollouts": 88},  # the same: 8 for the baseline, 32 for 4 steps, 48 held for the end phase
+    ],
+    ids=["before any cap", "with the iteration cap", "with the rollout cap"],
+)
+async def test_patience_stops_once_the_best_hasnt_changed_for_k_steps_since_its_last_change(tmp_path, caps):
+    search = _patience_search(*_PATIENCE_UPDATES)
+    optimizer = _patient(search, base_dir=tmp_path, budget=Budget(patience=2, **caps))
+    result = await optimizer.run_async()
+    events = _events(optimizer)
+    best = [e["best_after"][0] for e in events if e["event"] == "iteration_end"]
+    # patience=2 stops after step 4 and never asks for the fifth update.
+    assert result.stop_reason == "patience" and len(best) == 4 and len(search.blocks[0].proposer.updates) == 1
+    assert best[0] != best[1] == best[2] == best[3]
+    (stop,) = [e for e in events if e["event"] == "stop"]
+    assert stop["message"] == "the best hasn't changed for 2 steps in a row (Budget(patience=2))"
+    # The end phase runs as after any other stop.
+    assert result.best.values["temperature"] == 1.0 and result.test is not None
+
+
+async def test_patience_compares_the_first_step_with_the_baseline(tmp_path):
+    optimizer = _patient(
+        _patience_search({"temperature": 0.5}, {"temperature": 1.0}),
+        base_dir=tmp_path,
+        objective=Minimize("Temperature"),  # nothing beats the baseline's 0.0
+        budget=Budget(max_iterations=10, patience=1),
+    )
+    reason, events = await _search(optimizer)
+    (stop,) = [e for e in events if e["event"] == "stop"]
+    assert reason == "patience" and len(optimizer._iterations) == 1
+    assert stop["message"] == "the best hasn't changed for 1 step in a row (Budget(patience=1))"
+
+
+async def test_while_nothing_is_feasible_patience_watches_the_candidate_closest_to_the_bounds(tmp_path):
+    # The baseline (0.0) and both 0.5 candidates miss the bound; the second 0.5 is no closer, so patience=1 stops.
+    optimizer = _patient(
+        _patience_search({"temperature": 0.5}, {"temperature": 0.5, "manager.Window.size": 20}, {"temperature": 1.0}),
+        base_dir=tmp_path,
+        evaluators=[Temperature(), Cool()],
+        objective=Maximize("Cool"),
+        constraints=[AtLeast("Temperature", 0.75)],
+        budget=Budget(max_iterations=10, patience=1),
+    )
+    reason, events = await _search(optimizer)
+    best = [e["best_after"][0] for e in events if e["event"] == "iteration_end"]
+    assert reason == "patience" and len(best) == 2 and best[0] == best[1] != optimizer._baseline.id
+
+
+def _pareto_patience(*updates, base_dir, **kwargs):
+    """Temperature against Cool, so every temperature is on the front; Temperature weighs 2."""
+    return _patient(
+        _patience_search(*updates),
+        base_dir=base_dir,
+        evaluators=[Temperature(), Cool()],
+        objective=Pareto(Maximize("Temperature", weight=2), Maximize("Cool")),
+        budget=Budget(max_iterations=20, patience=1),
+        **kwargs,
+    )
+
+
+async def test_under_pareto_patience_watches_the_first_front_members_in_ranking_order(tmp_path):
+    # Steps 2-5 add front members below the ranking's top, each a change. Step 5 pushes the baseline out of the
+    # first max(n_finalists, 5) = 5; step 6's member ranks after it, so nothing changes.
+    optimizer = _pareto_patience(
+        {"temperature": 1.0},
+        {"temperature": 0.5},
+        {"temperature": 1.0, "manager.Window.size": 20},
+        {"temperature": 0.5, "manager.Window.size": 20},
+        {"temperature": 1.0, "manager.Window.size": 30},
+        {"temperature": 0.0, "manager.Window.size": 20},
+        base_dir=tmp_path,
+    )
+    reason, events = await _search(optimizer)
+    fronts = [e["best_after"] for e in events if e["event"] == "iteration_end"]
+    assert reason == "patience" and len(fronts) == 6
+    assert len({front[0] for front in fronts}) == 1 and [len(front) for front in fronts] == [2, 3, 4, 5, 5, 5]
+    assert optimizer._baseline.id not in fronts[4] and fronts[5] == fronts[4]
+
+
+async def test_under_pareto_patience_counts_a_step_with_nothing_feasible_as_a_change(tmp_path):
+    # The baseline (0.0) and the next two candidates (0.5) miss the bound: their steps' front is empty.
+    optimizer = _pareto_patience(
+        {"temperature": 0.5},
+        {"temperature": 0.5, "manager.Window.size": 20},
+        {"temperature": 1.0},
+        base_dir=tmp_path,
+        constraints=[AtLeast("Temperature", 0.75)],
+    )
+    reason, events = await _search(optimizer)
+    fronts = [e["best_after"] for e in events if e["event"] == "iteration_end"]
+    # The fourth step proposes nothing, so it is the first unchanged one.
+    assert reason == "patience" and fronts[:2] == [[], []] and len(fronts) == 4 and fronts[2] == fronts[3] != []
+
+
+def test_under_pareto_patience_ignores_the_order_within_the_front():
+    optimizer = _optimizer(
+        _experiment(evaluators=[Temperature(), Cool()]), objective=Pareto(Maximize("Temperature"), Maximize("Cool"))
+    )
+    optimizer._best, optimizer._unchanged = frozenset({"a", "b"}), 0
+    optimizer._watch(["b", "a"])
+    assert optimizer._unchanged == 1
+
+
+async def test_a_resumed_run_keeps_counting_patience_where_the_killed_one_was(tmp_path):
+    original_optimizer = _patient(_patience_search(*_PATIENCE_UPDATES), base_dir=tmp_path / "runs")
+    original = await original_optimizer.run_async()
+    assert original.stop_reason == "patience" and len(original.iterations) == 4
+    root = original_optimizer._run.root
+
+    def resume(label, where, *updates, **kwargs):
+        """A copy of the run killed at `where`, resumed with the updates its proposer has left at that point."""
+        return _resume(
+            _killed(root, tmp_path / label, where),
+            search=_patience_search(*updates),
+            score_model=_Sequence(),
+            **kwargs,
+        )
+
+    def in_step_4(events):  # step 3, the first unchanged one, is closed: the resumed run must count it
+        return _index(events, "score", after=_index(events, "iteration_end", nth=3))
+
+    def before_the_stop(events):
+        return _index(events, "iteration_end", nth=4)
+
+    _assert_same(await resume("step 4", in_step_4, *_PATIENCE_UPDATES[3:]).run_async(), original, rerun=4)
+    _assert_same(await resume("stop", before_the_stop, *_PATIENCE_UPDATES[4:]).run_async(), original)
+
+    # A smaller patience on resume applies to the replayed count: the search stops without proposing again.
+    shorter = resume("smaller", in_step_4, *_PATIENCE_UPDATES[3:], budget=Budget(max_iterations=10, patience=1))
+    cut = len(shorter._run.events.read())
+    result = await shorter.run_async()
+    assert result.stop_reason == "patience" and len(result.iterations) == 3
+    assert not [e for e in shorter._run.events.read()[cut:] if e["event"] == "propose"]
+
+
+async def test_a_larger_patience_after_a_patience_stop_warns(tmp_path):
+    optimizer = _patient(_patience_search(*_PATIENCE_UPDATES), base_dir=tmp_path)
+    await optimizer.run_async()
+    root = optimizer._run.root
+    with pytest.warns(UserWarning, match=r"search already stopped \(patience\)"):
+        _resume(root, search=_patience_search(), score_model=_Sequence(), budget=Budget(max_iterations=10, patience=3))
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="budget= would let")  # the patience it stopped under
+        _resume(root, search=_patience_search(), score_model=_Sequence(), budget=Budget(max_iterations=10, patience=2))
+
+
+async def test_a_run_recorded_without_patience_resumes_with_none(tmp_path):
+    original_optimizer = _patient(_patience_search(*_PATIENCE_UPDATES), base_dir=tmp_path / "runs")
+    await original_optimizer.run_async()
+    copy = _killed(original_optimizer._run.root, tmp_path, lambda events: _index(events, "iteration_end"))
+    # `run.config` is the `config` event, which `run.json` repeats.
+    first, *rest = (copy / "events.jsonl").read_text().splitlines()
+    config = json.loads(first)
+    del config["config"]["budget"]["patience"]
+    (copy / "events.jsonl").write_text("\n".join([json.dumps(config), *rest]) + "\n")
+    resumed = _resume(copy, search=_patience_search(*_PATIENCE_UPDATES[1:]), score_model=_Sequence())
+    assert resumed._budget.budget == Budget(max_iterations=10)

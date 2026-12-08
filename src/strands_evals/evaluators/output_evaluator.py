@@ -6,6 +6,7 @@ from strands import Agent
 from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
+from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.case_prompt_template import compose_test_prompt
 from .prompt_templates.prompt_templates import judge_output_template as SYSTEM_PROMPT
@@ -131,7 +132,11 @@ class OutputEvaluator(Evaluator[InputT, OutputT]):
             The results of the evaluation as EvaluationOutput.
         """
         evaluator_agent = Agent(
-            model=self.model, tools=self.tools, system_prompt=self.system_prompt, callback_handler=None
+            model=self.model,
+            tools=self.tools,
+            system_prompt=self.system_prompt,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         evaluation_prompt = self._build_prompt(evaluation_case)
         result = evaluator_agent(evaluation_prompt, structured_output_model=EvaluationOutput)
@@ -148,7 +153,11 @@ class OutputEvaluator(Evaluator[InputT, OutputT]):
             The results of the evaluation as EvaluationOutput.
         """
         evaluator_agent = Agent(
-            model=self.model, tools=self.tools, system_prompt=self.system_prompt, callback_handler=None
+            model=self.model,
+            tools=self.tools,
+            system_prompt=self.system_prompt,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         evaluation_prompt = self._build_prompt(evaluation_case)
         result = await evaluator_agent.invoke_async(evaluation_prompt, structured_output_model=EvaluationOutput)

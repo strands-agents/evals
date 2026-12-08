@@ -35,13 +35,12 @@ strands-evals depends on **`strands-agents`** (the Python SDK) for all LLM inter
 - Key SDK surfaces actually imported by this repo (grep-verified):
   - `strands.Agent`, called as `Agent(model=..., system_prompt=..., callback_handler=None)` and invoked via `agent(prompt, structured_output_model=PydanticModel)`
   - `strands.models.model.Model` and provider classes
-  - `strands.agent.agent_result.AgentResult`, `strands.agent.conversation_manager.SlidingWindowConversationManager`
+  - `strands.agent.agent_result.AgentResult`, `strands.context_manager` (`Offload`, `ContextState`; `InteractionsEvaluator` and Reflection pass `context_manager=`, never a conversation manager)
   - `strands.tools.decorator` (`DecoratedFunctionTool`, `FunctionToolMetadata`) and the `@tool` decorator from `strands`
   - `strands.types.content.Message`
   - `strands.types.exceptions` (`EventLoopException`, `ModelThrottledException`)
   - `strands.Skill` (public, exported in `strands.__all__` from `strands.vended_plugins.skills.skill`), used by the skill extractors to read `SKILL.md` frontmatter
   - `strands.decisions` (`DecisionModel`, `DecisionResult`, `Question`, `Uncertain`), used by `TypedRubricEvaluator` (and through it `Cascade`); it reads the per-question `probabilities` in `DecisionResult.metadata`
-  - `strands.experimental.context_manager` (`Offload`, `ContextState`), used by the optimizer's `Reflection` for its agent's `context_manager=`; experimental upstream, so a Strands release can change it, and `import strands_evals.optimization` fails when it does
 - **Not used as SDK imports (do not add to the list without verifying a real import):**
   - `strands.types.traces` — this repo defines its own `strands_evals.types.trace` for session/span modeling; the SDK's trace types are not imported.
   - `strands.telemetry` — the evals repo has its own `strands_evals.telemetry` module. The only reference to `strands.telemetry` is the literal string `"strands.telemetry.tracer"` used as an OpenTelemetry scope name in `mappers/constants.py`.
@@ -75,6 +74,7 @@ strands-evals/
 │   │
 │   ├── evaluators/                           # Evaluator implementations
 │   │   ├── evaluator.py                      # Base Evaluator[InputT, OutputT]
+│   │   ├── _judge_tools.py                   # JudgeToolGuard: refuses a judge's calls to tools it doesn't have
 │   │   ├── cascade.py                        # Cascade: typed rubric first, fallback evaluator for uncertain cases
 │   │   ├── coherence_evaluator.py
 │   │   ├── conciseness_evaluator.py
@@ -158,6 +158,8 @@ strands-evals/
 │   │   └── (data records in types/optimization/)
 │   │
 │   ├── experimental/                         # Experimental features (no stability guarantees)
+│   │   └── context_utilization_evaluator.py  # Useful / gathered tokens over a Session
+│   │                                         # (prompt in evaluators/prompt_templates/)
 │   │
 │   ├── detectors/                            # Failure detection + RCA
 │   │   ├── failure_detector.py               # detect_failures (model.stream text mode)
@@ -224,6 +226,14 @@ strands-evals/
 │   │   ├── _io.py                            # stdin/stdout/file helpers
 │   │   ├── _optimize.py                      # `optimize`: flags -> Optimizer, cli.json, the .toml run file
 │   │   ├── _harness.py                       # `optimize --config`: a strands-harness portable config as the agent
+│   │   ├── _ui_server.py                     # loopback HTTP server behind `ui`: token and Host rules, routes, guarded writes
+│   │   ├── _ui_discovery.py                  # what `ui` finds in a folder and how it pairs it
+│   │   ├── _ui_evaluators.py                 # the evaluator catalogue the `ui` editor offers
+│   │   ├── _ui_markdown.py                   # the Markdown of a report, experiment or session, which nothing else writes
+│   │   ├── assets/                           # the `ui` page; no build step, inlined into one document when served
+│   │   │   ├── ui.html                       # markup
+│   │   │   ├── ui.css                        # Strands theme tokens and components
+│   │   │   └── ui-*.js                       # one classic script per concern, loaded in the order ui.html lists
 │   │   └── commands/                         # subcommand implementations
 │   │       ├── run.py
 │   │       ├── validate.py
@@ -231,7 +241,8 @@ strands-evals/
 │   │       ├── diagnose.py
 │   │       ├── generate.py
 │   │       ├── fetch.py                      # pull Session JSON from a TraceProvider
-│   │       └── optimize.py                   # `optimize run` / `optimize resume`
+│   │       ├── optimize.py                   # `optimize run` / `optimize resume`
+│   │       └── ui.py                         # browse and edit experiments, reports and optimizer runs
 │   │
 │   ├── __main__.py                           # `python -m strands_evals` shim → cli.main
 │   │
@@ -275,6 +286,10 @@ strands-evals/
 │       ├── optimization/
 │       └── redteam/
 │
+├── tests/skills/                             # Tests of the agent skills' assets (copied and filled in as each skill does)
+│
+├── tests/ui/                                 # jsdom suites for the `ui` page over the real server (Node; see its README)
+│
 ├── tests_integ/                              # Integration tests (real providers)
 │
 ├── pyproject.toml
@@ -288,9 +303,11 @@ strands-evals/
 
 - **`.agents/skills/`**: Agent skills, one directory per skill containing a `SKILL.md`; the folder name must match the skill's `name` frontmatter.
 - **`src/strands_evals/`**: All production code
-- **`src/strands_evals/cli/`**: `strands-evals` console script — seven subcommands (`run`, `validate`, `report`, `diagnose`, `generate`, `fetch`, `optimize`) plus the `module:attr` resolver and synthesized task wrapper used by `--agent`. `optimize` (`run` / `resume`, built in `_optimize.py`) imports `strands_evals.optimization` only when invoked, since it needs the `optimization` extra. `fetch` has per-provider sub-subcommands (`cloudwatch`, `langfuse`, `opensearch`); langfuse / opensearch are imported lazily so they only fail when invoked without their extra installed.
+- **`src/strands_evals/cli/`**: `strands-evals` console script — eight subcommands (`run`, `validate`, `report`, `diagnose`, `generate`, `fetch`, `optimize`, `ui`) plus the `module:attr` resolver and synthesized task wrapper used by `--agent`. `optimize` (`run` / `resume`, built in `_optimize.py`) imports `strands_evals.optimization` only when invoked, since it needs the `optimization` extra. `fetch` has per-provider sub-subcommands (`cloudwatch`, `langfuse`, `opensearch`); langfuse / opensearch are imported lazily so they only fail when invoked without their extra installed.
 - **`tests/strands_evals/`**: Unit tests mirroring src/ structure
 - **`tests/strands_evals/cli/`**: CLI tests; fixtures live under `cli/fixtures/` and are referenced by tests via `tests.strands_evals.cli.fixtures.*:attr` specs
+- **`tests/skills/`**: Tests of the assets under `.agents/skills/`: each test copies an asset and fills in its `Edit:` blocks the way the skill does
+- **`tests/ui/`**: jsdom suites that drive the `ui` page; Node, not pytest, run by the `UI Tests` job in CI
 - **`tests_integ/`**: Integration tests using real trace providers and model endpoints
 - **`docs are not vendored yet`**: CONTRIBUTING.md and STYLE_GUIDE.md are the canonical references
 

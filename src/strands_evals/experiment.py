@@ -20,6 +20,7 @@ from typing_extensions import Any, Generic
 from .case import Case
 from .detectors.diagnosis import diagnose_session
 from .evaluation_data_store import EvaluationDataStore
+from .evaluators._judge_tools import JudgeToolCallError
 from .evaluators.cascade import Cascade
 from .evaluators.coherence_evaluator import CoherenceEvaluator
 from .evaluators.conciseness_evaluator import ConcisenessEvaluator
@@ -55,6 +56,7 @@ from .evaluators.tool_parameter_accuracy_evaluator import ToolParameterAccuracyE
 from .evaluators.tool_selection_accuracy_evaluator import ToolSelectionAccuracyEvaluator
 from .evaluators.trajectory_evaluator import TrajectoryEvaluator
 from .evaluators.typed_rubric_evaluator import TypedRubricEvaluator
+from .experimental.context_utilization_evaluator import ContextUtilizationEvaluator
 from .telemetry import get_tracer, serialize
 from .telemetry._cloudwatch_logger import _send_to_cloudwatch
 from .types.detector import DiagnosisConfig
@@ -72,24 +74,64 @@ _INITIAL_RETRY_DELAY = 4
 _MAX_RETRY_DELAY = 240  # 4 minutes
 
 
-def _is_context_overflow(exception: BaseException) -> bool:
-    """Whether `exception` is, or was explicitly raised from, a judge context-window overflow.
+def _raised_from(exception: BaseException, kind: type[BaseException]) -> bool:
+    """Whether `exception` is, or was explicitly raised from, an exception of type `kind`.
 
     Type-only on purpose. `detectors.utils._is_context_exceeded` also matches message substrings
     such as "too long", which is fine where a false positive only triggers chunking. Here a false
     positive would turn a real evaluator error (say `ValueError("expected_output too long")`) into
-    an unjudged row and hide it, so only `ContextWindowOverflowException` counts.
+    an unjudged row and hide it, so only the type counts.
     """
     seen: set[int] = set()
     current: BaseException | None = exception
     while current is not None and id(current) not in seen:
-        if isinstance(current, ContextWindowOverflowException):
+        if isinstance(current, kind):
             return True
         seen.add(id(current))
         # Only an explicit `raise ... from` chain. Following `__context__` would misread a real
         # error raised after an overflow was caught and handled (e.g. a retry) as an overflow.
         current = current.__cause__
     return False
+
+
+def _builtin_evaluator_types() -> dict[str, type[Evaluator]]:
+    """The evaluator names `from_dict` resolves without any custom evaluators passed in."""
+    return {
+        "Evaluator": Evaluator,
+        "OutputEvaluator": OutputEvaluator,
+        "TrajectoryEvaluator": TrajectoryEvaluator,
+        "InteractionsEvaluator": InteractionsEvaluator,
+        "CoherenceEvaluator": CoherenceEvaluator,
+        "ConcisenessEvaluator": ConcisenessEvaluator,
+        "ContextUtilizationEvaluator": ContextUtilizationEvaluator,
+        "CorrectnessEvaluator": CorrectnessEvaluator,
+        "FaithfulnessEvaluator": FaithfulnessEvaluator,
+        "GoalSuccessRateEvaluator": GoalSuccessRateEvaluator,
+        "HarmfulnessEvaluator": HarmfulnessEvaluator,
+        "HelpfulnessEvaluator": HelpfulnessEvaluator,
+        "InstructionFollowingEvaluator": InstructionFollowingEvaluator,
+        "RefusalEvaluator": RefusalEvaluator,
+        "ResponseRelevanceEvaluator": ResponseRelevanceEvaluator,
+        "SkillInstructionFollowingEvaluator": SkillInstructionFollowingEvaluator,
+        "SkillSelectionAccuracyEvaluator": SkillSelectionAccuracyEvaluator,
+        "StereotypingEvaluator": StereotypingEvaluator,
+        "ToolParameterAccuracyEvaluator": ToolParameterAccuracyEvaluator,
+        "ToolSelectionAccuracyEvaluator": ToolSelectionAccuracyEvaluator,
+        "MultimodalCorrectnessEvaluator": MultimodalCorrectnessEvaluator,
+        "MultimodalFaithfulnessEvaluator": MultimodalFaithfulnessEvaluator,
+        "MultimodalInstructionFollowingEvaluator": MultimodalInstructionFollowingEvaluator,
+        "MultimodalOutputEvaluator": MultimodalOutputEvaluator,
+        "MultimodalOverallQualityEvaluator": MultimodalOverallQualityEvaluator,
+        "Equals": Equals,
+        "Contains": Contains,
+        "StartsWith": StartsWith,
+        "StateEquals": StateEquals,
+        "StructuredOutputSimilarity": StructuredOutputSimilarity,
+        "ToolCalled": ToolCalled,
+        "SkillInvoked": SkillInvoked,
+        "TypedRubricEvaluator": TypedRubricEvaluator,
+        "Cascade": Cascade,
+    }
 
 
 class Experiment(Generic[InputT, OutputT, ReportT]):
@@ -474,12 +516,19 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
                 "detailed_results": [],
             }
         except Exception as e:
-            # A judge whose prompt overflowed its context window never produced a verdict. Record a
-            # NOT_APPLICABLE row marked COULD_NOT_EVALUATE: is_applicable leaves it out of averages
-            # (its 0.0 is not a judgment of the agent), and test_pass=False keeps pass/fail gates
-            # failing, since nothing was judged. Every other error keeps its score-0 failure shape.
-            if _is_context_overflow(e):
-                reason = f"Could not evaluate: judge context window exceeded ({str(e)})"
+            # A judge whose prompt overflowed its context window, or that kept calling tools it doesn't
+            # have, never produced a verdict. Record a NOT_APPLICABLE row marked COULD_NOT_EVALUATE:
+            # is_applicable leaves it out of averages (its 0.0 is not a judgment of the agent), and
+            # test_pass=False keeps pass/fail gates failing, since nothing was judged. Every other
+            # error keeps its score-0 failure shape.
+            unjudged = None
+            if _raised_from(e, ContextWindowOverflowException):
+                unjudged = ("judge_context_window_exceeded", "judge context window exceeded")
+            elif _raised_from(e, JudgeToolCallError):
+                unjudged = ("judge_called_missing_tools", "judge kept calling tools it doesn't have")
+            if unjudged is not None:
+                cause, description = unjudged
+                reason = f"Could not evaluate: {description} ({str(e)})"
                 return {
                     "evaluator_name": evaluator.get_name(),
                     "evaluator_type": evaluator.get_type_name(),
@@ -492,7 +541,7 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
                             test_pass=False,
                             reason=reason,
                             label=NOT_APPLICABLE,
-                            metadata={COULD_NOT_EVALUATE: "judge_context_window_exceeded"},
+                            metadata={COULD_NOT_EVALUATE: cause},
                         )
                     ],
                 }
@@ -834,41 +883,7 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
         """
         custom_evaluators = custom_evaluators or []
         cases: list[Case] = [Case.model_validate(case_data) for case_data in data["cases"]]
-        default_evaluators: dict[str, type[Evaluator]] = {
-            "Evaluator": Evaluator,
-            "OutputEvaluator": OutputEvaluator,
-            "TrajectoryEvaluator": TrajectoryEvaluator,
-            "InteractionsEvaluator": InteractionsEvaluator,
-            "CoherenceEvaluator": CoherenceEvaluator,
-            "ConcisenessEvaluator": ConcisenessEvaluator,
-            "CorrectnessEvaluator": CorrectnessEvaluator,
-            "FaithfulnessEvaluator": FaithfulnessEvaluator,
-            "GoalSuccessRateEvaluator": GoalSuccessRateEvaluator,
-            "HarmfulnessEvaluator": HarmfulnessEvaluator,
-            "HelpfulnessEvaluator": HelpfulnessEvaluator,
-            "InstructionFollowingEvaluator": InstructionFollowingEvaluator,
-            "RefusalEvaluator": RefusalEvaluator,
-            "ResponseRelevanceEvaluator": ResponseRelevanceEvaluator,
-            "SkillInstructionFollowingEvaluator": SkillInstructionFollowingEvaluator,
-            "SkillSelectionAccuracyEvaluator": SkillSelectionAccuracyEvaluator,
-            "StereotypingEvaluator": StereotypingEvaluator,
-            "ToolParameterAccuracyEvaluator": ToolParameterAccuracyEvaluator,
-            "ToolSelectionAccuracyEvaluator": ToolSelectionAccuracyEvaluator,
-            "MultimodalCorrectnessEvaluator": MultimodalCorrectnessEvaluator,
-            "MultimodalFaithfulnessEvaluator": MultimodalFaithfulnessEvaluator,
-            "MultimodalInstructionFollowingEvaluator": MultimodalInstructionFollowingEvaluator,
-            "MultimodalOutputEvaluator": MultimodalOutputEvaluator,
-            "MultimodalOverallQualityEvaluator": MultimodalOverallQualityEvaluator,
-            "Equals": Equals,
-            "Contains": Contains,
-            "StartsWith": StartsWith,
-            "StateEquals": StateEquals,
-            "StructuredOutputSimilarity": StructuredOutputSimilarity,
-            "ToolCalled": ToolCalled,
-            "SkillInvoked": SkillInvoked,
-            "TypedRubricEvaluator": TypedRubricEvaluator,
-            "Cascade": Cascade,
-        }
+        default_evaluators = _builtin_evaluator_types()
         all_evaluators: dict[str, type[Evaluator]] = {
             **default_evaluators,
             **{v.get_type_name(): v for v in custom_evaluators},
