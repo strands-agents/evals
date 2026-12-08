@@ -89,6 +89,9 @@ def test_run_saves_its_inputs_and_prints_the_result(experiment_path, tmp_path, c
         "pareto": False,
         "constraints": ["tokens<=450"],
         "reflection_model": None,
+        "reflection_max_tokens": None,
+        "reflection_model_attempts": None,
+        "reflection_max_retry_delay": None,
         "search": None,
         "selection": None,
         "score_model": None,
@@ -983,14 +986,19 @@ def test_n_finalists_replaces_the_files_final_pick(experiment_path, tmp_path, ca
     assert json.loads((_only_run(tmp_path) / "run.json").read_text())["final_pick"]["n_finalists"] == 1
 
 
-def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, monkeypatch, capsys):
-    models = []
+def _spy_reflection(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
 
-    def reflection(model=None):
-        models.append(model)
+    def reflection(**kwargs):
+        calls.append(kwargs)
         return AddInstruction()
 
     monkeypatch.setattr(_optimize, "Reflection", reflection)
+    return calls
+
+
+def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, monkeypatch, capsys):
+    calls = _spy_reflection(monkeypatch)
     _write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     body = (
@@ -998,7 +1006,68 @@ def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, m
     )
     path = _write_run_file(tmp_path, body)
     assert main(["--json", "optimize", "run", str(path), "--reflection-model", "some-model"]) == 0
-    assert models == ["some-model"]
+    assert calls == [{"model": "some-model"}]
+
+
+def test_reflection_limits_reach_the_reflection_from_flags_and_the_run_file(
+    experiment_path, tmp_path, monkeypatch, capsys
+):
+    calls = _spy_reflection(monkeypatch)
+    _write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    body = (
+        SETTINGS + 'reflection_max_tokens = 16000\nobjective = ["maximize:Correct"]\n\n[agent]\nconfig = "agent.json"\n'
+    )
+    path = _write_run_file(tmp_path, body)
+    flags = ["--reflection-model-attempts", "3", "--reflection-max-retry-delay", "60"]
+    assert main(["--json", "optimize", "run", str(path), *flags]) == 0, capsys.readouterr().err
+    assert calls == [{"max_tokens": 16000, "model_attempts": 3, "max_retry_delay": 60}]
+    saved = json.loads((_only_run(tmp_path) / "cli.json").read_text())
+    assert (
+        saved["reflection_max_tokens"],
+        saved["reflection_model_attempts"],
+        saved["reflection_max_retry_delay"],
+    ) == (
+        16000,
+        3,
+        60,
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "argument"),
+    [
+        ("--reflection-max-tokens", "max_tokens"),
+        ("--reflection-model-attempts", "model_attempts"),
+        ("--reflection-max-retry-delay", "max_retry_delay"),
+    ],
+)
+def test_reflection_limits_exclude_search_and_need_text(experiment_path, tmp_path, monkeypatch, capsys, flag, argument):
+    assert main([*_run_args(experiment_path, tmp_path), "--search", f"{AGENTS}:search", flag, "5"]) == 2
+    assert f"--search and {flag}: set {argument}= on the search's Reflection" in capsys.readouterr().err
+    config = _write_config(tmp_path, effort="auto")
+    monkeypatch.chdir(tmp_path)
+    args = _config_args(experiment_path, config, tmp_path, "--no-tune-instructions", "--tune", 'effort=["auto","low"]')
+    assert main([*args, flag, "5"]) == 2
+    assert f"{flag} is set, but nothing tuned is text" in capsys.readouterr().err
+
+
+def test_resume_takes_new_reflection_limits_and_keeps_them(experiment_path, tmp_path, monkeypatch, capsys):
+    real = _optimize.Reflection
+    calls = _spy_reflection(monkeypatch)
+    config = _write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert main([*_config_args(experiment_path, config, tmp_path), "--reflection-max-tokens", "16000"]) == 0
+    killed = _killed_copy(_only_run(tmp_path), tmp_path)
+    capsys.readouterr()
+    monkeypatch.setattr(_optimize, "Reflection", real)
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "0"]) == 2
+    assert json.loads((killed / "cli.json").read_text())["reflection_model_attempts"] is None  # a bad value isn't saved
+    calls = _spy_reflection(monkeypatch)
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "3"]) == 0
+    assert calls == [{"max_tokens": 16000, "model_attempts": 3}]
+    saved = json.loads((killed / "cli.json").read_text())
+    assert saved["reflection_max_tokens"] == 16000 and saved["reflection_model_attempts"] == 3
 
 
 def test_ctrl_c_before_the_run_starts(experiment_path, tmp_path, monkeypatch, capsys):

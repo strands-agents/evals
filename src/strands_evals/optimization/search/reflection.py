@@ -70,9 +70,8 @@ from .proposer import ProposalRequest, Proposer
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL_ID = "global.anthropic.claude-sonnet-5-5"  # run at temperature 1.0
-# The most output tokens per reply of the model Reflection builds, when Strands knows its limit and it is higher:
-# room to write a block's texts in one reply, and bounded, since Bedrock counts a request's `max_tokens` against the
-# account's tokens-per-minute quota.
+# The cap on the default `max_tokens`: room for a block's texts in one reply, while Bedrock counts each request's
+# `max_tokens` against the account's tokens-per-minute quota.
 _MAX_TOKENS = 32_000
 
 # A tool result longer than this is cut, with a note telling the agent to read less at once.
@@ -119,9 +118,8 @@ _VERSION_HEADER = re.compile(r"^# Version \d+(?: \(the baseline\))?[ \t]*\r?\n(?
 _DIGEST_CHARS = 20_000
 _DIGEST_FILE = "DIGEST.md"
 
-# By default (`Reflection(model_attempts=..., max_retry_delay=...)`), a model call failing with a transient error is
-# tried up to this many times in all, Strands waiting 4 s before the first retry and twice as long before each next
-# one, at most 240 s: about 8 minutes of waiting between the tries.
+# Default retries of a model call on a transient error: 8 tries, waiting 4 s and doubling up to 240 s (about 8
+# minutes in all).
 _MODEL_ATTEMPTS = 8
 _RETRY_DELAY = 4
 _MAX_RETRY_DELAY = 240
@@ -211,22 +209,14 @@ class Reflection(Proposer):
                 always the working folder, and `OLDPWD` is never set. Copied here: `shell_env=os.environ` gives
                 the shell this process's environment as it is now, credentials included. To pass a few through:
                 `{k: os.environ[k] for k in ("LD_LIBRARY_PATH",) if k in os.environ}`.
-            max_tokens: The most output tokens per model reply, when Reflection builds the model (`model` is a
-                model id or None). None means the model's output limit as the installed Strands knows it, capped at
-                32,000; for a model Strands knows no limit for, none is sent and Bedrock's default applies (a fixed
-                32,000 would be refused by a model with a lower limit). A reply that reaches the limit is sent back
-                to be continued, as any reply cut at the output limit (see `propose`). Not allowed with a `Model`:
-                set the limit there.
-            model_attempts: How many times one model call is tried when it fails on a throttle or another
-                transient error (the model service's own failure, a timeout, a lost connection); past them the
-                error is raised. 1 tries each call once. Any other error, credential errors included, is raised at
-                once.
-            max_retry_delay: The longest wait, in seconds, before a model call is tried again. The waits double
-                from 4 seconds up to it; 0 tries again at once. With the defaults, a call waits about 8 minutes in
-                all before its error is raised.
+            max_tokens: The most output tokens per reply of the model built from a model id. None: the limit
+                Strands knows for the model, capped at 32,000, or no limit sent when Strands knows none. For a
+                `Model`, set it on the `Model`.
+            model_attempts: Tries per model call on a throttle or another transient error (a service error, a
+                timeout, a lost connection). Other errors are raised at once.
+            max_retry_delay: The longest wait, in seconds, between those tries; waits double from 4 s.
 
-        Neither `max_tokens` nor the two retry settings are in `config()`: they change only whether a call fails,
-        not what the agent is shown, so a run may resume with other values.
+        These three are not in `config()`, so a run may resume with other values.
 
         Raises:
             TypeError: `model` is not a `Model`, a model id, or None, `system_prompt` is not a string,
@@ -532,8 +522,7 @@ class Reflection(Proposer):
     def _model(self) -> Model:
         """The proposer's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
         (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
-        definitions included), adaptive retries, and `max_tokens` (by default the output limit Strands knows for the
-        model, capped at `_MAX_TOKENS`; none sent when Strands knows none)."""
+        definitions included), adaptive retries, and `max_tokens` (see `__init__`)."""
         if isinstance(self.model, Model):
             return self.model
         model = BedrockModel(
@@ -545,7 +534,7 @@ class Reflection(Proposer):
                 retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
             ),
         )
-        known = model.get_config().get("max_tokens")  # with none set: the model's output limit, when Strands knows it
+        known = model.get_config().get("max_tokens")  # the limit Strands knows for the model, or None
         if self.max_tokens is not None:
             model.update_config(max_tokens=self.max_tokens)
         elif known is not None and known > _MAX_TOKENS:
@@ -1527,11 +1516,11 @@ def _leak(value: str, held: Any, names: Sequence[str], sources: Sequence[str]) -
 
 
 class _TransientRetry(ModelRetryStrategy):
-    """Strands' retry of a failed model call, with its exponential backoff (`max_attempts` tries in all, waits of at
-    most `max_delay` seconds), extended from throttling to the other errors a trial is re-run for (`classify`) except
-    credential errors: the model service's own errors, also inside a streamed response, and a lost connection. Each
-    failure with one of these goes to `on_retry`. Anything else is raised at once: no access to the model, an invalid
-    model id, or credentials that are missing or expired (`is_credential_error`), which waiting can't fix."""
+    """Strands' retry of a failed model call (`max_attempts` tries, waits of at most `max_delay` seconds), extended
+    from throttling to the other errors a trial is re-run for (`classify`) except credential errors: the model
+    service's own errors, also inside a streamed response, and a lost connection. Each failure with one of these goes
+    to `on_retry`. Anything else is raised at once: no access to the model, an invalid model id, or credentials that
+    are missing or expired (`is_credential_error`), which waiting can't fix."""
 
     def __init__(
         self,

@@ -94,6 +94,9 @@ class Inputs:
     pareto: bool = False
     constraints: list[str] = field(default_factory=list)
     reflection_model: str | None = None
+    reflection_max_tokens: int | None = None
+    reflection_model_attempts: int | None = None
+    reflection_max_retry_delay: int | None = None
     search: str | None = None
     selection: str | None = None
     score_model: str | None = None
@@ -341,20 +344,46 @@ def build_objective(inputs: Inputs) -> Objective | None:
     return objectives[0] if len(objectives) == 1 else WeightedSum(*objectives)
 
 
+# Each `--reflection-*` flag's `Inputs` field and the `Reflection` argument it sets.
+REFLECTION_FLAGS = {
+    "reflection_model": "model",
+    "reflection_max_tokens": "max_tokens",
+    "reflection_model_attempts": "model_attempts",
+    "reflection_max_retry_delay": "max_retry_delay",
+}
+
+
+def reflection_given(source: Any) -> list[str]:
+    """The `REFLECTION_FLAGS` fields set on `source` (`Inputs` or parsed arguments)."""
+    return [field for field in REFLECTION_FLAGS if getattr(source, field) is not None]
+
+
+def search_conflict(source: Any) -> str | None:
+    """The error for `--search` given with a `--reflection-*` flag, else None."""
+    given = reflection_given(source)
+    if source.search is None or not given:
+        return None
+    return f"--search and {_flag(given[0])}: set {REFLECTION_FLAGS[given[0]]}= on the search's Reflection"
+
+
+def _flag(field: str) -> str:
+    return "--" + field.replace("_", "-")
+
+
 def build_search(space: Space, inputs: Inputs) -> Search | None:
-    """`--search`'s `Search`; else the default search, with `Reflection(model=...)` on the text keys when
-    `--reflection-model` is given."""
+    """`--search`'s `Search`; else, with a `--reflection-*` flag, a `Reflection` built from them on the text keys."""
+    conflict = search_conflict(inputs)
+    if conflict is not None:
+        raise ValueError(conflict)
     if inputs.search is not None:
-        if inputs.reflection_model is not None:
-            raise ValueError("--search and --reflection-model: set the model in the search's Reflection(model=...)")
         return load_hook(inputs.search, "--search", Search, "a Search")  # type: ignore[no-any-return]
-    reflection_model = inputs.reflection_model
-    if reflection_model is None:
+    given = reflection_given(inputs)
+    if not given:
         return None
     names = list(dict.fromkeys(info.name for info in space.params() if info.kind == "text"))
     if not names:
-        raise ValueError("--reflection-model is set, but nothing tuned is text")
-    return Search([Block(Reflection(model=reflection_model), *names)])
+        raise ValueError(f"{_flag(given[0])} is set, but nothing tuned is text")
+    return Search([Block(Reflection(**{REFLECTION_FLAGS[field]: getattr(inputs, field) for field in given}), *names)])
 
 
 def agent_arguments(inputs: Inputs) -> dict[str, Any]:
@@ -513,8 +542,8 @@ _AGENT_KEYS = frozenset(key for keys in _ROUTE_KEYS.values() for key in keys)
 _PATH_KEYS = ("experiment", "config", "base_dir")
 # Flags that exclude each other: given on the command line, one replaces the file's value of the other.
 _EXCLUSIVE = (
-    ("search", "reflection_model"),
-    ("reflection_model", "search"),
+    *(("search", flag) for flag in REFLECTION_FLAGS),
+    *((flag, "search") for flag in REFLECTION_FLAGS),
     ("final_pick", "n_finalists"),
     ("n_finalists", "final_pick"),
     ("objective_specs", "pareto"),
@@ -552,7 +581,7 @@ def apply_run_file(path: Path, parser: argparse.ArgumentParser, args: argparse.N
     are dropped, those that do are kept (with `--agent`: `rollout`, `environment`; with `--build-task`: the other
     of `build_task` / `space`; with `--config`, or `--agent` naming an agent file: `tune`, `tune_instructions`,
     `rollout`). Likewise a flag that excludes
-    another replaces the file's value of it (`--search` / `reflection_model`, `--final-pick` / `n_finalists`,
+    another replaces the file's value of it (`--search` / `reflection_*`, `--final-pick` / `n_finalists`,
     `--objective` / `pareto`). Paths
     (`experiment`, `config`, `base_dir`) and path-form `MODULE:ATTR`s resolve against the file's folder; dotted
     modules import from the working directory, as on the command line.
