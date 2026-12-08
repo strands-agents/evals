@@ -14,7 +14,6 @@ from botocore.exceptions import (
     ReadTimeoutError,
     TokenRetrievalError,
 )
-from strands import Agent, ModelRetryStrategy
 from strands.types.exceptions import (
     ContextWindowOverflowException,
     EventLoopException,
@@ -375,70 +374,6 @@ async def test_a_reply_cut_at_the_output_limit_every_time_is_raised_after_2_send
         await reflection.propose(request(events=events))
     assert model.calls == 3
     assert [e for e, _ in events] == ["proposer_usage"]
-
-
-@pytest.mark.parametrize(
-    ("max_attempts", "throttles", "raised"),
-    [(1, 1, True), (3, 2, False), (3, 3, True)],
-    ids=["one-attempt", "retried", "attempts-run-out"],
-)
-async def test_the_retry_strategy_retries_a_throttled_call_before_the_error_is_raised(max_attempts, throttles, raised):
-    """A throttle is retried in the same conversation up to the given strategy's attempts; past them it is raised
-    (Reflection's own retry would have retried every one of these). A given strategy logs no `proposer_retry`."""
-    turns = [ModelThrottledException("slow down")] * throttles
-    turns += [write("p.txt", "Be brief."), submit(prompt="p.txt"), "Done."]
-    strategy = ModelRetryStrategy(max_attempts=max_attempts, initial_delay=0)
-    reflection = Reflection(ScriptedModel(turns), retry_strategy=strategy)
-    reflection._warned = True
-    events = []
-    if raised:
-        with pytest.raises(ModelThrottledException, match="slow down"):
-            await reflection.propose(request(events=events))
-        assert [e for e, _ in events] == ["proposer_usage"]
-    else:
-        (patch,) = await reflection.propose(request(events=events))
-        assert patch.updates == {"prompt": "Be brief.\n"} and events == []
-
-
-class _Labeled(ModelRetryStrategy):
-    """A strategy subclass with state of its own."""
-
-    def __init__(self, label, **kwargs):
-        super().__init__(**kwargs)
-        self.label = label
-
-
-@pytest.fixture
-def retry_strategies(monkeypatch):
-    """The `retry_strategy` given to each `Agent` Reflection builds, "not passed" when none is."""
-    given = []
-
-    class Recording(Agent):
-        def __init__(self, *args, **kwargs):
-            given.append(kwargs.get("retry_strategy", "not passed"))
-            super().__init__(*args, **kwargs)
-
-    monkeypatch.setattr(reflection_module, "Agent", Recording)
-    return given
-
-
-async def test_each_agent_gets_its_own_copy_of_the_retry_strategy(retry_strategies):
-    """Concurrent calls must not share a strategy's attempt count."""
-    strategy = _Labeled("kept", max_attempts=3)
-    proposer = Reflection(ScriptedModel(["Nothing to change."]), retry_strategy=strategy)
-    proposer._warned = True
-    assert await proposer.propose(request(n=2)) == []
-    first, second = retry_strategies
-    assert type(first) is type(second) is _Labeled and first.label == second.label == "kept"
-    assert len({id(first), id(second), id(proposer.retry_strategy), id(strategy)}) == 4
-
-
-async def test_no_retry_strategy_keeps_reflections_own_retry(retry_strategies):
-    """With no strategy given, each agent gets Reflection's own retry of transient errors."""
-    proposer = Reflection(ScriptedModel(["Nothing to change."]))
-    proposer._warned = True
-    assert await proposer.propose(request()) == []
-    assert [type(strategy) for strategy in retry_strategies] == [reflection_module._TransientRetry]
 
 
 async def test_a_value_naming_a_shown_case_is_screened():

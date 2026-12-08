@@ -9,7 +9,6 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from strands import ModelRetryStrategy
 
 from strands_evals.optimization.search import reflection
 from strands_evals.optimization.search.reflection import (
@@ -382,10 +381,16 @@ def test_over_limit_retries_must_be_at_least_0():
         Reflection(over_limit_retries=-1)
 
 
-def test_the_built_model_sends_at_most_32000_tokens_by_default():
+def test_the_built_model_caps_a_known_output_limit_at_32000_by_default():
+    """Strands gives the default model 128,000 output tokens, which Bedrock counts against the account's quota."""
     assert Reflection()._model().get_config()["max_tokens"] == 32_000
     assert Reflection("global.anthropic.claude-sonnet-5-5")._model().get_config()["max_tokens"] == 32_000
-    assert Reflection("unknown.model-v1")._model().get_config()["max_tokens"] == 32_000
+
+
+def test_the_built_model_sends_no_limit_for_a_model_strands_knows_none_for():
+    """Bedrock's default applies, as before: a fixed 32,000 is refused by a model with a lower limit (Bedrock refuses
+    it for Nova Micro, whose limit is 10,000, as "exceeds the model limit of 10000")."""
+    assert Reflection("unknown.model-v1")._model().get_config().get("max_tokens") is None
 
 
 def test_the_built_model_keeps_a_lower_output_limit_strands_knows():
@@ -420,18 +425,6 @@ def test_max_tokens_must_be_an_integer(max_tokens):
 def test_max_tokens_must_be_at_least_1(max_tokens):
     with pytest.raises(ValueError, match="max_tokens"):
         Reflection(max_tokens=max_tokens)
-
-
-@pytest.mark.parametrize("strategy", [3, {"max_attempts": 3}])
-def test_retry_strategy_must_be_a_model_retry_strategy(strategy):
-    with pytest.raises(TypeError, match="must be a ModelRetryStrategy or None"):
-        Reflection(retry_strategy=strategy)
-
-
-def test_retry_strategy_is_copied():
-    strategy = ModelRetryStrategy(max_attempts=3)
-    copied = Reflection(retry_strategy=strategy).retry_strategy
-    assert type(copied) is ModelRetryStrategy and copied is not strategy
 
 
 @pytest.mark.parametrize("threshold", [True, "0.5"])

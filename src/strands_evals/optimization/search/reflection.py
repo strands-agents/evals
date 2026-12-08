@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import hashlib
 import json
 import logging
@@ -71,7 +70,7 @@ from .proposer import ProposalRequest, Proposer
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL_ID = "global.anthropic.claude-sonnet-5-5"  # run at temperature 1.0
-# The default output limit per reply of the model Reflection builds, unless Strands knows a lower limit for the model:
+# The most output tokens per reply of the model Reflection builds, when Strands knows its limit and it is higher:
 # room to write a block's texts in one reply, and bounded, since Bedrock counts a request's `max_tokens` against the
 # account's tokens-per-minute quota.
 _MAX_TOKENS = 32_000
@@ -188,7 +187,6 @@ class Reflection(Proposer):
         over_limit_retries: int = 2,
         shell_env: Mapping[str, str] | None = None,
         max_tokens: int | None = None,
-        retry_strategy: ModelRetryStrategy | None = None,
     ):
         """Configure the proposer agent.
 
@@ -211,22 +209,16 @@ class Reflection(Proposer):
                 the shell this process's environment as it is now, credentials included. To pass a few through:
                 `{k: os.environ[k] for k in ("LD_LIBRARY_PATH",) if k in os.environ}`.
             max_tokens: The most output tokens per model reply, when Reflection builds the model (`model` is a
-                model id or None). None means 32,000, or the model's output limit when the installed Strands knows
-                it and it is lower; set it for a model whose lower limit Strands doesn't know. A reply that reaches
-                the limit is sent back to be continued, as any reply cut at the output limit (see `propose`). Not
-                allowed with a `Model`: set the limit there.
-            retry_strategy: How the agent retries a failed model call. Copied here, and copied again for every
-                agent, so concurrent calls never share its state and each starts with a fresh count. None keeps
-                Reflection's own retry: throttles and the other transient errors a trial is re-run for, with
-                exponential backoff, each logged as `proposer_retry`. A given strategy replaces it: only the errors
-                it retries are retried, and no `proposer_retry` is logged. `ModelRetryStrategy(max_attempts=1)`
-                makes each model call once (the model client's own retries still apply).
+                model id or None). None means the model's output limit as the installed Strands knows it, capped at
+                32,000; for a model Strands knows no limit for, none is sent and Bedrock's default applies (a fixed
+                32,000 would be refused by a model with a lower limit). A reply that reaches the limit is sent back
+                to be continued, as any reply cut at the output limit (see `propose`). Not allowed with a `Model`:
+                set the limit there.
 
         Raises:
             TypeError: `model` is not a `Model`, a model id, or None, `system_prompt` is not a string,
                 `success_threshold` is not a number or None, `over_limit_retries` is not an integer, `shell_env`
-                is not a mapping of strings to strings, `max_tokens` is not an integer or None, or
-                `retry_strategy` is not a `ModelRetryStrategy` or None.
+                is not a mapping of strings to strings, or `max_tokens` is not an integer or None.
             ValueError: `success_threshold` is outside [0, 1], `over_limit_retries` is below 0, a `shell_env` name
                 holds `=` or NUL or a value holds NUL, the `PATH` in `shell_env` has no `bash` on it, `max_tokens`
                 is below 1, or `max_tokens` is given with a `Model`.
@@ -256,10 +248,6 @@ class Reflection(Proposer):
                     "Reflection(max_tokens=...) applies to the model built from a model id; a Model keeps its own "
                     "max_tokens: set it on the Model"
                 )
-        if retry_strategy is not None and not isinstance(retry_strategy, ModelRetryStrategy):
-            raise TypeError(
-                f"Reflection(retry_strategy=...) must be a ModelRetryStrategy or None, not {retry_strategy!r}"
-            )
         # Error messages name a variable, never print a value: values may be secrets.
         if shell_env is not None and not isinstance(shell_env, Mapping):
             raise TypeError(f"Reflection(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
@@ -285,7 +273,6 @@ class Reflection(Proposer):
         self.success_threshold = success_threshold
         self.over_limit_retries = over_limit_retries
         self.max_tokens = max_tokens
-        self.retry_strategy = copy.deepcopy(retry_strategy)
         self.refused: list[dict[str, Any]] = []
         self._shell_env = env
         self._warned = False
@@ -384,16 +371,6 @@ class Reflection(Proposer):
             refused: list[dict[str, Any]] = []
             rejected: list[dict[str, str]] = []
             submitted: dict[str, str] = {}
-            # A given strategy is copied afresh for each agent, so concurrent calls never share its attempt count.
-            retry_strategy: ModelRetryStrategy = (
-                copy.deepcopy(self.retry_strategy)
-                if self.retry_strategy is not None
-                else _TransientRetry(
-                    lambda error: request.log(
-                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
-                    )
-                )
-            )
             agent = Agent(
                 model=self._model(),
                 system_prompt=prompt + SUBMIT_INSTRUCTIONS,
@@ -414,7 +391,11 @@ class Reflection(Proposer):
                     ],
                     "archive": False,
                 },
-                retry_strategy=retry_strategy,
+                retry_strategy=_TransientRetry(
+                    lambda error: request.log(
+                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
+                    )
+                ),
                 callback_handler=None,
             )
             agent.add_hook(_cap_tool_output, AfterToolCallEvent)
@@ -494,7 +475,7 @@ class Reflection(Proposer):
                     if cut_offs == _CUT_OFF_RETRIES:
                         raise MaxTokensReachedException(
                             f"the agent's reply was cut at the model's output limit {cut_offs + 1} times in one "
-                            "conversation; give Reflection a Model built with a higher max_tokens"
+                            "conversation; raise it with Reflection(max_tokens=...), or with a Model's own max_tokens"
                         ) from error
                     cut_offs += 1
                     text, pin = CUT_OFF, True
@@ -527,8 +508,8 @@ class Reflection(Proposer):
     def _model(self) -> Model:
         """The proposer's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
         (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
-        definitions included), adaptive retries, and `max_tokens` (by default `_MAX_TOKENS`, or the model's own
-        output limit when Strands knows it and it is lower)."""
+        definitions included), adaptive retries, and `max_tokens` (by default the output limit Strands knows for the
+        model, capped at `_MAX_TOKENS`; none sent when Strands knows none)."""
         if isinstance(self.model, Model):
             return self.model
         model = BedrockModel(
@@ -540,11 +521,11 @@ class Reflection(Proposer):
                 retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
             ),
         )
-        max_tokens = self.max_tokens
-        if max_tokens is None:
-            known = model.get_config().get("max_tokens")  # with none set: the model's output limit, when known
-            max_tokens = _MAX_TOKENS if known is None else min(known, _MAX_TOKENS)
-        model.update_config(max_tokens=max_tokens)
+        known = model.get_config().get("max_tokens")  # with none set: the model's output limit, when Strands knows it
+        if self.max_tokens is not None:
+            model.update_config(max_tokens=self.max_tokens)
+        elif known is not None and known > _MAX_TOKENS:
+            model.update_config(max_tokens=_MAX_TOKENS)
         return model
 
     def _model_id(self) -> str | None:
