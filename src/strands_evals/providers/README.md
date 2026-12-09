@@ -127,8 +127,10 @@ report = evaluate_sessions(
 print(f"Evaluated {len(report.cases)} rows, overall score {report.overall_score:.2f}")
 ```
 
-- `SessionFilter` has the fields `start_time`, `end_time` and `limit`; anything specific to one backend goes in `additional_fields`. An unknown field raises a `ValidationError`.
-- `evaluate_sessions` returns one `EvaluationReport` with a row for each (session, evaluator) pair. The `name`, `input` and `session_id` of each case are the session ID.
+- `SessionFilter` has the fields `start_time`, `end_time` and `limit`; anything specific to one backend goes in `additional_fields`. An unknown field raises a `ValidationError`, and so does a `limit` below 1 or a `start_time` after `end_time`.
+- The time bounds are inclusive. Use timezone-aware datetimes, as in the example: a naive datetime carries no zone and reaches the provider as it is, and one naive bound with one aware bound is rejected. Which timestamp of a session the bounds are compared with depends on the backend, so a provider that overrides `list_sessions` documents it.
+- `evaluate_sessions` returns one `EvaluationReport` with a row for each (session, evaluator) pair. A session ID that the provider lists more than once is evaluated once.
+- The `name`, `input` and `session_id` of each case are the session ID. An evaluator that reads the case input as the request of the user gets the session ID in its place: `OutputEvaluator` and `InteractionsEvaluator` put it in the judge prompt as `<Input>`, and `SkillSelectionAccuracyEvaluator` as the task. Evaluators that read the trajectory, such as `CoherenceEvaluator`, are not affected.
 - A session that the provider cannot fetch does not stop the batch: its rows fail, and their reason carries the error.
 - `max_workers` defaults to 1 (sequential). Raise it only when the provider is safe to call concurrently.
 - `list_sessions` is optional. The default raises `NotImplementedError`, and so does `evaluate_sessions` for such a provider. `CloudWatchProvider`, `LangfuseProvider` and `OpenSearchProvider` do not override it yet: use `get_evaluation_data` with a known session ID for them.
