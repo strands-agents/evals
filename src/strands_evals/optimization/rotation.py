@@ -88,7 +88,8 @@ async def rotate_async(optimizers: Sequence[Optimizer]) -> RotationResult:
     try:
         results = await _gather_or_cancel([_run_fold(i, o) for i, o in enumerate(optimizers, 1)])
     except BaseException:
-        run_dirs = [None if o._run is None else str(o._run.root) for o in optimizers]
+        # Joined as text: a list's repr would double every backslash of a Windows path.
+        run_dirs = ", ".join(str(None if o._run is None else o._run.root) for o in optimizers)
         logger.warning("run_dirs=<%s> | the rotation stopped before pooling", run_dirs)
         raise
     finally:
