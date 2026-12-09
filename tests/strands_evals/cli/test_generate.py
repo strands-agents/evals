@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -79,9 +79,27 @@ def test_generate_all_model_calls_fail_preserves_output_file(tmp_path: Path, cap
 
     captured = capsys.readouterr()
     assert exit_code == 3
-    assert "strands-evals: error: case generation produced no cases" in captured.err
+    assert "strands-evals: error: generated 0 of 3 cases, see the errors above" in captured.err
     assert captured.out == ""
     assert out_path.read_text(encoding="utf-8") == previous
+
+
+def test_generate_some_model_calls_fail_writes_generated_cases(tmp_path: Path, capsys):
+    """Only a run with no cases at all is a failure: a partial result is still written."""
+    out_path = tmp_path / "experiment.json"
+    generated = Mock()
+    generated.model_dump.return_value = {"name": "c0", "input": "q0", "expected_output": "a0"}
+    agent = AsyncMock()
+    agent.structured_output_async.side_effect = [RuntimeError("throttled"), generated, RuntimeError("throttled")]
+
+    with patch.object(experiment_generator, "Agent", return_value=agent):
+        exit_code = main(["generate", "--context", "refund policy", "--num-cases", "3", "-o", str(out_path)])
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "generated 1 case(s)" in captured.err
+    assert "strands-evals: error:" not in captured.err
+    assert [case["name"] for case in json.loads(out_path.read_text(encoding="utf-8"))["cases"]] == ["c0"]
 
 
 def test_generate_zero_requested_cases_is_not_a_failure(capsys):

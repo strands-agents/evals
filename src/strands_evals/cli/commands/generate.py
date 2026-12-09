@@ -85,8 +85,11 @@ def _run(args: argparse.Namespace) -> int:
             )
         )
 
+    # The generator logs and skips each case whose model call fails, so a run
+    # where every call failed returns an experiment with no cases. Fail before
+    # writing, so an existing output file is not replaced by an empty one.
     if args.num_cases > 0 and not experiment.cases:
-        emit_error("case generation produced no cases")
+        emit_error(f"generated 0 of {args.num_cases} cases, see the errors above")
         return EXIT_RUNTIME_ERROR
 
     if args.output is not None:
