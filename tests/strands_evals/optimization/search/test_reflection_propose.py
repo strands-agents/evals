@@ -1046,6 +1046,40 @@ async def test_a_model_stream_that_never_ends_is_stopped_at_the_time_limit_not_f
     assert [e for e, _ in events] == ["proposer_usage"] and usage.tokens == 0
 
 
+async def ended(task, model):
+    """Whether `task` ends within 10 s; if not, it is stopped, so the test fails instead of hanging."""
+    await asyncio.wait({task}, timeout=10)
+    done = task.done()
+    if not done:
+        model.on_cancel = None
+        task.cancel()
+        await asyncio.wait({task}, timeout=10)
+    return done
+
+
+@pytest.mark.parametrize("on_cancel", [TRANSIENT[0], TRANSIENT[3]], ids=lambda error: type(error).__name__)
+async def test_a_transient_error_the_model_raises_at_the_time_limit_is_not_tried_again(on_cancel):
+    model = NeverEnding(on_cancel)
+    task = asyncio.create_task(limited(model, max_seconds=1))
+    assert await ended(task, model)
+    patches, events = task.result()
+    assert patches == [] and model.calls == 1
+    assert [e for e, _ in events] == ["proposer_usage"]  # no `proposer_retry`: the error was not waited out
+
+
+@pytest.mark.parametrize("on_cancel", [TRANSIENT[0], TRANSIENT[3]], ids=lambda error: type(error).__name__)
+async def test_a_cancelled_call_propagates_even_when_the_model_raises_a_transient_error_once_cancelled(on_cancel):
+    model = NeverEnding(on_cancel)
+    reflection = Reflection(model)
+    reflection._warned = True
+    events = []
+    task = asyncio.create_task(reflection.propose(request(events=events)))
+    await asyncio.wait_for(model.streaming.wait(), timeout=10)
+    task.cancel()
+    assert await ended(task, model)
+    assert task.cancelled() and model.calls == 1 and events == []
+
+
 async def test_a_cancelled_call_propagates_even_when_the_model_raises_once_cancelled():
     model = NeverEnding(RuntimeError("connection closed"))
     reflection = Reflection(model)

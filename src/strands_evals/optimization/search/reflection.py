@@ -411,6 +411,11 @@ class Reflection(Proposer):
             rejected: list[dict[str, str]] = []
             submitted: dict[str, str] = {}
             deadline = None if self.max_seconds is None else time.monotonic() + self.max_seconds
+            retry = _TransientRetry(
+                lambda error: request.log("proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]),
+                max_attempts=self.model_attempts,
+                max_delay=self.max_retry_delay,
+            )
             agent = Agent(
                 model=self._model(),
                 system_prompt=prompt + SUBMIT_INSTRUCTIONS,
@@ -439,20 +444,14 @@ class Reflection(Proposer):
                     ],
                     "archive": False,
                 },
-                retry_strategy=_TransientRetry(
-                    lambda error: request.log(
-                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
-                    ),
-                    max_attempts=self.model_attempts,
-                    max_delay=self.max_retry_delay,
-                ),
+                retry_strategy=retry,
                 callback_handler=None,
             )
             agent.add_hook(_cap_tool_output, AfterToolCallEvent)
             started = time.monotonic()
             try:
                 params, rationale, revised, stopped = await self._converse(
-                    agent, message, submitted, caps, rejected, deadline
+                    agent, message, submitted, caps, rejected, deadline, retry.stop
                 )
             except Exception:  # a cancellation (not an `Exception`) propagates with no event
                 self.refused.extend(refused)
@@ -497,6 +496,7 @@ class Reflection(Proposer):
         caps: Mapping[str, int | None],
         rejected: list[dict[str, str]],
         deadline: float | None,
+        on_cancel: Callable[[], None],
     ) -> tuple[dict[str, str] | None, str, list[dict[str, int]], str | None]:
         """Send the task message, then send back, in the same conversation and up to `over_limit_retries` times, a
         submission with values over their `size_cap` (`over_limit_message`) or a turn that ended with nothing
@@ -506,7 +506,7 @@ class Reflection(Proposer):
         already added the reply, its tool calls replaced by notes), up to `_CUT_OFF_RETRIES` times in all.
 
         Nothing is sent back, for either reason, once the proposal's turns (`max_turns`) or time (`deadline`, a
-        `time.monotonic()`) ran out (`_invoke`).
+        `time.monotonic()`) ran out (`_invoke`, which calls `on_cancel` before it cancels the agent).
 
         Returns:
             What was submitted (None for nothing), the rationale (the first call's final text, after any cut-off
@@ -530,7 +530,7 @@ class Reflection(Proposer):
                     "metadata": {"custom": {"pinned": True}},
                 }
                 try:
-                    return await _invoke(agent, [pinned] if pin else text, self.max_turns, deadline)
+                    return await _invoke(agent, [pinned] if pin else text, self.max_turns, deadline, on_cancel)
                 except MaxTokensReachedException as error:
                     if cut_offs == _CUT_OFF_RETRIES:
                         raise MaxTokensReachedException(
@@ -639,14 +639,20 @@ def _limit_reached(agent: Agent, turns: int | None, deadline: float | None) -> s
 
 
 async def _invoke(
-    agent: Agent, prompt: str | list[Message], turns: int | None, deadline: float | None
+    agent: Agent,
+    prompt: str | list[Message],
+    turns: int | None,
+    deadline: float | None,
+    on_cancel: Callable[[], None],
 ) -> tuple[AgentResult | None, str | None]:
     """Send `prompt` to `agent` within the proposal's limits: Strands' turn limit for the turns it has left (the last
     turn's tool calls still run), and a task cancelled at `deadline` wherever the agent is, in a model stream that
     never ends, a wait before a model call is tried again, or a running tool.
 
     The agent runs in a task of its own, so that how it ends once cancelled (a `CancelledError`, or an error a model
-    raises instead) never reads as its own failure, and a cancellation of this call always propagates.
+    raises instead) never reads as its own failure, and a cancellation of this call always propagates. `on_cancel`
+    is called just before the task is cancelled (`_TransientRetry.stop`): an error the model raises then, even one
+    worth waiting out at any other time, must end the task, not start another model call that nothing would stop.
 
     Returns:
         The agent's result (None when a limit was reached before it replied) and the limit that ended it
@@ -665,6 +671,7 @@ async def _invoke(
         done, _ = await asyncio.wait({task}, timeout=None if deadline is None else deadline - time.monotonic())
     finally:
         if not task.done():  # the deadline passed, or this call was cancelled
+            on_cancel()
             task.cancel()
             await asyncio.wait({task})
     if not done:
@@ -1631,7 +1638,7 @@ class _TransientRetry(ModelRetryStrategy):
     from throttling to the other errors a trial is re-run for (`classify`) except credential errors: the model
     service's own errors, also inside a streamed response, and a lost connection. Each failure with one of these goes
     to `on_retry`. Anything else is raised at once: no access to the model, an invalid model id, or credentials that
-    are missing or expired (`is_credential_error`), which waiting can't fix."""
+    are missing or expired (`is_credential_error`), which waiting can't fix. After `stop()` nothing is tried again."""
 
     def __init__(
         self,
@@ -1642,9 +1649,17 @@ class _TransientRetry(ModelRetryStrategy):
     ) -> None:
         super().__init__(max_attempts=max_attempts, initial_delay=_RETRY_DELAY, max_delay=max_delay)
         self._on_retry = on_retry
+        self._stopped = False
+
+    def stop(self) -> None:
+        """Try no model call again from now on: the agent is being cancelled, and what a model raises in place of
+        the cancellation (a throttle, a lost connection) is not a failure to wait out."""
+        self._stopped = True
 
     def is_retryable(self, exception: Exception) -> bool:
         """Whether the failed model call is tried again after a wait, while tries remain."""
+        if self._stopped:
+            return False
         retryable = super().is_retryable(exception) or (
             classify(exception) is TrialStatus.INFRASTRUCTURE_INVALID and not is_credential_error(exception)
         )
