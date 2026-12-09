@@ -306,4 +306,4 @@ if __name__ == "__main__":
     sys.stdout.write(json.dumps(report, indent=2) + "\n")
 
 
-# Edit: append the hooks of SKILL.md step 7 here for 0 steps or a cautious pick.
+# Edit: append the hooks of SKILL.md step 7 here for 0 steps, a cautious pick, or derived metrics.
