@@ -235,6 +235,23 @@ async def test_a_fold_that_raises_cancels_the_others_which_resume_and_rotate_aga
     assert rotation.test.difference["Temperature"].n_cases == 10
 
 
+async def test_a_stopped_rotation_logs_each_run_folder_as_its_path(tmp_path, caplog):
+    # A backslash in the path (every Windows path has one) is logged as it is, not doubled by a list's repr.
+    base_dir = tmp_path / "with\\backslash"
+    experiment = _experiment(n=10)
+    folds = HALVES.folds(experiment.cases)
+    optimizers = [
+        _fold(experiment, folds[0], base_dir, rollout=_rollout(blocked=asyncio.Event())),
+        _fold(experiment, folds[1], base_dir, rollout=_rollout(fail_on={case.name for case in experiment.cases})),
+    ]
+    with pytest.raises(RuntimeError, match="every train trial of the baseline failed"):
+        await rotate_async(optimizers)
+    first, second = (str(o._run.root) for o in optimizers)
+    assert "\\" in first and "\\" in second
+    stopped = [r.getMessage() for r in caplog.records if r.name == "strands_evals.optimization.rotation"][-1]
+    assert stopped == f"run_dirs=<{first}, {second}> | the rotation stopped before pooling"
+
+
 def test_rotate_rejects_optimizers_that_arent_folds_of_one_rotation(tmp_path):
     experiment = _experiment()
     folds = SPLIT.folds(experiment.cases)
