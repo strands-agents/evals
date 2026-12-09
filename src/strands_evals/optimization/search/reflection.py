@@ -1008,7 +1008,7 @@ def _rewards(
         metrics = {
             m: v
             for m, vs in runs.get(t.case_name, {}).items()
-            if (not failed or registry.is_usage(m)) and (v := value(t, m)) is not None
+            if (not failed or registry.is_usage(m) or registry.is_derived(m)) and (v := value(t, m)) is not None
         }
         metadata = {
             "status": t.status.value,
