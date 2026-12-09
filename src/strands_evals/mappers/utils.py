@@ -4,6 +4,7 @@ Utility functions for mapper selection and detection.
 
 import json
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 from ..types.trace import SpanUnion
@@ -11,6 +12,15 @@ from .constants import SCOPE_ADK, SCOPE_LANGCHAIN_OTEL, SCOPE_OPENAI_AGENTS, SCO
 from .session_mapper import SessionMapper
 
 logger = logging.getLogger(__name__)
+
+
+def iter_assistant_content_blocks(content: object) -> Iterator[dict[str, Any]]:
+    """Yield dictionary content blocks from a decoded assistant message, excluding reasoning."""
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if isinstance(block, dict) and block.get("type") != "reasoning":
+            yield block
 
 
 def safe_json_parse(content: Any) -> Any:

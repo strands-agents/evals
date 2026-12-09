@@ -10,6 +10,7 @@ from strands_evals.types.trace import (
     AgentInvocationSpan,
     AssistantMessage,
     InferenceSpan,
+    TextContent,
     ToolCallContent,
     ToolExecutionSpan,
 )
@@ -317,22 +318,40 @@ class TestInferenceSpan:
     def setup_method(self):
         self.mapper = GenericGenAISessionMapper()
 
-    def test_legacy_event_excludes_typed_reasoning(self) -> None:
-        blocks = [{"type": "reasoning", "text": "internal reasoning"}, {"text": "391"}]
+    @pytest.mark.parametrize("unsupported_message", [{"role": "assistant", "content": "hi"}, ["metadata"], None])
+    def test_legacy_event_excludes_typed_reasoning(self, unsupported_message: object) -> None:
+        blocks = [
+            "metadata",
+            {"type": "reasoning", "text": "internal reasoning"},
+            {"text": "391"},
+            {"toolUse": {"name": "calculator", "input": {"expression": "17*23"}, "toolUseId": "call-1"}},
+        ]
         span = make_span(
             operation_name="chat",
             span_events=[
                 {
                     "event_name": "gen_ai.choice",
                     "timestamp": 0,
+                    "attributes": {"message": json.dumps(unsupported_message)},
+                },
+                {
+                    "event_name": "gen_ai.choice",
+                    "timestamp": 0,
                     "attributes": {"message": json.dumps(blocks)},
-                }
+                },
             ],
         )
         inference = self.mapper.map_to_session([span], "sess-1").traces[0].spans[0]
 
         assert isinstance(inference, InferenceSpan)
-        assert [part.text for part in inference.messages[0].content] == ["391"]
+        assert inference.messages == [
+            AssistantMessage(
+                content=[
+                    TextContent(text="391"),
+                    ToolCallContent(name="calculator", arguments={"expression": "17*23"}, tool_call_id="call-1"),
+                ]
+            )
+        ]
 
     def test_inference_span_with_events(self):
         """Inference span extracts messages from events."""
