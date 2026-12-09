@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..case import Case
 from ..types.evaluation import TaskOutput
@@ -16,12 +16,19 @@ class SessionFilter(BaseModel):
 
     Universal fields (`start_time`, `end_time`, `limit`) are defined here.
     Provider-specific parameters that do not generalize go in `additional_fields`.
-    An unknown field raises a `ValidationError`.
+    An unknown field raises a `ValidationError`, and so does a value that cannot
+    describe a filter: a `limit` below 1, or a `start_time` after `end_time`.
+
+    Both time bounds are inclusive. Use timezone-aware datetimes: a naive datetime
+    carries no zone and is passed to the provider as it is. One naive and one aware
+    bound cannot be ordered and are rejected. Which timestamp of a session is
+    compared with the bounds (for example its first span or its last activity)
+    depends on the backend; a provider that overrides `list_sessions` documents it.
 
     Attributes:
         start_time: Only include sessions at or after this time. None means no lower bound.
         end_time: Only include sessions at or before this time. None means no upper bound.
-        limit: Maximum number of sessions to return. None means no limit.
+        limit: Maximum number of sessions to return, at least 1. None means no limit.
         additional_fields: Provider-specific filter parameters that have no universal field.
     """
 
@@ -30,8 +37,18 @@ class SessionFilter(BaseModel):
 
     start_time: datetime | None = None
     end_time: datetime | None = None
-    limit: int | None = None
+    limit: int | None = Field(default=None, ge=1)
     additional_fields: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_time_bounds(self) -> "SessionFilter":
+        if self.start_time is None or self.end_time is None:
+            return self
+        if (self.start_time.utcoffset() is None) != (self.end_time.utcoffset() is None):
+            raise ValueError("start_time and end_time must both be timezone-aware or both be naive")
+        if self.start_time > self.end_time:
+            raise ValueError("start_time must not be after end_time")
+        return self
 
 
 class TraceProvider(ABC):

@@ -1,7 +1,7 @@
 """Tests for TraceProvider ABC and exception hierarchy."""
 
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -115,25 +115,56 @@ class TestTraceProviderABC:
 
 class TestSessionFilter:
     def test_defaults_are_none_and_empty(self):
-        f = SessionFilter()
-        assert f.start_time is None
-        assert f.end_time is None
-        assert f.limit is None
-        assert f.additional_fields == {}
+        assert SessionFilter().model_dump() == {
+            "start_time": None,
+            "end_time": None,
+            "limit": None,
+            "additional_fields": {},
+        }
 
     def test_accepts_universal_and_additional_fields(self):
-        start = datetime(2026, 1, 1)
-        end = datetime(2026, 1, 2)
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        end = datetime(2026, 1, 2, tzinfo=timezone.utc)
         f = SessionFilter(start_time=start, end_time=end, limit=5, additional_fields={"env": "prod"})
-        assert f.start_time == start
-        assert f.end_time == end
-        assert f.limit == 5
-        assert f.additional_fields == {"env": "prod"}
+        assert f.model_dump() == {
+            "start_time": start,
+            "end_time": end,
+            "limit": 5,
+            "additional_fields": {"env": "prod"},
+        }
 
     def test_rejects_unknown_field(self):
         # a misspelled field must not turn into a filter that matches every session
         with pytest.raises(ValidationError, match="start"):
             SessionFilter(start=datetime(2026, 1, 1))
+
+    @pytest.mark.parametrize("limit", [0, -1])
+    def test_rejects_limit_below_one(self, limit):
+        with pytest.raises(ValidationError, match="limit"):
+            SessionFilter(limit=limit)
+
+    def test_rejects_start_time_after_end_time(self):
+        start = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        end = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with pytest.raises(ValidationError, match="start_time must not be after end_time"):
+            SessionFilter(start_time=start, end_time=end)
+
+    def test_accepts_equal_bounds(self):
+        instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        f = SessionFilter(start_time=instant, end_time=instant)
+        assert (f.start_time, f.end_time) == (instant, instant)
+
+    def test_compares_bounds_across_time_zones(self):
+        # 01:00 at UTC+2 is 23:00 UTC of the day before, so it is before 00:00 UTC
+        start = datetime(2026, 1, 1, 1, 0, tzinfo=timezone(timedelta(hours=2)))
+        end = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+        f = SessionFilter(start_time=start, end_time=end)
+        assert (f.start_time, f.end_time) == (start, end)
+
+    def test_rejects_naive_bound_with_aware_bound(self):
+        # the two cannot be ordered, and no provider could tell which zone the naive one means
+        with pytest.raises(ValidationError, match="both be timezone-aware or both be naive"):
+            SessionFilter(start_time=datetime(2026, 1, 1), end_time=datetime(2026, 1, 2, tzinfo=timezone.utc))
 
 
 class TestListSessions:
