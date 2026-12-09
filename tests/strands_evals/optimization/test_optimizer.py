@@ -649,6 +649,7 @@ async def test_a_resumed_run_copies_from_the_snapshot_its_first_start_took(tmp_p
     optimizer = Optimizer(_experiment(), make, rollout_fn=rollout, base_dir=tmp_path / "runs", max_workers=32)
     optimizer._setup()
     await optimizer._score_baseline()  # killed here: setup ran, no iteration closed
+    optimizer._run.unlock()  # as the OS does for a killed process
     (prompts / "notes.md").write_text("v2, edited before the resume\n")
 
     resumed = Optimizer.resume(optimizer._run.root, experiment=_experiment(), factory=make, rollout_fn=rollout)
@@ -4244,7 +4245,7 @@ async def test_a_curated_library_is_searched_through_its_values(tmp_path):
     assert len(result.candidates) == 3 and result.best.id == list(result.candidates)[-1]
     assert sorted(json.loads(result.best.values["skills"])) == ["skill-1-0-0", "skill-2-0-0", "triage"]
     assert "skills/skill-2-0-0/SKILL.md\n" in result.best.diff() and result.best.changed == {}
-    copy = optimizer.run_dir / "candidates" / result.best.id / "optimization_files"
+    copy = optimizer._run.file_copy(optimizer._space._copy_key(result.best.values))
     assert sorted(p.parent.name for p in copy.rglob("SKILL.md")) == ["skill-1-0-0", "skill-2-0-0", "triage"]
     # run.json records the default as a hash, as for text.
     (info,) = json.loads((optimizer.run_dir / "run.json").read_text())["space"]

@@ -1448,8 +1448,8 @@ def _with(space, **skills):
     return Candidate.baseline(space).child(space, {"skills": json.dumps(current)}, origin=["skills"], rationale="")
 
 
-def _in_copy(space, values, directory, library):
-    copy = space.create_candidate_copy(values, directory)
+def _in_copy(space, values, directory, library, snapshot=None):
+    copy = space.create_candidate_copy(values, directory, snapshot=snapshot)
     return copy / _location_in_copy(space._copy_folders, library.resolve())
 
 
@@ -1606,6 +1606,25 @@ def test_a_run_folder_inside_a_curated_library_is_left_out_of_its_copies(tmp_pat
     child = _with(space, billing=None)
     copy = _in_copy(space, child.values, library / "runs" / "r1" / "candidates" / "c" / "files", library)
     assert "runs" not in {p.name for p in copy.iterdir()}
+
+
+def test_curated_copies_made_from_a_snapshot_hold_the_library_as_the_snapshot_found_it(tmp_path, library):
+    space = _curated(library)
+    snapshot = tmp_path / "run" / "snapshot"
+    baseline = _in_copy(space, Candidate.baseline(space).values, tmp_path / "run" / "a", library, snapshot)
+    assert sorted(p.name for p in baseline.iterdir()) == ["README.md", "billing", "notes", "triage"]
+    # Edited while the run goes on: neither edit reaches a later copy.
+    (library / "README.md").write_text("Edited.\n", newline="")
+    (library / "triage" / "references" / "levels.md").write_text("P0 only\n", newline="")
+    child = _with(space, billing=None, faq=skill_text("faq", "Answer common questions."))
+    copy = _in_copy(space, child.values, tmp_path / "run" / "b", library, snapshot)
+    assert sorted(p.name for p in copy.iterdir()) == ["README.md", "faq", "notes", "triage"]
+    assert (copy / "README.md").read_text() == "Our skills.\n"
+    assert (copy / "triage" / "references" / "levels.md").read_text() == "P0 to P3\n"
+    assert (copy / "faq" / "SKILL.md").read_text() == skill_text("faq", "Answer common questions.")
+    # The snapshot holds no candidate's value: the removed skill is still there, the new one is not.
+    taken = snapshot / _location_in_copy(space._copy_folders, library.resolve())
+    assert sorted(p.name for p in taken.iterdir()) == ["README.md", "billing", "notes", "triage"]
 
 
 def test_bind_outside_a_run_copies_the_value(library):

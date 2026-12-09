@@ -467,7 +467,8 @@ class DynamicSkillLibrary(_Marker):
     one the Agent Skills spec allows (lowercase letters, digits, and hyphens), as a strict
     `AgentSkills` requires; a baseline skill keeps the name it has. Entries that aren't skills are
     copied as they are, and no `FileText` or `JsonField` may declare a file inside the library, since
-    its value decides which skill folders it holds.
+    its value decides which skill folders it holds. In a run, every candidate with the same
+    file-backed values shares that copy, so the agent must not write into it.
     """
 
     # To `Space` a file marker on the library's directory (`write`, `_canonical`, `_format_problem`), plus
