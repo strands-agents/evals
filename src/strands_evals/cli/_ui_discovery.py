@@ -46,8 +46,9 @@ RUN_RESULT_NAME = "result.json"
 
 SKIPPED_DIRS = frozenset({"node_modules", "__pycache__"})
 
-# A run directory's own storage. Scanning it would fill the skipped list and spend the file budget.
-RUN_OWN_DIRS = frozenset({"transcripts", "candidates", "front"})
+# A run directory's own storage. Scanning it would fill the skipped list and spend the file budget, and
+# `files` holds copies of the project's folders, whose experiments and reports would be listed twice.
+RUN_OWN_DIRS = frozenset({"transcripts", "candidates", "files", "front"})
 # Files a run writes beside its log; none is an experiment or a report.
 RUN_OWN_FILES = frozenset({"effects.json", "best.values.json", "result.json"})
 

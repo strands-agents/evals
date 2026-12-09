@@ -1111,7 +1111,7 @@ def test_discover_keeps_a_runs_own_storage_out_of_skipped(tmp_path: Path):
     run = _optimizer_run(tmp_path / "opt")
     for name in ("result.json", "effects.json", "best.values.json"):
         _write(run / name, {"whatever": 1})
-    for directory in ("transcripts", "candidates", "front"):
+    for directory in ("transcripts", "candidates", "files", "front"):
         _write(run / directory / "c0.json", {"values": {}})
     _write(tmp_path / "candidates" / "c0.json", {"values": {}})
 
