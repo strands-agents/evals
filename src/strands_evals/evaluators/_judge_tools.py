@@ -1,7 +1,13 @@
-"""Keeps an LLM judge from calling tools it doesn't have."""
+"""An LLM judge's tools: keeping it from calling tools it doesn't have, and saving the ones it was given."""
+
+import json
+import logging
+from typing import Any
 
 from strands.hooks import AfterModelCallEvent, BeforeInvocationEvent, BeforeToolCallEvent
 from strands.plugins import Plugin, hook
+
+logger = logging.getLogger(__name__)
 
 MAX_REFUSED_TURNS = 3
 """Model turns with a refused tool call a judge may make in one invocation before its evaluation fails."""
@@ -64,3 +70,35 @@ class JudgeToolGuard(Plugin):
             "agent under evaluation and are not available to you. Give your evaluation now with the structured "
             "output tool."
         )
+
+
+def serializable_tools(tools: list[Any] | None) -> list[Any]:
+    """The judge tools that can be written as valid JSON in a utf-8 file, for an evaluator's `to_dict()`.
+
+    The rest (decorated functions, NaN or Infinity floats, strings with unpaired surrogates) are skipped,
+    each with a warning to re-attach it via the evaluator's `tools` attribute after loading.
+    """
+    kept = []
+    for tool in tools or []:
+        try:
+            # Check each tool with the same settings Experiment.to_file() uses.
+            # The utf-8 encode rejects unpaired surrogates. allow_nan=False
+            # rejects NaN and Infinity, which are not allowed in valid JSON.
+            # UnicodeEncodeError is a subclass of ValueError.
+            json.dumps(tool, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError):
+            tool_name = getattr(tool, "tool_name", None) or getattr(tool, "__name__", None)
+            if not isinstance(tool_name, str):
+                # The tool may be a plain string or a dict with no name attribute.
+                # A short ascii() preview identifies it better than a type name.
+                tool_name = ascii(tool)
+                if len(tool_name) > 80:
+                    tool_name = tool_name[:77] + "..."
+            logger.warning(
+                "tool_name=<%s> | skipping tool that cannot be written as valid utf-8 JSON, "
+                "re-attach it via the `tools` attribute after loading",
+                tool_name,
+            )
+        else:
+            kept.append(tool)
+    return kept

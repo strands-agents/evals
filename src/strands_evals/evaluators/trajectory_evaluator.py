@@ -1,5 +1,3 @@
-import json
-import logging
 from typing import cast
 
 from strands import Agent
@@ -8,12 +6,10 @@ from typing_extensions import Any
 
 from ..tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
-from ._judge_tools import JudgeToolGuard
+from ._judge_tools import JudgeToolGuard, serializable_tools
 from .evaluator import Evaluator
 from .prompt_templates.case_prompt_template import compose_test_prompt
 from .prompt_templates.prompt_templates import judge_trajectory_template_tools as SYSTEM_PROMPT
-
-logger = logging.getLogger(__name__)
 
 
 class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
@@ -83,26 +79,8 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
             `from_dict()`.
         """
         _dict = super().to_dict()
-        if self._user_tools:
-            serializable_tools = []
-            for tool in self._user_tools:
-                try:
-                    json.dumps(tool, ensure_ascii=False, allow_nan=False).encode("utf-8")
-                except (TypeError, ValueError):
-                    tool_name = getattr(tool, "tool_name", None) or getattr(tool, "__name__", None)
-                    if not isinstance(tool_name, str):
-                        tool_name = ascii(tool)
-                        if len(tool_name) > 80:
-                            tool_name = tool_name[:77] + "..."
-                    logger.warning(
-                        "tool_name=<%s> | skipping tool that cannot be written as valid utf-8 JSON, "
-                        "re-attach it via the `tools` attribute after loading",
-                        tool_name,
-                    )
-                else:
-                    serializable_tools.append(tool)
-            if serializable_tools:
-                _dict["tools"] = serializable_tools
+        if kept := serializable_tools(self._user_tools):
+            _dict["tools"] = kept
         return _dict
 
     def update_trajectory_description(self, new_description: dict) -> None:
