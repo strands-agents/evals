@@ -5,6 +5,7 @@ from unittest.mock import ANY, Mock, patch
 import pytest
 
 from strands_evals.evaluators import TrajectoryEvaluator
+from strands_evals.tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from strands_evals.types import EvaluationData, EvaluationOutput
 
 
@@ -261,11 +262,6 @@ def test_trajectory_evaluator_update_trajectory_description():
 
 def test_trajectory_evaluator_init_with_tools_merges_with_defaults():
     """Test that custom tools are appended after the default scoring tools"""
-    from strands_evals.tools.evaluation_tools import (
-        any_order_match_scorer,
-        exact_match_scorer,
-        in_order_match_scorer,
-    )
 
     def verify_step(step: str) -> str:
         return "valid"
@@ -277,12 +273,6 @@ def test_trajectory_evaluator_init_with_tools_merges_with_defaults():
 
 def test_trajectory_evaluator_init_without_tools_keeps_default_scorers():
     """Test that default scoring tools are unchanged when no custom tools are provided"""
-    from strands_evals.tools.evaluation_tools import (
-        any_order_match_scorer,
-        exact_match_scorer,
-        in_order_match_scorer,
-    )
-
     evaluator = TrajectoryEvaluator(rubric="Test rubric")
 
     assert evaluator._tools == [exact_match_scorer, in_order_match_scorer, any_order_match_scorer]
@@ -291,12 +281,6 @@ def test_trajectory_evaluator_init_without_tools_keeps_default_scorers():
 @patch("strands_evals.evaluators.trajectory_evaluator.Agent")
 def test_trajectory_evaluator_evaluate_passes_custom_tools_to_agent(mock_agent_class, evaluation_data, mock_agent):
     """Test that merged tools (defaults + custom) reach the evaluator agent"""
-    from strands_evals.tools.evaluation_tools import (
-        any_order_match_scorer,
-        exact_match_scorer,
-        in_order_match_scorer,
-    )
-
     mock_agent_class.return_value = mock_agent
 
     def verify_step(step: str) -> str:
@@ -357,11 +341,6 @@ def test_trajectory_evaluator_to_dict_keeps_serializable_tools(caplog):
 def test_trajectory_evaluator_tools_setter_stays_in_sync_with_tools():
     """Test that reassigning tools updates both the public attribute and the merged
     list the evaluator agent actually runs with"""
-    from strands_evals.tools.evaluation_tools import (
-        any_order_match_scorer,
-        exact_match_scorer,
-        in_order_match_scorer,
-    )
 
     def verify_step(step: str) -> str:
         return "valid"
@@ -377,12 +356,6 @@ def test_trajectory_evaluator_tools_setter_stays_in_sync_with_tools():
 def test_trajectory_evaluator_tools_appended_in_place_reach_the_agent(mock_agent_class, evaluation_data, mock_agent):
     """Test that a tool appended to `tools` after construction, as when re-attaching after loading, reaches the
     evaluator agent and not only to_dict()"""
-    from strands_evals.tools.evaluation_tools import (
-        any_order_match_scorer,
-        exact_match_scorer,
-        in_order_match_scorer,
-    )
-
     mock_agent_class.return_value = mock_agent
 
     def verify_step(step: str) -> str:
