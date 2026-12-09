@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from datetime import datetime
 
 import pytest
+from pydantic import ValidationError
 
 from strands_evals.providers.exceptions import (
     ProviderError,
@@ -128,6 +129,11 @@ class TestSessionFilter:
         assert f.end_time == end
         assert f.limit == 5
         assert f.additional_fields == {"env": "prod"}
+
+    def test_rejects_unknown_field(self):
+        # a misspelled field must not turn into a filter that matches every session
+        with pytest.raises(ValidationError, match="start"):
+            SessionFilter(start=datetime(2026, 1, 1))
 
 
 class TestListSessions:

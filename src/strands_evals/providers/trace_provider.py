@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..case import Case
 from ..types.evaluation import TaskOutput
@@ -16,6 +16,7 @@ class SessionFilter(BaseModel):
 
     Universal fields (`start_time`, `end_time`, `limit`) are defined here.
     Provider-specific parameters that do not generalize go in `additional_fields`.
+    An unknown field raises a `ValidationError`.
 
     Attributes:
         start_time: Only include sessions at or after this time. None means no lower bound.
@@ -23,6 +24,9 @@ class SessionFilter(BaseModel):
         limit: Maximum number of sessions to return. None means no limit.
         additional_fields: Provider-specific filter parameters that have no universal field.
     """
+
+    # A misspelled field would otherwise be dropped, and the filter would match every session.
+    model_config = ConfigDict(extra="forbid")
 
     start_time: datetime | None = None
     end_time: datetime | None = None
