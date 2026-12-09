@@ -32,7 +32,8 @@ def evaluate_sessions(
     Discovers session IDs via `provider.list_sessions(session_filter)`, wraps each
     in a `Case` keyed on the session ID, and runs the given evaluators through an
     `Experiment`. The per-case task fetches trace data via
-    `provider.get_evaluation_data(session_id)`.
+    `provider.get_evaluation_data(session_id)`. A session ID that the provider
+    lists more than once is evaluated once.
 
     Args:
         provider: A TraceProvider whose backend supports session discovery
@@ -52,7 +53,8 @@ def evaluate_sessions(
         NotImplementedError: If the provider does not support session discovery.
         ProviderError: If the provider is unreachable or returns an error.
     """
-    session_ids = list(provider.list_sessions(session_filter))
+    # A backend can list a session twice (overlapping pages); evaluate it once, in the order listed.
+    session_ids = list(dict.fromkeys(provider.list_sessions(session_filter)))
     logger.debug("session_count=<%d> | discovered sessions for batch evaluation", len(session_ids))
 
     cases: list[Case] = [Case(name=session_id, input=session_id, session_id=session_id) for session_id in session_ids]

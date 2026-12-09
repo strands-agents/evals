@@ -2,6 +2,8 @@
 
 from collections.abc import Iterator
 
+import pytest
+
 from strands_evals.batch import evaluate_sessions
 from strands_evals.evaluators.deterministic.output import Equals
 from strands_evals.providers.exceptions import SessionNotFoundError
@@ -85,9 +87,42 @@ def test_evaluate_sessions_empty_discovery_yields_empty_report():
 def test_evaluate_sessions_without_discovery_raises_not_implemented():
     provider = NoDiscoveryProvider()
 
-    try:
+    with pytest.raises(NotImplementedError, match="does not support session discovery"):
         evaluate_sessions(provider, evaluators=[Equals()])
-    except NotImplementedError as err:
-        assert "does not support session discovery" in str(err)
-    else:
-        raise AssertionError("expected NotImplementedError")
+
+
+def test_evaluate_sessions_goes_on_when_one_session_cannot_be_fetched():
+    class StaleListingProvider(FakeProvider):
+        """Lists a session that is gone when it is fetched."""
+
+        def list_sessions(self, session_filter: SessionFilter | None = None) -> Iterator[str]:
+            yield from ["s1", "missing", "s2"]
+
+    provider = StaleListingProvider({"s1": "match", "s2": "match"})
+
+    report = evaluate_sessions(provider, evaluators=[Equals("match")])
+
+    rows = [
+        (case["name"], passed, reason)
+        for case, passed, reason in zip(report.cases, report.test_passes, report.reasons, strict=True)
+    ]
+    assert rows == [
+        ("s1", True, "actual_output matches expected value"),
+        ("missing", False, "An error occurred: missing"),
+        ("s2", True, "actual_output matches expected value"),
+    ]
+
+
+def test_evaluate_sessions_evaluates_a_repeated_session_id_once():
+    class OverlappingPagesProvider(FakeProvider):
+        """Lists a session twice, as two overlapping pages of a backend would."""
+
+        def list_sessions(self, session_filter: SessionFilter | None = None) -> Iterator[str]:
+            yield from ["s1", "s2", "s1", "s3"]
+
+    provider = OverlappingPagesProvider({"s1": "a", "s2": "b", "s3": "c"})
+
+    report = evaluate_sessions(provider, evaluators=[Equals()])
+
+    assert [case["name"] for case in report.cases] == ["s1", "s2", "s3"]
+    assert provider.fetched == ["s1", "s2", "s3"]
