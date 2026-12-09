@@ -20,7 +20,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -94,6 +94,9 @@ class Inputs:
     pareto: bool = False
     constraints: list[str] = field(default_factory=list)
     reflection_model: str | None = None
+    reflection_max_tokens: int | None = None
+    reflection_model_attempts: int | None = None
+    reflection_max_retry_delay: int | None = None
     search: str | None = None
     selection: str | None = None
     score_model: str | None = None
@@ -341,27 +344,69 @@ def build_objective(inputs: Inputs) -> Objective | None:
     return objectives[0] if len(objectives) == 1 else WeightedSum(*objectives)
 
 
-def build_search(space: Space, inputs: Inputs) -> Search | None:
-    """`--search`'s `Search`; else the default search, with `Reflection(model=...)` on the text keys when
-    `--reflection-model` is given."""
-    if inputs.search is not None:
-        if inputs.reflection_model is not None:
-            raise ValueError("--search and --reflection-model: set the model in the search's Reflection(model=...)")
-        return load_hook(inputs.search, "--search", Search, "a Search")  # type: ignore[no-any-return]
-    reflection_model = inputs.reflection_model
-    if reflection_model is None:
+# Each `--reflection-*` flag's `Inputs` field and the `Reflection` argument it sets.
+REFLECTION_FLAGS = {
+    "reflection_model": "model",
+    "reflection_max_tokens": "max_tokens",
+    "reflection_model_attempts": "model_attempts",
+    "reflection_max_retry_delay": "max_retry_delay",
+}
+
+
+def reflection_given(source: Any) -> list[str]:
+    """The `REFLECTION_FLAGS` fields set on `source` (`Inputs` or parsed arguments)."""
+    return [field for field in REFLECTION_FLAGS if getattr(source, field) is not None]
+
+
+def search_conflict(source: Any) -> str | None:
+    """The error for `--search` given with a `--reflection-*` flag, else None."""
+    given = reflection_given(source)
+    if source.search is None or not given:
         return None
-    names = list(dict.fromkeys(info.name for info in space.params() if info.kind == "text"))
-    if not names:
-        raise ValueError("--reflection-model is set, but nothing tuned is text")
-    return Search([Block(Reflection(model=reflection_model), *names)])
+    return f"--search and {_flag(given[0])}: set {REFLECTION_FLAGS[given[0]]}= on the search's Reflection"
 
 
-def agent_arguments(inputs: Inputs) -> dict[str, Any]:
+def _flag(field: str) -> str:
+    return "--" + field.replace("_", "-")
+
+
+def build_search(space: Space, inputs: Inputs, block_order: Sequence[str] | None = None) -> Search | None:
+    """`--search`'s `Search`; else, with a `--reflection-*` flag, the default search with a `Reflection` built from
+    them as the text block's proposer.
+
+    The blocks are the default search's, in its order, so a run started without the flags and resumed with one
+    records the same search. `block_order` (the block names `run.json` recorded) puts them in a resumed run's order
+    instead: a run an earlier release started with `--reflection-model` has its text block first.
+    """
+    conflict = search_conflict(inputs)
+    if conflict is not None:
+        raise ValueError(conflict)
+    if inputs.search is not None:
+        return load_hook(inputs.search, "--search", Search, "a Search")  # type: ignore[no-any-return]
+    given = reflection_given(inputs)
+    if not given:
+        return None
+    resolved, _ = Search().resolve(space)
+    is_text = [all(space.param(key).kind == "text" for key in keys) for _, keys in resolved]
+    if not any(is_text):
+        raise ValueError(f"{_flag(given[0])} is set, but nothing tuned is text")
+    reflection = Reflection(**{REFLECTION_FLAGS[field]: getattr(inputs, field) for field in given})
+    blocks = [
+        Block(reflection if text else block.proposer, *keys, name=block.name)
+        for (block, keys), text in zip(resolved, is_text, strict=True)
+    ]
+    # Names that don't match leave the default order, on purpose: `Optimizer.resume` then reports the changed search.
+    if block_order is not None and sorted(block_order) == sorted(block.name or "" for block in blocks):
+        blocks.sort(key=lambda block: list(block_order).index(block.name or ""))
+    return Search(blocks)
+
+
+def agent_arguments(inputs: Inputs, *, block_order: Sequence[str] | None = None) -> dict[str, Any]:
     """Build the `Optimizer` / `Optimizer.resume` arguments that `cli.json` records, shared by `run` and `resume`.
 
     Args:
         inputs: The run's inputs, from the flags (`run`) or `cli.json` (`resume`).
+        block_order: On `resume`, the block names `run.json` recorded, for `build_search`.
 
     Returns:
         Keyword arguments for `Optimizer` and `Optimizer.resume`: always `experiment`, `objective`, `constraints`,
@@ -397,13 +442,18 @@ def agent_arguments(inputs: Inputs) -> dict[str, Any]:
             **common,
             "build_task": _harness.build_task(config, tuned, rollout),
             "space": markers,
-            "search": build_search(Space(markers), inputs),
+            "search": build_search(Space(markers), inputs, block_order),
         }
     if inputs.build_task is not None:
         assert inputs.space is not None
         build = load_hook(inputs.build_task, "--build-task", None, "a function build_task(ctx) returning a task")
         space = load_hook(inputs.space, "--space", Mapping, "a mapping of declared names to markers")
-        return {**common, "build_task": build, "space": space, "search": build_search(Space(space), inputs)}
+        return {
+            **common,
+            "build_task": build,
+            "space": space,
+            "search": build_search(Space(space), inputs, block_order),
+        }
     assert inputs.agent is not None
     if is_agent_file(inputs.agent):
         from . import _agent_file  # needs strands-harness, in the `optimization` extra
@@ -417,7 +467,7 @@ def agent_arguments(inputs: Inputs) -> dict[str, Any]:
         "factory": factory,
         "rollout_fn": rollout,
         "environment": load_hook(environment, "--environment", None, "an environment(case)") if environment else None,
-        "search": build_search(factory.space, inputs),
+        "search": build_search(factory.space, inputs, block_order),
     }
 
 
@@ -513,8 +563,8 @@ _AGENT_KEYS = frozenset(key for keys in _ROUTE_KEYS.values() for key in keys)
 _PATH_KEYS = ("experiment", "config", "base_dir")
 # Flags that exclude each other: given on the command line, one replaces the file's value of the other.
 _EXCLUSIVE = (
-    ("search", "reflection_model"),
-    ("reflection_model", "search"),
+    *(("search", flag) for flag in REFLECTION_FLAGS),
+    *((flag, "search") for flag in REFLECTION_FLAGS),
     ("final_pick", "n_finalists"),
     ("n_finalists", "final_pick"),
     ("objective_specs", "pareto"),
@@ -552,7 +602,7 @@ def apply_run_file(path: Path, parser: argparse.ArgumentParser, args: argparse.N
     are dropped, those that do are kept (with `--agent`: `rollout`, `environment`; with `--build-task`: the other
     of `build_task` / `space`; with `--config`, or `--agent` naming an agent file: `tune`, `tune_instructions`,
     `rollout`). Likewise a flag that excludes
-    another replaces the file's value of it (`--search` / `reflection_model`, `--final-pick` / `n_finalists`,
+    another replaces the file's value of it (`--search` / `reflection_*`, `--final-pick` / `n_finalists`,
     `--objective` / `pareto`). Paths
     (`experiment`, `config`, `base_dir`) and path-form `MODULE:ATTR`s resolve against the file's folder; dotted
     modules import from the working directory, as on the command line.
@@ -813,14 +863,20 @@ def _run_file_value(path: Path, key: str, action: argparse.Action, value: Any) -
     return str(value)
 
 
+def _resolve_path(base: Path, raw: str) -> str:
+    """Resolve `raw` against `base` when it is relative, expanding `~`."""
+    target = Path(raw).expanduser()
+    return str(target if target.is_absolute() else base / target)
+
+
 def _resolve_against(base: Path, dest: str, value: Any) -> Any:
     """A path or path-form `MODULE:ATTR` from the run file, made absolute against the file's folder."""
     if dest in _PATH_KEYS:
-        target = Path(value).expanduser()
-        return str(target if target.is_absolute() else base / target)
-    if dest == "agent" and value.endswith(_AGENT_FILE_SUFFIXES):  # an agent file named without :ATTR
-        target = Path(value).expanduser()
-        return str(target if target.is_absolute() else base / target)
+        return _resolve_path(base, value)
+    if dest == "agent":
+        if value.endswith(_AGENT_FILE_SUFFIXES):  # an agent file named without :ATTR
+            return _resolve_path(base, value)
+        return _hook_against(base, value, suffixes=_AGENT_FILE_SUFFIXES)
     if dest in _HOOK_KEYS:
         return [_hook_against(base, v) for v in value] if isinstance(value, list) else _hook_against(base, value)
     if dest == "objective_specs":
@@ -832,10 +888,9 @@ def _resolve_against(base: Path, dest: str, value: Any) -> Any:
     return value
 
 
-def _hook_against(base: Path, spec: str) -> str:
+def _hook_against(base: Path, spec: str, *, suffixes: tuple[str, ...] = ()) -> str:
     """`spec` with a path-form module made absolute against `base`; a dotted module is left as is."""
     module, sep, attr = spec.rpartition(":")
-    if not sep or not _looks_like_path(module):
+    if not sep or not attr or not (_looks_like_path(module) or module.endswith(suffixes)):
         return spec
-    target = Path(module).expanduser()
-    return f"{target if target.is_absolute() else base / target}:{attr}"
+    return f"{_resolve_path(base, module)}:{attr}"

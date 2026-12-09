@@ -29,6 +29,7 @@ from strands_evals.optimization import (
     OneOf,
     Search,
     Split,
+    TextValue,
     TopRanked,
     choice,
     component,
@@ -108,6 +109,24 @@ def manager_agent(manager=None, temperature=0.9):
         model=World(temperature, manager),
         context_manager=context_manager(manager),
         system_prompt=EXACT,
+        callback_handler=None,
+    )
+
+
+@tunable(
+    manager=choice(
+        window=component(dict, preserve_recent=Int(4, 40, default=40)),
+        summary=component(dict, context_utilization=Float(0.1, 0.8, default=0.3)),
+    ),
+    system_prompt=TextValue(default=EXACT),
+)
+def prompt_manager_agent(manager=None, system_prompt=EXACT):
+    """`manager_agent` with a tunable prompt, declared after the choice: the default search's text block is not
+    its first."""
+    return Agent(
+        model=World(0.25, manager),
+        context_manager=context_manager(manager),
+        system_prompt=system_prompt,
         callback_handler=None,
     )
 
