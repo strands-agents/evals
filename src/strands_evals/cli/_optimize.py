@@ -813,14 +813,20 @@ def _run_file_value(path: Path, key: str, action: argparse.Action, value: Any) -
     return str(value)
 
 
+def _resolve_path(base: Path, raw: str) -> str:
+    """Resolve `raw` against `base` when it is relative, expanding `~`."""
+    target = Path(raw).expanduser()
+    return str(target if target.is_absolute() else base / target)
+
+
 def _resolve_against(base: Path, dest: str, value: Any) -> Any:
     """A path or path-form `MODULE:ATTR` from the run file, made absolute against the file's folder."""
     if dest in _PATH_KEYS:
-        target = Path(value).expanduser()
-        return str(target if target.is_absolute() else base / target)
-    if dest == "agent" and value.endswith(_AGENT_FILE_SUFFIXES):  # an agent file named without :ATTR
-        target = Path(value).expanduser()
-        return str(target if target.is_absolute() else base / target)
+        return _resolve_path(base, value)
+    if dest == "agent":
+        if value.endswith(_AGENT_FILE_SUFFIXES):  # an agent file named without :ATTR
+            return _resolve_path(base, value)
+        return _hook_against(base, value, suffixes=_AGENT_FILE_SUFFIXES)
     if dest in _HOOK_KEYS:
         return [_hook_against(base, v) for v in value] if isinstance(value, list) else _hook_against(base, value)
     if dest == "objective_specs":
@@ -832,10 +838,9 @@ def _resolve_against(base: Path, dest: str, value: Any) -> Any:
     return value
 
 
-def _hook_against(base: Path, spec: str) -> str:
+def _hook_against(base: Path, spec: str, *, suffixes: tuple[str, ...] = ()) -> str:
     """`spec` with a path-form module made absolute against `base`; a dotted module is left as is."""
     module, sep, attr = spec.rpartition(":")
-    if not sep or not _looks_like_path(module):
+    if not sep or not attr or not (_looks_like_path(module) or module.endswith(suffixes)):
         return spec
-    target = Path(module).expanduser()
-    return f"{target if target.is_absolute() else base / target}:{attr}"
+    return f"{_resolve_path(base, module)}:{attr}"
