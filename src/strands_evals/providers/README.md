@@ -105,6 +105,34 @@ for report in reports:
     print(f"{report.overall_score:.2f} - {report.reasons}")
 ```
 
+## Evaluating Many Sessions
+
+A provider whose backend can list sessions overrides `list_sessions`, which takes an optional `SessionFilter` and yields session IDs. `evaluate_sessions` then discovers the sessions, builds one `Case` per session ID, and runs the evaluators over all of them:
+
+```python
+from datetime import datetime, timedelta, timezone
+
+from strands_evals import SessionFilter, evaluate_sessions
+from strands_evals.evaluators import CoherenceEvaluator
+
+report = evaluate_sessions(
+    provider,  # a provider that overrides `list_sessions`
+    evaluators=[CoherenceEvaluator()],
+    session_filter=SessionFilter(
+        start_time=datetime.now(timezone.utc) - timedelta(hours=24),
+        limit=100,
+    ),
+)
+
+print(f"Evaluated {len(report.cases)} rows, overall score {report.overall_score:.2f}")
+```
+
+- `SessionFilter` has the fields `start_time`, `end_time` and `limit`; anything specific to one backend goes in `additional_fields`. An unknown field raises a `ValidationError`.
+- `evaluate_sessions` returns one `EvaluationReport` with a row for each (session, evaluator) pair. The `name`, `input` and `session_id` of each case are the session ID.
+- A session that the provider cannot fetch does not stop the batch: its rows fail, and their reason carries the error.
+- `max_workers` defaults to 1 (sequential). Raise it only when the provider is safe to call concurrently.
+- `list_sessions` is optional. The default raises `NotImplementedError`, and so does `evaluate_sessions` for such a provider. `CloudWatchProvider`, `LangfuseProvider` and `OpenSearchProvider` do not override it yet: use `get_evaluation_data` with a known session ID for them.
+
 ## Error Handling
 
 ```python
@@ -129,5 +157,20 @@ class MyProvider(TraceProvider):
     def get_evaluation_data(self, session_id: str) -> dict:
         # Fetch traces from your backend, return:
         # {"output": "final response text", "trajectory": Session(...)}
+        ...
+```
+
+To support `evaluate_sessions`, also override `list_sessions`:
+
+```python
+from collections.abc import Iterator
+
+from strands_evals.providers import SessionFilter, TraceProvider
+
+class MyProvider(TraceProvider):
+    ...
+
+    def list_sessions(self, session_filter: SessionFilter | None = None) -> Iterator[str]:
+        # Query your backend with the filter and yield the matching session IDs
         ...
 ```

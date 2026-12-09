@@ -66,6 +66,7 @@ strands-evals/
 │   ├── __init__.py                           # Public API exports
 │   ├── case.py                               # Case[InputT, OutputT] test scenario
 │   ├── experiment.py                         # Experiment orchestration + run_evaluations
+│   ├── batch.py                              # evaluate_sessions: evaluate the sessions a TraceProvider lists
 │   ├── eval_task_handler.py                  # EvalTaskHandler, TracedHandler, @eval_task
 │   ├── evaluation_data_store.py              # EvaluationDataStore
 │   ├── local_file_task_result_store.py       # LocalFileTaskResultStore
@@ -200,7 +201,7 @@ strands-evals/
 │   │   └── strands_in_memory_session_mapper.py
 │   │
 │   ├── providers/                            # External trace providers
-│   │   ├── trace_provider.py                 # Base interface
+│   │   ├── trace_provider.py                 # Base interface (TraceProvider, SessionFilter)
 │   │   ├── cloudwatch_provider.py
 │   │   ├── langfuse_provider.py
 │   │   ├── opensearch_provider.py
