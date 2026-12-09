@@ -2,18 +2,24 @@
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
+import time
 import warnings
 
 import pytest
+from botocore.exceptions import EventStreamError
 from strands import Agent
+from strands.types.exceptions import MaxTokensReachedException, ModelThrottledException
 
 from strands_evals.optimization import Criteria, DynamicSkillLibrary, Maximize, SkillCuration, Space
 from strands_evals.optimization.candidate import Candidate
 from strands_evals.optimization.prompt_templates.skill_curation.skill_curation_v0 import SYSTEM_PROMPT
+from strands_evals.optimization.search import skill_curation as skill_curation_module
 from strands_evals.optimization.search.proposer import ProposalRequest
-from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
+from strands_evals.optimization.search.reflection import _proposer_model
+from tests.strands_evals.optimization.scripted_model import CutOff, ScriptedModel, ToolUse
 from tests.strands_evals.optimization.search.test_reflection_evidence import REGISTRY, scores_of, summary, trial
 from tests.strands_evals.optimization.search.test_reflection_propose import Recording
 
@@ -608,3 +614,82 @@ async def test_an_edit_that_cannot_be_checked_is_dropped_and_sent_back_and_the_o
             "key=<skills>, edit=<create refunds>, error_type=<RecursionError> | dropped a curator's edit that could "
             "not be checked"
         )
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "error", "message"),
+    [
+        ("max_tokens", 1.5, TypeError, "must be an integer or None"),
+        ("max_tokens", 0, ValueError, "must be 1 or more"),
+        ("model_attempts", 0, ValueError, "must be 1 or more"),
+        ("model_attempts", True, TypeError, "must be an integer"),
+        ("max_retry_delay", -1, ValueError, "must be 0 or more"),
+        ("max_retry_delay", "240", TypeError, "must be an integer"),
+    ],
+)
+def test_model_settings_are_checked(setting, value, error, message):
+    with pytest.raises(error, match=rf"SkillCuration\({setting}=\.\.\.\) {message}"):
+        SkillCuration(**{setting: value})
+
+
+def test_max_tokens_with_a_model_is_refused():
+    with pytest.raises(ValueError, match="SkillCuration.max_tokens=...*set it on the Model"):
+        SkillCuration(ScriptedModel(["unused"]), max_tokens=8_000)
+
+
+def test_model_settings_are_not_in_config():
+    """They change only whether a call fails or a reply is cut, so a run may resume with other values."""
+    assert SkillCuration(max_tokens=8_000, model_attempts=2, max_retry_delay=10).config() == SkillCuration().config()
+
+
+async def test_max_tokens_reaches_the_built_model(space, monkeypatch):
+    seen = []
+
+    def built(model, max_tokens, *, owner, warned):
+        seen.append((model, max_tokens, owner))
+        return ScriptedModel([manifest(), "Nothing to change."])
+
+    monkeypatch.setattr(skill_curation_module, "_proposer_model", built)
+    curation = SkillCuration("some-model", max_tokens=8_000)
+    curation._warned = True
+    await curation.propose(request(space))
+    assert seen == [("some-model", 8_000, "SkillCuration")]
+
+
+def test_a_max_tokens_above_the_known_limit_warns_once_and_names_skillcuration(caplog):
+    warned = [False]
+    haiku = "us.anthropic.claude-3-5-haiku-20241022-v1:0"  # Strands knows its limit: 8,192
+    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.search.reflection"):
+        for _ in range(2):
+            model = _proposer_model(haiku, 16_000, owner="SkillCuration", warned=warned)
+    assert model.get_config()["max_tokens"] == 16_000
+    (record,) = caplog.records
+    assert "SkillCuration's max_tokens is above the output limit" in record.getMessage()
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+async def test_model_attempts_sets_how_many_times_a_failing_call_is_tried(space, attempts):
+    error = EventStreamError({"Error": {"Code": "internalServerException", "Message": "Oops."}}, "ConverseStream")
+    model = ScriptedModel([error])
+    curation = SkillCuration(model, model_attempts=attempts)
+    curation._warned = True
+    with pytest.raises(EventStreamError):
+        await curation.propose(request(space))
+    assert model.calls == attempts
+
+
+async def test_max_retry_delay_caps_the_wait_before_a_call_is_tried_again(space, monkeypatch):
+    monkeypatch.setattr("strands_evals.optimization.search.reflection._RETRY_DELAY", 4)  # the real first wait
+    turns = [ModelThrottledException("slow down")] * 2 + [manifest(), "Nothing to change."]
+    curation = SkillCuration(ScriptedModel(turns), max_retry_delay=0)
+    curation._warned = True
+    started = time.monotonic()
+    assert await curation.propose(request(space)) == []
+    assert time.monotonic() - started < 3  # uncapped, the two waits would be 4 s and 8 s
+
+
+async def test_a_cut_off_error_names_skillcuration(space):
+    curation = SkillCuration(ScriptedModel([CutOff()]))
+    curation._warned = True
+    with pytest.raises(MaxTokensReachedException, match=r"raise it with SkillCuration\(max_tokens=\.\.\.\)"):
+        await curation.propose(request(space))

@@ -12,7 +12,18 @@ import pytest
 from strands_evals import Case, Experiment
 from strands_evals.cli import _harness, _optimize
 from strands_evals.cli.main import _build_parser, main
-from strands_evals.optimization import Float, JsonChoice, OptimizationResult, Optimizer, Patch, Proposer, Space
+from strands_evals.optimization import (
+    Block,
+    Float,
+    JsonChoice,
+    OptimizationResult,
+    Optimizer,
+    Patch,
+    Proposer,
+    Search,
+    Space,
+)
+from strands_evals.optimization.search import blocks
 from tests.strands_evals.cli.fixtures import optimize_agents
 from tests.strands_evals.cli.fixtures.optimize_agents import EXACT, Correct
 
@@ -89,6 +100,9 @@ def test_run_saves_its_inputs_and_prints_the_result(experiment_path, tmp_path, c
         "pareto": False,
         "constraints": ["tokens<=450"],
         "reflection_model": None,
+        "reflection_max_tokens": None,
+        "reflection_model_attempts": None,
+        "reflection_max_retry_delay": None,
         "curation_model": None,
         "search": None,
         "selection": None,
@@ -595,6 +609,50 @@ def test_a_path_form_hook_resolves_against_the_run_files_folder(experiment_path,
 
 
 @pytest.mark.parametrize(
+    ("spec", "expected_file", "expected_attr"),
+    [
+        ("agent.ts:customAgent", "agent.ts", "customAgent"),
+        ("agent.mjs:handler", "agent.mjs", "handler"),
+        ("./nested/agent.js:myAgent", str(Path("nested") / "agent.js"), "myAgent"),
+    ],
+)
+def test_a_node_agent_file_with_attr_resolves_against_the_run_files_folder(
+    tmp_path, monkeypatch, spec, expected_file, expected_attr
+):
+    body = f'experiment = "experiment.json"\nagent = "{spec}"\n'
+    run_file = _write_run_file(tmp_path, body)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == f"{tmp_path / expected_file}:{expected_attr}"
+
+
+def test_an_agent_sections_node_factory_resolves_against_the_run_files_folder(tmp_path, monkeypatch):
+    run_file = _write_run_file(tmp_path, 'experiment = "experiment.json"\n[agent]\nfactory = "agent.ts:customAgent"\n')
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == f"{tmp_path / 'agent.ts'}:customAgent"
+
+
+def test_a_dotted_agent_module_is_left_unresolved(tmp_path, monkeypatch):
+    run_file = _write_run_file(tmp_path, 'experiment = "experiment.json"\nagent = "pkg.module:factory"\n')
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == "pkg.module:factory"
+
+
+@pytest.mark.parametrize(
     ("body", "message"),
     [
         (RUN_FILE + "json = true\n", "unknown key 'json'"),
@@ -986,14 +1044,19 @@ def test_n_finalists_replaces_the_files_final_pick(experiment_path, tmp_path, ca
     assert json.loads((_only_run(tmp_path) / "run.json").read_text())["final_pick"]["n_finalists"] == 1
 
 
-def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, monkeypatch, capsys):
-    models = []
+def _spy_reflection(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
 
-    def reflection(model=None):
-        models.append(model)
+    def reflection(**kwargs):
+        calls.append(kwargs)
         return AddInstruction()
 
     monkeypatch.setattr(_optimize, "Reflection", reflection)
+    return calls
+
+
+def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, monkeypatch, capsys):
+    calls = _spy_reflection(monkeypatch)
     _write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     body = (
@@ -1001,7 +1064,118 @@ def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, m
     )
     path = _write_run_file(tmp_path, body)
     assert main(["--json", "optimize", "run", str(path), "--reflection-model", "some-model"]) == 0
-    assert models == ["some-model"]
+    assert calls == [{"model": "some-model"}]
+
+
+def test_reflection_limits_reach_the_reflection_from_flags_and_the_run_file(
+    experiment_path, tmp_path, monkeypatch, capsys
+):
+    calls = _spy_reflection(monkeypatch)
+    _write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    body = (
+        SETTINGS + 'reflection_max_tokens = 16000\nobjective = ["maximize:Correct"]\n\n[agent]\nconfig = "agent.json"\n'
+    )
+    path = _write_run_file(tmp_path, body)
+    flags = ["--reflection-model-attempts", "3", "--reflection-max-retry-delay", "60"]
+    assert main(["--json", "optimize", "run", str(path), *flags]) == 0, capsys.readouterr().err
+    assert calls == [{"max_tokens": 16000, "model_attempts": 3, "max_retry_delay": 60}]
+    saved = json.loads((_only_run(tmp_path) / "cli.json").read_text())
+    assert (
+        saved["reflection_max_tokens"],
+        saved["reflection_model_attempts"],
+        saved["reflection_max_retry_delay"],
+    ) == (
+        16000,
+        3,
+        60,
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "argument"),
+    [
+        ("--reflection-max-tokens", "max_tokens"),
+        ("--reflection-model-attempts", "model_attempts"),
+        ("--reflection-max-retry-delay", "max_retry_delay"),
+    ],
+)
+def test_reflection_limits_exclude_search_and_need_text(experiment_path, tmp_path, monkeypatch, capsys, flag, argument):
+    assert main([*_run_args(experiment_path, tmp_path), "--search", f"{AGENTS}:search", flag, "5"]) == 2
+    assert f"--search and {flag}: set {argument}= on the search's Reflection" in capsys.readouterr().err
+    config = _write_config(tmp_path, effort="auto")
+    monkeypatch.chdir(tmp_path)
+    args = _config_args(experiment_path, config, tmp_path, "--no-tune-instructions", "--tune", 'effort=["auto","low"]')
+    assert main([*args, flag, "5"]) == 2
+    assert f"{flag} is set, but nothing tuned is text" in capsys.readouterr().err
+
+
+def test_resume_takes_new_reflection_limits_and_keeps_them(experiment_path, tmp_path, monkeypatch, capsys):
+    real = _optimize.Reflection
+    calls = _spy_reflection(monkeypatch)
+    config = _write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert main([*_config_args(experiment_path, config, tmp_path), "--reflection-max-tokens", "16000"]) == 0
+    killed = _killed_copy(_only_run(tmp_path), tmp_path)
+    capsys.readouterr()
+    monkeypatch.setattr(_optimize, "Reflection", real)
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "0"]) == 2
+    assert json.loads((killed / "cli.json").read_text())["reflection_model_attempts"] is None  # a bad value isn't saved
+    calls = _spy_reflection(monkeypatch)
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "3"]) == 0
+    assert calls == [{"max_tokens": 16000, "model_attempts": 3}]
+    saved = json.loads((killed / "cli.json").read_text())
+    keys = ("reflection_max_tokens", "reflection_model_attempts", "reflection_max_retry_delay")
+    assert {key: saved[key] for key in keys} == {
+        "reflection_max_tokens": 16000,
+        "reflection_model_attempts": 3,
+        "reflection_max_retry_delay": None,
+    }
+
+
+class _Reflection(AddInstruction):
+    """`AddInstruction` under `Reflection`'s name, so a run records the default search with no model to call."""
+
+    def __init__(self, **kwargs):
+        super().__init__()
+
+
+_Reflection.__name__ = "Reflection"
+
+
+def test_resume_with_a_reflection_limit_keeps_the_default_search(experiment_path, tmp_path, monkeypatch, capsys):
+    """A run started without a `--reflection-*` flag, its choice declared before its text, resumes with one: the
+    flag's search is the default one, blocks in its order, so it isn't refused as a changed search."""
+    monkeypatch.setattr(blocks, "Reflection", _Reflection)
+    monkeypatch.setattr(_optimize, "Reflection", _Reflection)
+    args = _run_args(experiment_path, tmp_path)
+    args[args.index(f"{AGENTS}:manager_agent")] = f"{AGENTS}:prompt_manager_agent"
+    assert main(args) == 0, capsys.readouterr().err
+    killed = _killed_copy(_only_run(tmp_path), tmp_path)
+    recorded = json.loads((killed / "run.json").read_text())["search"]
+    assert [block["name"] for block in recorded["blocks"]] == ["structure", "numbers", "text"]
+    capsys.readouterr()
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "12"]) == 0, (
+        capsys.readouterr().err
+    )
+    assert json.loads((killed / "cli.json").read_text())["reflection_model_attempts"] == 12
+
+
+def test_build_search_puts_the_blocks_in_a_resumed_runs_order():
+    """Without `block_order`, the default search's blocks and schedule with `Reflection` on the text keys; with a
+    run's recorded order, that order, so a run an earlier release started with `--reflection-model` (text first)
+    still resumes."""
+    space = optimize_agents.prompt_manager_agent.space
+    inputs = _optimize.Inputs(experiment_file="x", agent="m:a", reflection_model_attempts=3)
+
+    def shape(search):
+        resolved, schedule = search.resolve(space)
+        return [(block.name, type(block.proposer).__name__, keys) for block, keys in resolved], schedule.config()
+
+    assert shape(_optimize.build_search(space, inputs)) == shape(Search())
+    earlier = shape(Search([Block(_optimize.Reflection(), "system_prompt")]))
+    assert [name for name, _, _ in earlier[0]] == ["text", "structure", "numbers"]
+    assert shape(_optimize.build_search(space, inputs, ["text", "structure", "numbers"])) == earlier
 
 
 def test_ctrl_c_before_the_run_starts(experiment_path, tmp_path, monkeypatch, capsys):

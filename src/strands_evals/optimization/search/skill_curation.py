@@ -28,9 +28,12 @@ from .proposer import ProposalRequest, Proposer
 from .reflection import (
     _DIGEST_CHARS,
     _DIGEST_FILE,
+    _MAX_RETRY_DELAY,
+    _MODEL_ATTEMPTS,
     _RATIONALE_CHARS,
     _VERBATIM_CHARS,
     _agent_usage,
+    _checked_model_limits,
     _checked_shell_env,
     _confined_shell,
     _digest_text,
@@ -89,6 +92,9 @@ class SkillCuration(Proposer):
         success_threshold: float | None = 0.5,
         send_backs: int = 2,
         shell_env: Mapping[str, str] | None = None,
+        max_tokens: int | None = None,
+        model_attempts: int = _MODEL_ATTEMPTS,
+        max_retry_delay: int = _MAX_RETRY_DELAY,
     ):
         """Configure the curator agent.
 
@@ -103,13 +109,20 @@ class SkillCuration(Proposer):
             send_backs: How many times edits that fail a check are sent back, in the same conversation, to be
                 fixed; 0 drops them at once.
             shell_env: Variables added to the shell's environment, as `Reflection(shell_env=...)`.
+            max_tokens: The most output tokens per reply of the model built from a model id, as `Reflection`'s.
+            model_attempts: Tries per model call on a throttle or another transient error, as `Reflection`'s.
+            max_retry_delay: The longest wait, in seconds, between those tries, as `Reflection`'s.
+
+        These three are not in `config()`, so a run may resume with other values.
 
         Raises:
             TypeError: `model` is not a `Model`, a model id, or None, `system_prompt` is not a string,
-                `success_threshold` is not a number or None, `send_backs` is not an integer, or `shell_env` is not
-                a mapping of strings to strings.
-            ValueError: `success_threshold` is outside [0, 1], `send_backs` is below 0, or `shell_env` can't be
-                passed (see `Reflection`).
+                `success_threshold` is not a number or None, `send_backs` is not an integer, `shell_env` is not
+                a mapping of strings to strings, `max_tokens` is not an integer or None, or `model_attempts` or
+                `max_retry_delay` is not an integer.
+            ValueError: `success_threshold` is outside [0, 1], `send_backs` is below 0, `shell_env` can't be
+                passed, `max_tokens` is below 1 or is given with a `Model`, `model_attempts` is below 1, or
+                `max_retry_delay` is below 0 (see `Reflection`).
         """
         if model is not None and not isinstance(model, (Model, str)):
             raise TypeError(f"SkillCuration(model=...) takes a Model, a model id, or None, not {model!r}")
@@ -126,15 +139,20 @@ class SkillCuration(Proposer):
             raise TypeError(f"SkillCuration(send_backs=...) must be an integer, not {send_backs!r}")
         if send_backs < 0:
             raise ValueError(f"SkillCuration(send_backs=...) must be 0 or more, not {send_backs!r}")
+        _checked_model_limits("SkillCuration", model, max_tokens, model_attempts, max_retry_delay)
         self.model = model
         self.system_prompt = system_prompt
         self.success_threshold = success_threshold
         self.send_backs = send_backs
+        self.max_tokens = max_tokens
+        self.model_attempts = model_attempts
+        self.max_retry_delay = max_retry_delay
         self.refused: list[dict[str, Any]] = []
         # (iteration, parent id, key) of each deliberate skip: a redraw on the same evidence decides the same.
         self._skipped: set[tuple[int, str, str]] = set()
         self._shell_env = _checked_shell_env("SkillCuration", shell_env)
         self._warned = False
+        self._warned_max_tokens = [False]
 
     async def propose(self, request: ProposalRequest) -> list[Patch]:
         """Up to `request.n` patches, one curation each, one after another. Warns once per instance, on the first
@@ -232,10 +250,12 @@ class SkillCuration(Proposer):
             )
             refused: list[dict[str, Any]] = []
             agent = _proposer_agent(
-                _proposer_model(self.model),
+                _proposer_model(self.model, self.max_tokens, owner="SkillCuration", warned=self._warned_max_tokens),
                 SYSTEM_PROMPT if self.system_prompt is None else self.system_prompt,
                 [_confined_shell(work, [traces, skills, work], refused, root, running, shell_env=self._shell_env)],
                 request,
+                model_attempts=self.model_attempts,
+                max_retry_delay=self.max_retry_delay,
             )
             started = time.monotonic()
             cut_offs = [0]
