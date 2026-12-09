@@ -99,7 +99,21 @@ def test_generate_some_model_calls_fail_writes_generated_cases(tmp_path: Path, c
     assert exit_code == 0
     assert "generated 1 case(s)" in captured.err
     assert "strands-evals: error:" not in captured.err
-    assert [case["name"] for case in json.loads(out_path.read_text(encoding="utf-8"))["cases"]] == ["c0"]
+    # `session_id` is a fresh uuid on every run; every other field of the surviving case is pinned, so a
+    # case that is written with a dropped or swapped field fails here.
+    cases = json.loads(out_path.read_text(encoding="utf-8"))["cases"]
+    assert [{k: v for k, v in case.items() if k != "session_id"} for case in cases] == [
+        {
+            "name": "c0",
+            "input": "q0",
+            "expected_output": "a0",
+            "expected_assertion": None,
+            "expected_trajectory": None,
+            "expected_interactions": None,
+            "expected_environment_state": None,
+            "metadata": None,
+        }
+    ]
 
 
 def test_generate_zero_requested_cases_is_not_a_failure(capsys):
