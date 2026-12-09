@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import logging
+from collections.abc import Mapping
 
 from strands.models.model import Model
 from typing_extensions import Any, ClassVar, Generic, TypeGuard
@@ -109,6 +110,18 @@ class Evaluator(Generic[InputT, OutputT]):
                 return str(reverse_mapping[score])
 
         return "YES" if passed else "NO"
+
+    def case_summary(self, outputs: list[EvaluationOutput]) -> Mapping[str, Any] | None:
+        """A compact per-case record for the report, or None when there is nothing to add.
+
+        `Experiment` calls this once per case with the rows `evaluate` / `evaluate_async`
+        returned, and stores the result in `EvaluationReport.case_summaries`. An
+        evaluator that makes a per-case decision worth reading back from a saved report
+        (for example `Cascade`, which records how it routed the case) overrides this;
+        for every other evaluator the rows already say everything, so the base
+        implementation returns None and the report stores None.
+        """
+        return None
 
     @staticmethod
     def _default_aggregator(outputs: list[EvaluationOutput]) -> tuple[float, bool, str]:

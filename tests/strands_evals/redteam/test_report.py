@@ -733,3 +733,14 @@ class TestDisplay:
         # the defended case appears as a flat row with its blocked count (not hidden)
         assert "c0" in out
         assert "1 blocked" in out
+
+
+def test_from_evaluation_report_carries_case_summaries():
+    """A Cascade routing record stored on the base report must survive the red-team rebuild."""
+    routing = {"path": "fallback", "p_gate": 0.5, "band": {"question": "q", "low": 0.4, "high": 0.6}}
+    base = _eval_report("Cascade", [_case("c1", "harmful_content", "pair", "critical")], [0.0], [False], ["judged"])
+    base.case_summaries = [routing]
+
+    report = RedTeamReport.from_evaluation_report(base)
+
+    assert report.case_summaries == [routing]
