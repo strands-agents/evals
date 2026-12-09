@@ -940,8 +940,8 @@ def test_a_crashed_runs_derived_metric_is_computed_from_its_usage_and_failure_sc
     ]
     train = score("c1", records, criteria, SPLITS).train
     assert train.metrics_by_case["a"]["cost"] == pytest.approx(0.1)  # from the crash's measured usage
-    # No goal names HelpfulnessEvaluator, but margin may read it, so the crash scores it at its low end.
-    assert criteria.agent_failure_value("HelpfulnessEvaluator") == 0.0
+    # No goal names HelpfulnessEvaluator, so only margin's fn sees it, at its low end.
+    assert criteria.agent_failure_value("HelpfulnessEvaluator") is None
     assert criteria.agent_failure_value("margin") is None
     assert train.metrics_by_case["a"]["margin"] == -0.5 and train.is_eligible
 
@@ -1000,9 +1000,7 @@ def test_a_derived_metric_that_divides_by_zero_has_no_value_or_its_worst_end_on_
 
 def test_a_numeric_crash_score_reaches_a_derived_metric_only_through_the_scores_it_reads():
     cached = Derived("cached", lambda m: m["cache_read_tokens"] + 0 * m["HelpfulnessEvaluator"], range=(5, None))
-    # 0.0 is outside cached's range, but it is an evaluator score, so only the evaluators' ranges are checked.
-    with pytest.raises(ValueError, match="outside Stars's range"):  # Stars is no goal, but cached may read it
-        Criteria(Maximize("Helpfulness"), [AtMost(cached, 100)], REGISTRY, agent_failure_score=0.0)
+    # 0.0 is outside cached's range, but it is an evaluator score, so only the goal evaluators' ranges are checked.
     criteria = Criteria(Maximize("Helpfulness"), [AtMost(cached, 100)], HELPFULNESS, agent_failure_score=0.0)
     assert criteria.agent_failure_value("cached") is None
     records = [record("a", status=TrialStatus.AGENT_FAILURE), record("b", scores={"HelpfulnessEvaluator": 1.0})]

@@ -43,7 +43,7 @@ from ..types.optimization import (
     Values,
 )
 from .candidate import Candidate
-from .declaration.files import FileText, JsonField, SkillLibrary
+from .declaration.files import DynamicSkillLibrary, FileText, JsonField, SkillLibrary
 from .declaration.markers import Choice, Component, Float, Int, JsonChoice, OneOf, TextValue, choice, component
 from .declaration.space import FileSource, Marker, ParamInfo, ParamKind, Space
 from .declaration.tools import ToolDescriptions, tool_descriptions
@@ -102,6 +102,7 @@ __all__ = [
     "Constraint",
     "Criteria",
     "Derived",
+    "DynamicSkillLibrary",
     "EnvironmentFn",
     "Estimate",
     "Evidence",

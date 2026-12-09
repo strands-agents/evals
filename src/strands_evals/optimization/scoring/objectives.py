@@ -100,9 +100,8 @@ class _Combination:
         Raises:
             TypeError: No objectives, or one that isn't a `Maximize` / `Minimize`.
             ValueError: The same target string twice, or, in a `WeightedSum` of two or more objectives, a usage
-                metric name without `scale=`. `Criteria`
-                repeats both checks on resolved names and ranges (an evaluator with an unbounded
-                `score_range`, `"Helpfulness"` next to `HelpfulnessEvaluator`).
+                metric name without `scale=`. `Criteria` repeats both checks on resolved names and ranges (an evaluator
+                with an unbounded `score_range`, `"Helpfulness"` next to `HelpfulnessEvaluator`).
         """
         # A combination of one objective is that objective, so it needs no scale to combine with others; a Pareto
         # takes an unbounded metric's scale from the baseline.
@@ -371,11 +370,11 @@ class Criteria:
             ValueError: A metric name is unknown or ambiguous; a `Derived` metric named like an evaluator, a
                 usage metric, or a different `Derived` metric; inside a `WeightedSum` or `Pareto`, the same
                 metric twice after resolution; inside a `WeightedSum`, a metric with an unbounded range and no
-                `scale=` (a `Pareto` takes the baseline's mean); a lone
-                `Maximize` / `Minimize` with a non-default `weight` or `scale` (read only inside a
-                `WeightedSum` or `Pareto`, so it would be silently ignored); `feasibility_threshold` outside (0, 1);
-                no objective and no evaluators to default to; `agent_failure_score` that isn't "worst", a finite
-                number, or None, or a number outside the range of an evaluator a goal uses.
+                `scale=` (a `Pareto` takes the baseline's mean); a lone `Maximize` / `Minimize` with a non-default
+                `weight` or `scale` (read only inside a `WeightedSum` or `Pareto`, so it would be silently ignored);
+                `feasibility_threshold` outside (0, 1); no objective and no evaluators to default to;
+                `agent_failure_score` that isn't "worst", a finite number, or None, or a number outside the range of an
+                evaluator a goal uses.
             TypeError: `objective` or a constraint of an unknown type.
 
         A `WeightedSum` or `Pareto` of one objective is unwrapped to that objective, so it follows the lone
@@ -417,8 +416,7 @@ class Criteria:
         self._baseline_scales: dict[str, float] = {}
         self.goal_metrics = tuple(dict.fromkeys([t.metric for t in self._terms] + [c.metric for c in self.constraints]))
         if isinstance(agent_failure_score, (int, float)):
-            # A Derived metric may read any evaluator, so a crash must give each one a value.
-            for name in registry.evaluators if registry.derived else self.goal_metrics:
+            for name in self.goal_metrics:
                 if name in registry.evaluators and not _in_range(agent_failure_score, registry.range(name)):
                     low, high = registry.range(name)
                     raise ValueError(
@@ -436,10 +434,8 @@ class Criteria:
 
         Under `agent_failure_score="worst"`: the range's low end when every goal on the metric is a `Maximize` or
         `AtLeast`, the high end when every one is a `Minimize` or `AtMost`; None when that end is unbounded,
-        the goals disagree, or no goal uses the metric (an evaluator no goal uses takes its low end once a
-        `Derived` metric is registered, since `fn` may read it). A number gives that number, or None for a metric
-        no goal uses whose range doesn't contain it (outside a goal metric's range, or any evaluator's once a
-        `Derived` metric is registered, `Criteria` raises); None
+        the goals disagree, or no goal uses the metric. A number gives that number, or None for a metric no
+        goal uses whose range doesn't contain it (outside a goal metric's range, `Criteria` raises); None
         gives None. Usage metrics always give None (a crash's usage is measured, not scored). A crashed run
         can't tell which evaluators would have found nothing to judge, so it scores an evaluator that
         another run of the case found N/A too. A `Derived` metric is computed from the crashed run's values
@@ -464,8 +460,7 @@ class Criteria:
             return score if _in_range(score, (low, high)) else None
         wants = {"max" if t.maximize else "min" for t in self._terms if t.metric == metric}
         wants |= {"max" if isinstance(c, AtLeast) else "min" for c in self.constraints if c.metric == metric}
-        # An evaluator only a Derived reads has no goal direction; scores are higher-is-better, so its worst is low.
-        if wants == {"max"} or (not wants and self.registry.derived and not self.registry.is_derived(metric)):
+        if wants == {"max"}:
             return low
         if wants == {"min"}:
             return high
@@ -695,10 +690,10 @@ def _case_metrics(
     (a crash's tokens are real cost), except an `agent_failure` run whose candidate made no model call, which
     is left out: it measured nothing, and counting 0 would rank a crashing candidate as the cheapest.
     `infrastructure_invalid` and `evaluator_invalid` runs are left out.
-    An evaluator value outside its range (beyond float noise at an end) is taken out with the reason "give
-    the evaluator a score_range = (low, high)", never clipped, and a NaN or infinite evaluator or usage value
-    with "is not a finite number"; the trial's saved status is left as is. `Derived` metrics: computed per
-    run from that run's evaluator and usage values (`_derive`).
+    An evaluator value outside its range (beyond float noise at an end, which is set to the end) is taken out
+    with the reason "give the evaluator a score_range = (low, high)", never clipped, and a NaN or infinite
+    evaluator or usage value with "is not a finite number"; the trial's saved status is left as is. `Derived`
+    metrics: computed per run from that run's evaluator and usage values (`_derive`).
 
     Args:
         records: One candidate's trial records on one split.
@@ -757,7 +752,7 @@ def _case_metrics(
             if reason is not None:
                 unavailable.setdefault(record.case_name, {}).setdefault(record.run_index, {})[metric] = reason
                 continue
-            values[metric][record.run_index] = float(output.score)
+            values[metric][record.run_index] = _clamp(float(output.score), (low, high))
         if derived:
             _derive(record, values, criteria, run_not_applicable, unavailable)
     return by_case, unavailable, not_applicable
@@ -821,6 +816,11 @@ def _derive(
     """
     registry, run = criteria.registry, record.run_index
     inputs = {name: v for name in (*registry.evaluators, *USAGE_METRICS) if (v := values[name][run]) is not None}
+    if record.status is TrialStatus.AGENT_FAILURE and criteria.agent_failure_score == "worst":
+        # Only fn reads a crash's evaluators no goal names, at their low end (scores are higher-is-better).
+        for name in registry.evaluators:
+            if name not in criteria.goal_metrics and (low := registry.range(name)[0]) is not None:
+                inputs.setdefault(name, low)
     taken_out: dict[str, str] = {}
     for metric in registry.derived:
         try:
@@ -846,12 +846,7 @@ def _derive(
                     "range=(low, high) (None for unbounded)"
                 )
             else:
-                # Float noise past an end (1 - 0.3 - 0.2 - 0.5 is -5.55e-17) is that end, so a mean of 0 stays 0.
-                if low is not None:
-                    value = max(value, low)
-                if high is not None:
-                    value = min(value, high)
-                values[metric.name][run] = value
+                values[metric.name][run] = _clamp(value, metric.range)
             continue
         fallback = criteria.agent_failure_value(metric.name) if record.status is TrialStatus.AGENT_FAILURE else None
         if fallback is not None:
@@ -1033,6 +1028,12 @@ def _in_range(value: float, range_: Range) -> bool:
     """
     low, high = range_
     return (low is None or value >= low or near(value, low)) and (high is None or value <= high or near(value, high))
+
+
+def _clamp(value: float, range_: Range) -> float:
+    """An in-range value with float noise past an end (1 - 0.3 - 0.2 - 0.5 is -5.55e-17) set to that end."""
+    low, high = range_
+    return min(max(value, -math.inf if low is None else low), math.inf if high is None else high)
 
 
 def _width(range_: Range) -> float | None:

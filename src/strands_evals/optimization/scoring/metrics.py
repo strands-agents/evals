@@ -36,10 +36,10 @@ class Derived:
     other derived metrics. A value the run lacks raises `KeyError`, so `m.get(name, default)` works where a
     default is right (a cache count); that, or an `ArithmeticError`, leaves the run without a value, with the
     reason in `CandidateScores.unavailable`. On an `agent_failure` run `fn` reads the scores
-    `agent_failure_score` gives; if it still can't give a value, the run takes the metric's worst end under
-    `"worst"` (none when unbounded). A name that isn't an evaluator or usage metric raises `ValueError`, a
-    non-number return raises `TypeError`, and any other exception propagates; each stops the run. Keep `fn`
-    pure: resume computes it again from the saved trials.
+    `agent_failure_score` gives (under `"worst"`, an evaluator no goal names at its low end); if it still can't
+    give a value, the run takes the metric's worst end under `"worst"` (none when unbounded). A name that isn't
+    an evaluator or usage metric raises `ValueError`, a non-number return raises `TypeError`, and any other
+    exception propagates; each stops the run. Keep `fn` pure: resume computes it again from the saved trials.
 
     Attributes:
         name: The metric's name, unique among the run's evaluators, usage metrics, and derived metrics.

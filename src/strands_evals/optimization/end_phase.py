@@ -116,17 +116,16 @@ def _holds_with_margin(
     Each constraint is judged as `assess` judges it under a fit (`ranking.py`): at the threshold's quantile
     against the bound, a value at the bound up to float noise met. The estimate judged has the ranking's
     mean of the metric (the fit's mean, else, for a flagged metric or without a fit, the adjusted train mean,
-    `Assessment.adjusted_means`, so a
-    candidate N/A on some cases isn't judged on its other cases alone) and the sd of the difference between
-    a mean over the train cases and one over the validation cases: the stdev of the candidate's per-case
-    train means times `sqrt(1 / measured train cases + 1 / expected measured validation cases)`. For a
-    metric judged by its adjusted mean the stdev is the larger of the measured cases' and that over those plus
-    the cases the adjusted mean filled in (`Assessment.adjusted_by_case`): a candidate N/A on the hard cases
-    doesn't look steady on its easy ones, and filled values near its own level don't hide the spread of its
-    measured ones. The filled values are estimated from the measured ones, so both counts cover only the cases
-    the metric has a value on: the means compared are means over measured cases, and the expected validation
-    count assumes the metric is measured there at the train rate (measured train cases / train cases). Fewer
-    than 2 measured cases show no spread, so the constraint has no margin.
+    `Assessment.adjusted_means`, so a candidate N/A on some cases isn't judged on its other cases alone) and the sd of
+    the difference between a mean over the train cases and one over the validation cases: the stdev of the candidate's
+    per-case train means times `sqrt(1 / measured train cases + 1 / expected measured validation cases)`. For a metric
+    judged by its adjusted mean the stdev is the larger of the measured cases' and that over those plus the cases the
+    adjusted mean filled in (`Assessment.adjusted_by_case`): a candidate N/A on the hard cases doesn't look steady on
+    its easy ones, and filled values near its own level don't hide the spread of its measured ones. The filled values
+    are estimated from the measured ones, so both counts cover only the cases the metric has a value on: the means
+    compared are means over measured cases, and the expected validation count assumes the metric is measured there at
+    the train rate (measured train cases / train cases). Fewer than 2 measured cases show no spread, so the constraint
+    has no margin.
     """
     if not assessment.is_feasible:
         return False

@@ -8,8 +8,10 @@ import pickle
 import shutil
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import botocore.exceptions
 import pytest
@@ -26,6 +28,7 @@ from strands_evals.optimization import (
     Block,
     Budget,
     Derived,
+    DynamicSkillLibrary,
     Evidence,
     FileText,
     FinalPick,
@@ -57,7 +60,7 @@ from strands_evals.optimization import (
     tunable,
 )
 from strands_evals.optimization.declaration.space import Space
-from strands_evals.optimization.optimizer import _same_name, _slots_used
+from strands_evals.optimization.optimizer import _executor_threads, _loop_executor_threads, _same_name, _slots_used
 from strands_evals.optimization.record.resume import load_state
 from strands_evals.optimization.record.run_directory import RunDirectory
 from strands_evals.optimization.result import _reports, _run_cost
@@ -67,6 +70,10 @@ from strands_evals.types.evaluation import NOT_APPLICABLE, EvaluationOutput
 from strands_evals.types.optimization import CaseSplit, Estimate, TrialRecord, TrialStatus
 from strands_evals.types.trace import InferenceSpan
 from tests.strands_evals.optimization.scripted_model import ScriptedModel
+
+# Many tests here call run_async with max_workers=64 on pytest's loop, whose default executor is smaller; their
+# rollouts use no threads. The tests of that warning record warnings with the "always" filter, which overrides this.
+pytestmark = pytest.mark.filterwarnings("ignore:the event loop's default executor:UserWarning")
 
 
 class Score(Evaluator):
@@ -597,6 +604,77 @@ def test_setup_warns_when_a_step_runs_in_batches(tmp_path):
     optimizer = _optimizer(base_dir=tmp_path)
     with pytest.warns(UserWarning, match=r"4 candidates x 8 train cases x 1 runs = 32 trials, but max_workers is 4"):
         optimizer._setup()
+
+
+# run() and the event loop's default executor
+
+
+def test_run_gives_its_loop_a_default_executor_wider_than_max_workers(tmp_path):
+    # 40 calls must all be in a thread at once: more than max_workers, and more than asyncio's default (at most 32)
+    n = 40
+    optimizer = _optimizer(base_dir=tmp_path, max_workers=5)
+    barrier = threading.Barrier(n, timeout=10)
+    threads = []
+
+    def wait():
+        threads.append(threading.current_thread())
+        barrier.wait()  # breaks unless all n calls are running at once
+
+    async def run_async():
+        await asyncio.gather(*(asyncio.to_thread(wait) for _ in range(n)))
+        return "done"
+
+    optimizer.run_async = run_async
+    assert optimizer.run() == "done"
+    assert not any(thread.is_alive() for thread in threads)  # the executor is shut down with the loop
+
+
+def test_run_does_not_warn_about_the_default_executor(tmp_path):
+    optimizer = _searching(
+        Block(Scripted({"temperature": 0.5}), "temperature"),
+        schedule=Alternate(),
+        base_dir=tmp_path,
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=1,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = optimizer.run()
+    assert isinstance(result, OptimizationResult)
+    assert not [w for w in caught if "default executor" in str(w.message)]
+
+
+async def test_run_async_warns_when_the_loops_default_executor_is_smaller_than_max_workers(tmp_path):
+    optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(InfrastructureError("sandbox down")), rerun_passes=0)
+    warning = (
+        r"default executor has \d+ threads but max_workers is 64: .*set_default_executor\(ThreadPoolExecutor\(256\)\)"
+    )
+    with pytest.warns(UserWarning, match=warning), pytest.raises(RuntimeError, match="unmeasured"):
+        await optimizer.run_async()
+
+
+def test_run_async_does_not_warn_once_the_loop_has_max_workers_threads(tmp_path):
+    optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(InfrastructureError("sandbox down")), rerun_passes=0)
+
+    async def main():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(64))
+        with pytest.raises(RuntimeError, match="unmeasured"):
+            await optimizer.run_async()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(main())
+    assert not [w for w in caught if "default executor" in str(w.message)]
+
+
+def test_executor_sizes():
+    assert [_executor_threads(n) for n in (1, 5, 32, 64)] == [32, 40, 256, 256]  # 8 per trial, 32 to 256
+    small = ThreadPoolExecutor(max_workers=3)
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=small)) == 3
+    # not created yet: asyncio will create ThreadPoolExecutor() with its default size
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=None)) == ThreadPoolExecutor()._max_workers
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=object())) is None  # another kind of executor
+    assert _loop_executor_threads(object()) is None  # a loop that doesn't expose the attribute
 
 
 # the search loop
@@ -4047,3 +4125,114 @@ async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path
         warnings.simplefilter("always")
         await optimizer.run_async()
     assert not [w for w in caught if "(baseline" in str(w.message)]
+
+
+# a DynamicSkillLibrary: the whole library as one value
+
+
+class Curator(Proposer):
+    """Adds one skill to the parent's library per patch, named after the iteration."""
+
+    kinds = frozenset({"skills"})
+
+    async def propose(self, request):
+        patches = []
+        for i in range(request.n):
+            skills = json.loads(request.parent.values["skills"])
+            name = f"skill-{request.iteration}-{request.redraw}-{i}"
+            skills[name] = f"---\nname: {name}\ndescription: Use when.\n---\nDo.\n"
+            patches.append(Patch(updates={"skills": json.dumps(skills)}, rationale=f"add {name}"))
+        return patches
+
+    def observe(self, observation):
+        pass
+
+
+def _curated_factory(library):
+    @tunable(skills=DynamicSkillLibrary(library))
+    def create(skills):
+        return skills
+
+    return create
+
+
+async def _count_skills(agent_factory, case):
+    """The output is a tenth of the number of skills the agent's library holds, so more skills score higher."""
+    skills = agent_factory()
+    return str(len([p for p in skills.iterdir() if (p / "SKILL.md").is_file()]) / 10)
+
+
+def _curating(tmp_path, **kwargs):
+    library = tmp_path / "skills"
+    if not library.exists():
+        (library / "triage").mkdir(parents=True)
+        (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    return Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        _curated_factory(library),
+        rollout_fn=_count_skills,
+        search=Search([Block(Curator(), "skills")]),
+        budget=Budget(max_iterations=2),
+        proposals_per_iteration=1,
+        max_workers=64,
+        **kwargs,
+    )
+
+
+async def test_a_curated_library_is_searched_through_its_values(tmp_path):
+    optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
+    result = await optimizer.run_async()
+    # Each version holds one more skill than its parent, so the last scores highest and ships.
+    assert len(result.candidates) == 3 and result.best.id == list(result.candidates)[-1]
+    assert sorted(json.loads(result.best.values["skills"])) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    assert "skills/skill-2-0-0/SKILL.md\n" in result.best.diff() and result.best.changed == {}
+    copy = optimizer.run_dir / "candidates" / result.best.id / "optimization_files"
+    assert sorted(p.parent.name for p in copy.rglob("SKILL.md")) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    # run.json records the default as a hash, as for text.
+    (info,) = json.loads((optimizer.run_dir / "run.json").read_text())["space"]
+    assert info["kind"] == "skills" and set(info["default"]) == {"sha256", "length"}
+
+
+async def test_a_killed_curated_run_resumes_to_the_same_result(tmp_path):
+    original_optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
+    original = await original_optimizer.run_async()
+    copy = _killed(original_optimizer.run_dir, tmp_path, lambda events: _index(events, "iteration_end"))
+    resumed_optimizer = Optimizer.resume(
+        copy,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=_curated_factory(tmp_path / "skills"),
+        rollout_fn=_count_skills,
+        search=Search([Block(Curator(), "skills")]),
+    )
+    resumed = await resumed_optimizer.run_async()
+    assert list(resumed.candidates) == list(original.candidates)
+    assert resumed.best.id == original.best.id and resumed.best.diff() == original.best.diff()
+
+
+async def test_build_task_gets_a_workspace_for_a_curated_library_alone(tmp_path):
+    library = tmp_path / "skills"
+    (library / "triage").mkdir(parents=True)
+    (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    seen = []
+
+    def build_task(ctx):
+        seen.append((ctx.workspace, ctx.resolve("skills")))
+
+        async def task(case):
+            return "0.1"
+
+        return task
+
+    optimizer = Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        build_task=build_task,
+        space={"skills": DynamicSkillLibrary(library)},
+        search=Search([Block(Curator(), "skills")]),
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=1,
+        max_workers=64,
+        base_dir=tmp_path / "runs",
+    )
+    await optimizer._start()
+    workspace, resolved = seen[0]
+    assert workspace is not None and resolved.is_relative_to(workspace)
