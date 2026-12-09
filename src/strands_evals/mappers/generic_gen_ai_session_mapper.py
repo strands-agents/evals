@@ -30,7 +30,7 @@ from ..types.trace import (
     UserMessage,
 )
 from .session_mapper import SessionMapper
-from .utils import bridge_parent_gaps, join_tool_result_content
+from .utils import bridge_parent_gaps, iter_assistant_content_blocks, join_tool_result_content
 
 logger = logging.getLogger(__name__)
 
@@ -620,12 +620,10 @@ class GenericGenAISessionMapper(SessionMapper):
         return messages
 
     @staticmethod
-    def _process_assistant_content(content_list: list[dict]) -> list[TextContent | ToolCallContent]:
+    def _process_assistant_content(content_list: object) -> list[TextContent | ToolCallContent]:
         """Process assistant message content blocks."""
         result: list[TextContent | ToolCallContent] = []
-        for item in content_list:
-            if item.get("type") == "reasoning":
-                continue
+        for item in iter_assistant_content_blocks(content_list):
             if "text" in item:
                 result.append(TextContent(text=item["text"]))
             elif "toolUse" in item:
