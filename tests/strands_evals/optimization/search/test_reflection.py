@@ -1,6 +1,7 @@
 """Tests for `Reflection`'s tools (the confined shell, the submit tool, the output cap) and its case-name screen."""
 
 import json
+import logging
 import os
 import select
 import sys
@@ -20,6 +21,7 @@ from strands_evals.optimization.search.reflection import (
     _submit_tool,
     _text_files,
 )
+from tests.strands_evals.optimization.scripted_model import ScriptedModel
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="Reflection needs Linux or macOS")
 
@@ -378,6 +380,77 @@ def test_over_limit_retries_must_be_an_integer(retries):
 def test_over_limit_retries_must_be_at_least_0():
     with pytest.raises(ValueError, match="over_limit_retries"):
         Reflection(over_limit_retries=-1)
+
+
+def test_the_built_model_caps_a_known_output_limit_at_32000_by_default():
+    """Strands gives the default model 128,000 output tokens, which Bedrock counts against the account's quota."""
+    assert Reflection()._model().get_config()["max_tokens"] == 32_000
+    assert Reflection("global.anthropic.claude-sonnet-5-5")._model().get_config()["max_tokens"] == 32_000
+
+
+def test_the_built_model_sends_no_limit_for_a_model_strands_knows_none_for():
+    """Bedrock's default applies, as before: a fixed 32,000 is refused by a model with a lower limit (Bedrock refuses
+    it for Nova Micro, whose limit is 10,000, as "exceeds the model limit of 10000")."""
+    assert Reflection("unknown.model-v1")._model().get_config().get("max_tokens") is None
+
+
+def test_the_built_model_keeps_a_lower_output_limit_strands_knows():
+    """Strands' model data gives Claude 3.5 Haiku 8,192 output tokens, which `get_config()` reports when no limit is
+    set; 32,000 would be rejected."""
+    assert Reflection("us.anthropic.claude-3-5-haiku-20241022-v1:0")._model().get_config()["max_tokens"] == 8_192
+
+
+def test_max_tokens_sets_the_built_models_limit(caplog):
+    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.search.reflection"):
+        assert Reflection(max_tokens=8_000)._model().get_config()["max_tokens"] == 8_000
+        assert not caplog.records
+        haiku = Reflection("us.anthropic.claude-3-5-haiku-20241022-v1:0", max_tokens=16_000)  # above its known limit
+        assert haiku._model().get_config()["max_tokens"] == 16_000  # sent as given: Strands' limits can be behind
+        assert haiku._model().get_config()["max_tokens"] == 16_000
+    (record,) = caplog.records  # once per Reflection
+    assert record.getMessage().startswith("max_tokens=<16000>, known_limit=<8192>, model_id=<us.anthropic.claude-3-5")
+
+
+def test_max_tokens_is_not_in_config():
+    """It changes only whether a long reply is cut, so a run may resume with another limit."""
+    assert "max_tokens" not in Reflection(max_tokens=8_000).config()
+
+
+def test_max_tokens_with_a_model_is_refused():
+    with pytest.raises(ValueError, match="set it on the Model"):
+        Reflection(ScriptedModel(["unused"]), max_tokens=8_000)
+
+
+@pytest.mark.parametrize("max_tokens", [1.5, True, "8000"])
+def test_max_tokens_must_be_an_integer(max_tokens):
+    with pytest.raises(TypeError, match="max_tokens.*must be an integer or None"):
+        Reflection(max_tokens=max_tokens)
+
+
+@pytest.mark.parametrize("max_tokens", [0, -1])
+def test_max_tokens_must_be_at_least_1(max_tokens):
+    with pytest.raises(ValueError, match="max_tokens"):
+        Reflection(max_tokens=max_tokens)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "error", "message"),
+    [
+        ("model_attempts", 0, ValueError, "must be 1 or more"),
+        ("model_attempts", 2.0, TypeError, "must be an integer"),
+        ("model_attempts", True, TypeError, "must be an integer"),
+        ("max_retry_delay", -1, ValueError, "must be 0 or more"),
+        ("max_retry_delay", "240", TypeError, "must be an integer"),
+    ],
+)
+def test_retry_settings_are_checked(setting, value, error, message):
+    with pytest.raises(error, match=rf"Reflection\({setting}=\.\.\.\) {message}"):
+        Reflection(**{setting: value})
+
+
+def test_retry_settings_are_not_in_config():
+    """They change only whether a call fails, so a run may resume with other values."""
+    assert Reflection(model_attempts=2, max_retry_delay=10).config() == Reflection().config()
 
 
 @pytest.mark.parametrize("threshold", [True, "0.5"])

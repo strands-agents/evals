@@ -70,6 +70,9 @@ from .proposer import ProposalRequest, Proposer
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL_ID = "global.anthropic.claude-sonnet-5-5"  # run at temperature 1.0
+# The cap on the default `max_tokens`: room for a block's texts in one reply, while Bedrock counts each request's
+# `max_tokens` against the account's tokens-per-minute quota.
+_MAX_TOKENS = 32_000
 
 # A tool result longer than this is cut, with a note telling the agent to read less at once.
 _MAX_TOOL_OUTPUT = 100_000
@@ -115,8 +118,8 @@ _VERSION_HEADER = re.compile(r"^# Version \d+(?: \(the baseline\))?[ \t]*\r?\n(?
 _DIGEST_CHARS = 20_000
 _DIGEST_FILE = "DIGEST.md"
 
-# A model call failing with a transient error is tried up to this many times in all, Strands waiting 4 s before the
-# first retry and twice as long before each next one, at most 240 s: about 8 minutes of waiting between the tries.
+# Default retries of a model call on a transient error: 8 tries, waiting 4 s and doubling up to 240 s (about 8
+# minutes in all).
 _MODEL_ATTEMPTS = 8
 _RETRY_DELAY = 4
 _MAX_RETRY_DELAY = 240
@@ -182,6 +185,9 @@ class Reflection(Proposer):
         success_threshold: float | None = 0.5,
         over_limit_retries: int = 2,
         shell_env: Mapping[str, str] | None = None,
+        max_tokens: int | None = None,
+        model_attempts: int = _MODEL_ATTEMPTS,
+        max_retry_delay: int = _MAX_RETRY_DELAY,
     ):
         """Configure the proposer agent.
 
@@ -203,13 +209,24 @@ class Reflection(Proposer):
                 always the working folder, and `OLDPWD` is never set. Copied here: `shell_env=os.environ` gives
                 the shell this process's environment as it is now, credentials included. To pass a few through:
                 `{k: os.environ[k] for k in ("LD_LIBRARY_PATH",) if k in os.environ}`.
+            max_tokens: The most output tokens per reply of the model built from a model id. None: the limit
+                Strands knows for the model, capped at 32,000, or no limit sent when Strands knows none. For a
+                `Model`, set it on the `Model`.
+            model_attempts: Tries per model call on a throttle or another transient error (a service error, a
+                timeout, a lost connection). Other errors are raised at once.
+            max_retry_delay: The longest wait, in seconds, between those tries; waits double from 4 s.
+
+        These three are not in `config()`, so a run may resume with other values.
 
         Raises:
             TypeError: `model` is not a `Model`, a model id, or None, `system_prompt` is not a string,
-                `success_threshold` is not a number or None, `over_limit_retries` is not an integer, or
-                `shell_env` is not a mapping of strings to strings.
+                `success_threshold` is not a number or None, `over_limit_retries` is not an integer, `shell_env`
+                is not a mapping of strings to strings, `max_tokens` is not an integer or None, or
+                `model_attempts` or `max_retry_delay` is not an integer.
             ValueError: `success_threshold` is outside [0, 1], `over_limit_retries` is below 0, a `shell_env` name
-                holds `=` or NUL or a value holds NUL, or the `PATH` in `shell_env` has no `bash` on it.
+                holds `=` or NUL or a value holds NUL, the `PATH` in `shell_env` has no `bash` on it, `max_tokens`
+                is below 1, `max_tokens` is given with a `Model`, `model_attempts` is below 1, or `max_retry_delay`
+                is below 0.
         """
         if model is not None and not isinstance(model, (Model, str)):
             raise TypeError(f"Reflection(model=...) takes a Model, a model id, or None, not {model!r}")
@@ -226,6 +243,21 @@ class Reflection(Proposer):
             raise TypeError(f"Reflection(over_limit_retries=...) must be an integer, not {over_limit_retries!r}")
         if over_limit_retries < 0:
             raise ValueError(f"Reflection(over_limit_retries=...) must be 0 or more, not {over_limit_retries!r}")
+        if max_tokens is not None:
+            if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
+                raise TypeError(f"Reflection(max_tokens=...) must be an integer or None, not {max_tokens!r}")
+            if max_tokens < 1:
+                raise ValueError(f"Reflection(max_tokens=...) must be 1 or more, not {max_tokens!r}")
+            if isinstance(model, Model):
+                raise ValueError(
+                    "Reflection(max_tokens=...) applies to the model built from a model id; a Model keeps its own "
+                    "max_tokens: set it on the Model"
+                )
+        for setting, number, least in (("model_attempts", model_attempts, 1), ("max_retry_delay", max_retry_delay, 0)):
+            if not isinstance(number, int) or isinstance(number, bool):
+                raise TypeError(f"Reflection({setting}=...) must be an integer, not {number!r}")
+            if number < least:
+                raise ValueError(f"Reflection({setting}=...) must be {least} or more, not {number!r}")
         # Error messages name a variable, never print a value: values may be secrets.
         if shell_env is not None and not isinstance(shell_env, Mapping):
             raise TypeError(f"Reflection(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
@@ -250,9 +282,13 @@ class Reflection(Proposer):
         self.system_prompt = system_prompt
         self.success_threshold = success_threshold
         self.over_limit_retries = over_limit_retries
+        self.max_tokens = max_tokens
+        self.model_attempts = model_attempts
+        self.max_retry_delay = max_retry_delay
         self.refused: list[dict[str, Any]] = []
         self._shell_env = env
         self._warned = False
+        self._warned_max_tokens = False
 
     async def propose(self, request: ProposalRequest) -> list[Patch]:
         """Up to `request.n` patches, one agent each, one after another (the optimizer calls a concurrent proposer
@@ -371,7 +407,9 @@ class Reflection(Proposer):
                 retry_strategy=_TransientRetry(
                     lambda error: request.log(
                         "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
-                    )
+                    ),
+                    max_attempts=self.model_attempts,
+                    max_delay=self.max_retry_delay,
                 ),
                 callback_handler=None,
             )
@@ -452,7 +490,7 @@ class Reflection(Proposer):
                     if cut_offs == _CUT_OFF_RETRIES:
                         raise MaxTokensReachedException(
                             f"the agent's reply was cut at the model's output limit {cut_offs + 1} times in one "
-                            "conversation; give Reflection a Model built with a higher max_tokens"
+                            "conversation; raise it with Reflection(max_tokens=...), or with a Model's own max_tokens"
                         ) from error
                     cut_offs += 1
                     text, pin = CUT_OFF, True
@@ -485,10 +523,10 @@ class Reflection(Proposer):
     def _model(self) -> Model:
         """The proposer's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
         (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
-        definitions included) and adaptive retries."""
+        definitions included), adaptive retries, and `max_tokens` (see `__init__`)."""
         if isinstance(self.model, Model):
             return self.model
-        return BedrockModel(
+        model = BedrockModel(
             model_id=self.model if isinstance(self.model, str) else _DEFAULT_MODEL_ID,
             temperature=1.0,
             streaming=True,
@@ -497,6 +535,23 @@ class Reflection(Proposer):
                 retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
             ),
         )
+        known = model.get_config().get("max_tokens")  # the limit Strands knows for the model, or None
+        if self.max_tokens is not None:
+            # Sent as given even above `known`, since Strands' limits can be behind the model's; Bedrock refuses one
+            # above the model's real limit, so the warning names both.
+            if known is not None and self.max_tokens > known and not self._warned_max_tokens:
+                self._warned_max_tokens = True
+                logger.warning(
+                    "max_tokens=<%d>, known_limit=<%d>, model_id=<%s> | Reflection's max_tokens is above the output "
+                    "limit Strands knows for the model, which Bedrock may refuse",
+                    self.max_tokens,
+                    known,
+                    model.get_config()["model_id"],
+                )
+            model.update_config(max_tokens=self.max_tokens)
+        elif known is not None and known > _MAX_TOKENS:
+            model.update_config(max_tokens=_MAX_TOKENS)
+        return model
 
     def _model_id(self) -> str | None:
         return self.config()["model"]
@@ -1473,14 +1528,20 @@ def _leak(value: str, held: Any, names: Sequence[str], sources: Sequence[str]) -
 
 
 class _TransientRetry(ModelRetryStrategy):
-    """Strands' retry of a failed model call, with its exponential backoff (`_MODEL_ATTEMPTS` tries in all), extended
+    """Strands' retry of a failed model call (`max_attempts` tries, waits of at most `max_delay` seconds), extended
     from throttling to the other errors a trial is re-run for (`classify`) except credential errors: the model
     service's own errors, also inside a streamed response, and a lost connection. Each failure with one of these goes
     to `on_retry`. Anything else is raised at once: no access to the model, an invalid model id, or credentials that
     are missing or expired (`is_credential_error`), which waiting can't fix."""
 
-    def __init__(self, on_retry: Callable[[Exception], None]) -> None:
-        super().__init__(max_attempts=_MODEL_ATTEMPTS, initial_delay=_RETRY_DELAY, max_delay=_MAX_RETRY_DELAY)
+    def __init__(
+        self,
+        on_retry: Callable[[Exception], None],
+        *,
+        max_attempts: int = _MODEL_ATTEMPTS,
+        max_delay: int = _MAX_RETRY_DELAY,
+    ) -> None:
+        super().__init__(max_attempts=max_attempts, initial_delay=_RETRY_DELAY, max_delay=max_delay)
         self._on_retry = on_retry
 
     def is_retryable(self, exception: Exception) -> bool:

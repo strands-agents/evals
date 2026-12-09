@@ -256,7 +256,7 @@ Don't show a rollout estimate. When the user asks how a setting relates to the m
 
 **Rules**, stated only when an answer breaks one: every setting is a whole number; steps are 0 or more, and 0 measures only the current agent (no new versions, no proposer model); the others are at least 1, and finalists at least 5 under best trade-offs. The max rollouts must at least cover the least a run needs (the optimizer refuses less). When a step limit is more than the steps that fit, say that the rollouts run out first, after about the steps that fit. When one step's trials (candidates × train cases × runs) exceed the trials at once, say that steps run in batches and take longer.
 
-**Build.** The max rollouts are `--max-rollouts N` (always passed), steps `--max-iterations N` (only with a step limit), candidates `--proposals-per-iteration N`, runs `--runs-per-candidate N`, finalists `--n-finalists N` (only when it isn't 3, and never with a cautious pick, step 6), and trials at once `--max-workers N`. 0 steps passes no `--max-iterations` and no `--reflection-model`, but `--search "<hooks file>:baseline_only"` (step 7).
+**Build.** The max rollouts are `--max-rollouts N` (always passed), steps `--max-iterations N` (only with a step limit), candidates `--proposals-per-iteration N`, runs `--runs-per-candidate N`, finalists `--n-finalists N` (only when it isn't 3, and never with a cautious pick, step 6), and trials at once `--max-workers N`. 0 steps passes no `--max-iterations` and no `--reflection-*` flag, but `--search "<hooks file>:baseline_only"` (step 7).
 
 ### 6. Review
 
@@ -302,7 +302,7 @@ The default rows:
 - Sureness: `--feasibility-threshold X`, only when it isn't 0.9.
 - Crashes: nothing by default, `--agent-failure-score none` to leave crashed runs out, `--agent-failure-score X` for a score.
 - Pick: nothing by default; X% sure writes `final_pick` into the hooks file (step 7) with `q = 1 - X` (ex. 75% is 0.25) and N the finalists, and passes `--final-pick "<hooks file>:final_pick"`.
-- Proposer model: `--reflection-model MODEL_ID` (default Bedrock `global.anthropic.claude-sonnet-5-5`), only when the user asks and a text knob is tuned (or the factory has a text marker).
+- Proposer model: `--reflection-model MODEL_ID` (default Bedrock `global.anthropic.claude-sonnet-5-5`), and its limits `--reflection-max-tokens N` (default the model's known limit, at most 32000), `--reflection-model-attempts N` (8) and `--reflection-max-retry-delay SECONDS` (240), each only when the user asks and a text knob is tuned (or the factory has a text marker).
 
 The command is step 7's **Start**, with the flags of the **Build** notes of steps 2 to 6 and `--seed 0` after `--rich`.
 
@@ -355,7 +355,7 @@ cd <project> && touch "$F/run.started" && (strands-evals optimize run <experimen
 **Exit codes**, from `$F/run.exit`:
 
 - **0**: the run finished. Go to step 8.
-- **3 with a `strands-evals optimize: continue with ... resume <RUN_DIR>` line in `run.log`**: the search stopped on a proposer error (ex. Reflection's model failed) before picking a winner; the rollouts spent are kept. Show the error, and tell the user they can ask to resume it once the cause is fixed (ex. fresh credentials for the proposer's model; see "Resuming a run"). Don't start a new run.
+- **3 with a `strands-evals optimize: continue with ... resume <RUN_DIR>` line in `run.log`**: the search stopped on a proposer error (ex. Reflection's model failed) before picking a winner; the rollouts spent are kept. Show the error, and tell the user they can ask to resume it once the cause is fixed (ex. fresh credentials for the proposer's model; see "Resuming a run"). When it says a reply was cut off at its output limit, the resume can pass a higher `--reflection-max-tokens`; when the model kept throttling, a higher `--reflection-model-attempts` or `--reflection-max-retry-delay`. Don't start a new run.
 - **3 without that line**: a setup or runtime failure. Show the error line. When it says the baseline's train cases are unmeasured or every baseline trial failed, the agent or a model service failed (ex. `NoCredentialsError`): ask the user to check that the agent answers a case and that the credentials are fresh. When the first error is `tunable_agent.py`'s `didn't build agent from create_harness call`, check `CALL` against the file, and that the file builds `agent` when imported (not only under `if __name__ == "__main__":`); fix `CALL` or ask the user. When it is `framework_agent.py`'s and names `KNOBS` (a call not reached, or one passing another value), fix the entry as step 2's probe bullet says; when it says the file has no module-level `agent`, ask the user to build `agent` at import time (not only under `if __name__ == "__main__":`). Either way, run again in a new run folder.
 - **2**: bad input (a flag, the experiment, a TypeScript `--tune` the agent's call can't take, or an agent the optimizer can't load: a `tunable_agent.py` whose markers fail, ex. a choice without its current value or a skills folder without a skill, the user's tunable factory whose markers fail, ex. a `JsonField` on a number without its `Int` or `Float`, or given a `JsonChoice`, a file whose `agent` no `createHarness` call built, or a TypeScript agent without Node.js 22.18 or `@strands-agents/harness`). Show the error, fix the value in its step or review row (or the marker in `tunable_agent.py`; in the user's factory, propose the marker fix and make it only when the user agrees), and show the review again.
 - **130**, or the process is gone without writing `run.exit` (killed): tell the user the run stopped early, give its folder, and say they can ask to resume it.
@@ -377,7 +377,8 @@ Resume only when the user explicitly asks; never on your own. A run can be resum
 ```bash
 cd <project> && (strands-evals optimize resume "<RUN_DIR>" --rich \
   [--max-rollouts N] [--max-iterations N] [--max-workers N] \
+  [--reflection-max-tokens N] [--reflection-model-attempts N] [--reflection-max-retry-delay SECONDS] \
   > "$F/summary.txt" 2>> "$F/run.log"; echo $? > "$F/run.exit") &
 ```
 
-Those three are the only settings that may change on resume (a larger `--max-rollouts` lets a skipped test check run). Finished trials aren't run again. Follow it as in step 7 and report as in step 8.
+These are the only settings that may change on resume (a larger `--max-rollouts` lets a skipped test check run); the `--reflection-*` ones only on a run without `--search`. Finished trials aren't run again. Follow it as in step 7 and report as in step 8.
