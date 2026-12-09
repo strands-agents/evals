@@ -1,5 +1,6 @@
 import asyncio
 import json
+import warnings
 from collections import Counter
 
 import pytest
@@ -24,7 +25,12 @@ from strands_evals.optimization import (
     rotate_async,
     tunable,
 )
+from strands_evals.optimization.optimizer import _executor_threads, _loop_executor_threads
 from strands_evals.types.evaluation import EvaluationOutput
+
+# The async tests here call rotate_async with max_workers=64 on pytest's loop, whose default executor is smaller;
+# the warning run_async gives for that is tested in test_optimizer.py.
+pytestmark = pytest.mark.filterwarnings("ignore:the event loop's default executor:UserWarning")
 
 SPLIT = Split(train=0.5, validation=0.25, test=0.25)
 HALVES = Split(train=0.25, validation=0.25, test=0.5)
@@ -153,6 +159,27 @@ def test_rotate_runs_from_sync_code(tmp_path):
     folds = HALVES.folds(experiment.cases)
     rotation = rotate([_fold(experiment, fold, tmp_path) for fold in folds])
     assert rotation.test.n_folds == 2 and rotation.test.difference["Temperature"].n_cases == 10
+
+
+def test_rotate_gives_its_loop_the_default_executor_run_gives_its_own(tmp_path):
+    # 64 workers are more threads than asyncio's own default executor ever has (at most 32), so on a loop that
+    # rotate didn't widen, every fold's run_async warns.
+    experiment = _experiment(n=10)
+    optimizers = [_fold(experiment, fold, tmp_path, max_workers=64) for fold in HALVES.folds(experiment.cases)]
+    threads = []
+    run_async = optimizers[0].run_async
+
+    async def run_and_record():
+        threads.append(_loop_executor_threads(asyncio.get_running_loop()))
+        return await run_async()
+
+    optimizers[0].run_async = run_and_record
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rotation = rotate(optimizers)
+    assert rotation.test.n_folds == 2
+    assert threads == [_executor_threads(64)]
+    assert not [w for w in caught if "default executor" in str(w.message)]
 
 
 async def test_the_folds_share_one_max_workers_cap(tmp_path):

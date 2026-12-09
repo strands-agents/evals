@@ -43,10 +43,20 @@ class RotationResult(BaseModel):
 def rotate(optimizers: Sequence[Optimizer]) -> RotationResult:
     """Run every fold's optimizer and pool their test reports; the sync form of `rotate_async`.
 
+    Runs on a new event loop in a worker thread, as `Optimizer.run` does. That loop gets the default executor
+    `Optimizer.run` gives its own, sized for the `max_workers` the folds share, so the folds' trials wait for a
+    thread no more than one run's would.
+
     Raises:
         ValueError: As `rotate_async`.
     """
-    return _run_in_thread(lambda: rotate_async(optimizers))
+
+    async def with_wide_executor() -> RotationResult:
+        _check_folds(optimizers)  # before the executor is sized: every fold has the same `max_workers`
+        optimizers[0]._widen_loop_executor()
+        return await rotate_async(optimizers)
+
+    return _run_in_thread(with_wide_executor)
 
 
 async def rotate_async(optimizers: Sequence[Optimizer]) -> RotationResult:
