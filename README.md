@@ -430,6 +430,28 @@ evaluator = TrajectoryEvaluator(
 )
 ```
 
+### Evaluating Large Traces with Progressive Disclosure
+
+When a session is too large to inline into a judge prompt (large tool results, many turns), inlining the whole trajectory overflows the judge's context window and the case is scored as a failure even when the agent was correct. Judge evaluators can opt in to progressive disclosure: before each call they check the rendered prompt against the judge model's context window, and when it would overflow they hand the judge a compact overview plus discovery tools instead of the full trajectory, so the judge loads only the spans the rubric requires.
+
+```python
+from strands_evals.evaluators import TrajectoryEvaluator
+
+# disclosure="auto": inline the trajectory when it fits, fall back to
+# overview + tools only when it would overflow the judge's context window.
+evaluator = TrajectoryEvaluator(
+    rubric=(
+        "Every factual claim must be supported by tool-result evidence in the trace. "
+        "Verify each claim against the trace before scoring."
+    ),
+    disclosure="auto",
+)
+```
+
+`disclosure` accepts `"never"` (the default: always inline, so a genuine overflow surfaces as a judge error), `"auto"` (disclose only when the prompt would overflow), or `"always"` (always use the overview + tools). On the disclosure path the judge gets a one-line-per-span overview and three tools: `list_spans`, `get_span`, and `search_spans`. Each tool pages or caps its output at a fixed 8,000 characters so no single tool return can overflow the judge's context. For the per-decision judges (`ToolSelectionAccuracyEvaluator`, `ToolParameterAccuracyEvaluator`) each decision's tools expose only the spans that completed before the judged call started, matching the inline history, so the judge never scores a decision with hindsight.
+
+Disclosure requires a `Session` trajectory (`actual_trajectory`): it indexes the session's spans, so a raw message list is inlined as before, and `"always"` logs a warning when it can't build an index. Disclosure replaces only the actual trajectory: a case whose overflow comes from another prompt section, such as a very large `expected_trajectory`, still exceeds the judge window. `OutputEvaluator` scores a final output without a trajectory, so it does not take a `disclosure` argument.
+
 ### Trace-based Helpfulness Evaluation
 
 Evaluate agent helpfulness using OpenTelemetry traces with seven-level scoring:

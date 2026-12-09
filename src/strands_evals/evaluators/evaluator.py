@@ -1,11 +1,14 @@
 import asyncio
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
+from strands.models.bedrock import BedrockModel
 from strands.models.model import Model
-from typing_extensions import Any, ClassVar, Generic, TypeGuard
+from typing_extensions import Any, ClassVar, Generic, Literal, TypeGuard, cast, get_args
 
+from ..detectors.chunking import would_exceed_context
+from ..detectors.constants import DEFAULT_MAX_INPUT_TOKENS
 from ..extractors import TraceExtractor
 from ..types.evaluation import NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.evaluation_report import EvaluationReport
@@ -20,10 +23,17 @@ from ..types.trace import (
     TraceLevelInput,
     UserMessage,
 )
+from ._trace_index import TraceIndex
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_BEDROCK_MODEL_ID = "global.anthropic.claude-sonnet-4-6"
+
+# The `disclosure` knob on judge evaluators. Exported as a type so the public
+# kwarg is statically checkable; `DISCLOSURE_MODES` is derived from it (single
+# source of truth) and used by the runtime validator.
+DisclosureMode = Literal["auto", "always", "never"]
+DISCLOSURE_MODES: tuple[str, ...] = get_args(DisclosureMode)
 
 
 class Evaluator(Generic[InputT, OutputT]):
@@ -41,6 +51,14 @@ class Evaluator(Generic[InputT, OutputT]):
     # from their serialized dicts and passes every other argument through unchanged. Internal for
     # now: a class that sets it must also write those arguments in its own `to_dict`.
     _evaluator_args: ClassVar[tuple[str, ...]] = ()
+
+    # Trace-disclosure mode for judges that inline a Session trajectory. Subclasses
+    # that accept a `disclosure` argument set it per-instance; this class default
+    # keeps `self.disclosure` resolvable for evaluators that don't expose the knob.
+    disclosure: DisclosureMode = "never"
+
+    # `_judge_window_tokens`'s cache: the window of `self.model`, read once per evaluator.
+    _judge_window_cache: int | None = None
 
     def __init__(self, trace_extractor: TraceExtractor | None = None, name: str | None = None):
         """Initialize evaluator with optional custom trace extractor.
@@ -122,6 +140,137 @@ class Evaluator(Generic[InputT, OutputT]):
         implementation returns None and the report stores None.
         """
         return None
+
+    @staticmethod
+    def _validate_disclosure(disclosure: str) -> DisclosureMode:
+        """Validate a `disclosure` argument, returning it (narrowed) when valid."""
+        if disclosure not in DISCLOSURE_MODES:
+            raise ValueError(f"disclosure must be one of {DISCLOSURE_MODES}, got {disclosure!r}")
+        return cast(DisclosureMode, disclosure)
+
+    def _judge_window_tokens(self) -> int:
+        """Resolve the judge model's input context window in tokens.
+
+        Reads `context_window_limit` from the judge model's config; the Strands SDK
+        fills it from its model data (for example 1,000,000 for the default Claude
+        Sonnet judge), so there is no model table to keep up to date here. A string or
+        unset model is resolved the way `Agent(model=...)` resolves it, as a Bedrock
+        model id. Falls back to `DEFAULT_MAX_INPUT_TOKENS` for a model that reports no
+        limit, so the overflow check uses the window of the model actually judging
+        rather than assuming the default everywhere (a larger judge should disclose
+        less often). A wrong fallback only shifts when disclosure engages; under
+        `"auto"` an underestimate simply discloses earlier, and an inline that still
+        overflows surfaces as the judge's own context-length error.
+        """
+        cached = getattr(self, "_judge_window_cache", None)
+        if cached is not None:
+            return cached
+        model = getattr(self, "model", None)
+        if not isinstance(model, Model):
+            model_id = self._get_model_id(model)
+            model = BedrockModel(model_id=model_id) if model_id else None
+        limit = model.get_config().get("context_window_limit") if model is not None else None
+        window = limit if isinstance(limit, int) and limit > 0 else DEFAULT_MAX_INPUT_TOKENS
+        self._judge_window_cache = window
+        return window
+
+    @staticmethod
+    def _session_of(evaluation_case: EvaluationData[InputT, OutputT]) -> Session | None:
+        """The Session trajectory to index for disclosure, or None when there isn't one."""
+        trajectory = evaluation_case.actual_trajectory
+        return trajectory if isinstance(trajectory, Session) else None
+
+    def _render_with_disclosure(
+        self,
+        evaluation_case: EvaluationData[InputT, OutputT],
+        render: Callable[[TraceIndex | None], str],
+    ) -> tuple[str, list[Any]]:
+        """Render a judge prompt, falling back to trace tools when it would overflow.
+
+        `render(None)` builds the prompt with the trajectory inlined (today's
+        behavior); `render(index)` builds it with a paged `<TraceOverview>` in
+        place of the inlined trajectory. Returns `(prompt, tools)`: on the inline
+        path `tools` is empty and the prompt is byte-identical to before, so a case
+        that fits the judge window is unchanged. On the disclosure path the judge
+        gets the overview plus `list_spans` / `get_span` / `search_spans` and reads
+        the trace on demand instead of overflowing on an inlined dump.
+
+        Modes (`self.disclosure`): `"auto"` discloses only on a preflight overflow;
+        `"always"` discloses whenever a Session trajectory is present; `"never"`
+        always inlines, restoring the prior behavior where a real overflow surfaces
+        as the judge model's own context-length error.
+
+        Only `"auto"` needs the size check, so the inline prompt is built once and
+        reused as both the measured prompt and the fitting-case result. Under `"always"` /
+        `"never"` the decision is size-independent, so the (potentially large)
+        inline render is skipped unless it is the one actually returned.
+
+        Disclosure covers only `actual_trajectory`. Other prompt sections, such as an
+        `expected_trajectory`, stay inline, so a case whose overflow comes from one of
+        those still exceeds the judge window; the trace tools read the actual
+        trajectory only.
+        """
+        if self.disclosure == "auto":
+            inline_prompt = render(None)
+            index = self._resolve_disclosure_index(evaluation_case, inline_prompt)
+            if index is None:
+                return inline_prompt, []
+            return render(index), list(index.tools)
+        # "always" / "never": the size check is irrelevant, so don't serialize it.
+        index = self._resolve_disclosure_index(evaluation_case, "")
+        if index is None:
+            return render(None), []
+        return render(index), list(index.tools)
+
+    def _resolve_disclosure_index(
+        self, evaluation_case: EvaluationData[InputT, OutputT], inline_prompt: str
+    ) -> TraceIndex | None:
+        """Decide whether to disclose, returning a `TraceIndex` to use or None to inline.
+
+        `inline_prompt` is the prompt (or its trajectory-bearing part) that would be
+        inlined; under `"auto"` it is preflighted against the judge model's window.
+        Judges whose prompt is assembled in pieces (e.g. one row per decision) call
+        this once per case and reuse the returned index across every piece.
+
+        The size check covers only the rendered user prompt, not the judge's system
+        prompt or (on the disclosure path) the tool schemas, so it slightly
+        under-counts the true request size. `PREFLIGHT_SAFETY_MARGIN` (< 1.0)
+        absorbs that; a residual underestimate near the boundary just inlines and
+        lets the judge raise its own context-length error rather than mis-scoring.
+        """
+        if self.disclosure == "never":
+            return None
+        session = self._session_of(evaluation_case)
+        if session is None:
+            # `"always"` asks for disclosure unconditionally, but a trace index can only be
+            # built from a Session. A non-Session trajectory (e.g. a raw message list) is
+            # silently inlined instead, so warn: otherwise an explicit `"always"` looks like
+            # it did nothing. `"auto"` inlining a list is just the pre-disclosure behavior.
+            if self.disclosure == "always" and evaluation_case.actual_trajectory is not None:
+                logger.warning(
+                    "disclosure='always' but actual_trajectory is %s, not a Session; "
+                    "cannot build a trace index, inlining instead (disclosure needs a Session).",
+                    type(evaluation_case.actual_trajectory).__name__,
+                )
+            return None
+        if self.disclosure == "auto" and not would_exceed_context(inline_prompt, self._judge_window_tokens()):
+            return None
+        return TraceIndex(session)
+
+    def _disclosed_trace_section(self, trace_index: TraceIndex) -> str:
+        """The trace-overview block that substitutes for an inlined trajectory.
+
+        Wraps `TraceIndex.for_judge()`'s paged overview with an instruction telling
+        the judge to read spans through the tools and verify claims before scoring.
+        """
+        overview_section, _ = trace_index.for_judge()
+        # Mode-neutral wording: under "always" (or a scoped per-decision index) the
+        # trajectory may be small, so "too large to inline" would be a false premise.
+        return (
+            "The trajectory is not inlined. Read it through the trace tools "
+            "(list_spans, get_span, search_spans) and verify every claim against the spans "
+            f"before scoring.\n{overview_section}"
+        )
 
     @staticmethod
     def _default_aggregator(outputs: list[EvaluationOutput]) -> tuple[float, bool, str]:
@@ -253,8 +402,15 @@ class Evaluator(Generic[InputT, OutputT]):
                 tool_lines.append(f"- {tool.name}: {desc}")
         return "\n".join(tool_lines)
 
-    def _format_session_history(self, contexts: list[Context]) -> str:
-        """Format session history with tool executions for prompt display."""
+    def _format_session_history(self, contexts: list[Context], trace_index: TraceIndex | None = None) -> str:
+        """Format session history with tool executions for prompt display.
+
+        When `trace_index` is provided the history is too large to inline, so the
+        paged trace-overview block is returned in its place and the judge reads the
+        spans through the trace tools instead.
+        """
+        if trace_index is not None:
+            return self._disclosed_trace_section(trace_index)
         lines = []
         for ctx in contexts:
             lines.append(f"User: {ctx.user_prompt.text}")
@@ -265,8 +421,49 @@ class Evaluator(Generic[InputT, OutputT]):
             lines.append(f"Assistant: {ctx.agent_response.text}")
         return "\n".join(lines)
 
-    def _format_tool_level_prompt(self, tool_input: ToolLevelInput) -> str:
-        """Format evaluation prompt from tool-level input."""
+    def _tool_level_prompts(
+        self, evaluation_case: EvaluationData[InputT, OutputT], tool_inputs: list[ToolLevelInput]
+    ) -> list[tuple[str, list[Any]]]:
+        """Render every tool-level prompt for a case, deciding disclosure once for all of them.
+
+        Returns one `(prompt, tools)` row per tool input, in order; `tools` is empty
+        unless disclosure engaged. Each prompt is rendered once and reused for both
+        the `"auto"` size check and the judge call.
+
+        The overflow decision is made once per case, not per row. The decision is
+        all-or-nothing for the case, so `"auto"` sizes it off the *largest* row:
+        session history accumulates across rows, so the first row is the smallest.
+
+        The index, however, is built per row, scoped to the judged call: inline, each
+        row's history contains only what preceded its tool call, so the disclosed
+        index mirrors that (`TraceIndex(judged_span=...)`). A single whole-session
+        index would let the judge of an early call read later spans and the final
+        outcome, scoring the decision with hindsight the inline judge never had.
+        """
+        # Without a Session there is nothing to index, so skip the decision entirely and
+        # render inline. `"always"` still goes through the resolver so it can warn.
+        if self.disclosure == "never" or (self._session_of(evaluation_case) is None and self.disclosure != "always"):
+            return [(self._format_tool_level_prompt(ti), []) for ti in tool_inputs]
+        inline = [self._format_tool_level_prompt(ti) for ti in tool_inputs] if self.disclosure == "auto" else None
+        index = self._resolve_disclosure_index(evaluation_case, max(inline, key=len) if inline else "")
+        if index is None:
+            prompts = inline if inline is not None else [self._format_tool_level_prompt(ti) for ti in tool_inputs]
+            return [(prompt, []) for prompt in prompts]
+        rows: list[tuple[str, list[Any]]] = []
+        for tool_input in tool_inputs:
+            # scoped() shares the case index's flattened spans and overview lines, so
+            # the per-span work is done once per case, not once per judged call.
+            row_index = index.scoped(tool_input.tool_execution_details)
+            rows.append((self._format_tool_level_prompt(tool_input, row_index), list(row_index.tools)))
+        return rows
+
+    def _format_tool_level_prompt(self, tool_input: ToolLevelInput, trace_index: TraceIndex | None = None) -> str:
+        """Format evaluation prompt from tool-level input.
+
+        When `trace_index` is provided the conversation history would overflow the
+        judge, so the paged trace-overview block replaces the inlined history; the
+        available-tools list and the target tool call are always kept inline.
+        """
         parts = []
 
         # Format available tools
@@ -284,7 +481,9 @@ class Evaluator(Generic[InputT, OutputT]):
             )
 
         # Format previous conversation history
-        if tool_input.session_history:
+        if trace_index is not None:
+            parts.append(f"## Previous conversation history\n{self._disclosed_trace_section(trace_index)}")
+        elif tool_input.session_history:
             history_lines = []
             for msg in tool_input.session_history:
                 if isinstance(msg, list):
@@ -305,11 +504,18 @@ class Evaluator(Generic[InputT, OutputT]):
 
         return "\n\n".join(parts)
 
-    def _format_trace_level_prompt(self, parsed_input: TraceLevelInput) -> str:
-        """Format evaluation prompt from parsed turn data."""
+    def _format_trace_level_prompt(self, parsed_input: TraceLevelInput, trace_index: TraceIndex | None = None) -> str:
+        """Format evaluation prompt from parsed turn data.
+
+        When `trace_index` is provided the conversation history would overflow the
+        judge, so the paged trace-overview block replaces the inlined history; the
+        assistant's response being judged is always kept inline.
+        """
         parts = []
 
-        if parsed_input.session_history:
+        if trace_index is not None:
+            parts.append(f"# Conversation History:\n{self._disclosed_trace_section(trace_index)}")
+        elif parsed_input.session_history:
             history_lines = []
             for msg in parsed_input.session_history:
                 if isinstance(msg, list):

@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -152,7 +153,11 @@ def _run(args: argparse.Namespace) -> int:
         objective=args.objective_specs or [],
         pareto=args.pareto,
         constraints=args.constraint_specs or [],
+        derived=args.derived or [],
         reflection_model=args.reflection_model,
+        reflection_max_tokens=args.reflection_max_tokens,
+        reflection_model_attempts=args.reflection_model_attempts,
+        reflection_max_retry_delay=args.reflection_max_retry_delay,
         search=args.search,
         selection=args.selection,
         score_model=args.score_model,
@@ -203,7 +208,7 @@ def _check_agent_flags(args: argparse.Namespace) -> str | None:
     """Flags that need another flag, or exclude one: exactly one agent route (`--agent`, `--build-task`, `--config`,
     on the command line or in a run file); `--tune` goes with `--config`; `--build-task` with `--space`; `--rollout`
     with `--agent` or `--config`; `--environment` with `--agent`; `--final-pick` replaces `--n-finalists`,
-    `--search` replaces `--reflection-model`."""
+    `--search` replaces the `--reflection-*` flags."""
     routes = [
         flag
         for flag, value in (("--agent", args.agent), ("--build-task", args.build_task), ("--config", args.config))
@@ -230,9 +235,9 @@ def _check_agent_flags(args: argparse.Namespace) -> str | None:
         return "--environment needs --agent: it passes resources to the factory's parameters"
     if args.final_pick is not None and args.n_finalists is not None:
         return "--final-pick and --n-finalists: set n_finalists in the FinalPick"
-    if args.search is not None and args.reflection_model is not None:
-        return "--search and --reflection-model: set the model in the search's Reflection(model=...)"
-    return None
+    from .._optimize import search_conflict
+
+    return search_conflict(args)
 
 
 def _resume(args: argparse.Namespace) -> int:
@@ -259,18 +264,27 @@ def _resume(args: argparse.Namespace) -> int:
         emit_error(str(error), debug=debug, exc=error)
         return EXIT_BAD_INPUT
     _optimize.check_harness_version(inputs)
+    # Not in Reflection's config(), so they may change on resume.
+    limits = _given(args, "reflection_max_tokens", "reflection_model_attempts", "reflection_max_retry_delay")
+    inputs = replace(inputs, **limits)
     with _optimize.working_directory(saved["workdir"]):
         try:
             budget = None
             if args.max_rollouts is not None or args.max_iterations is not None:
                 given = _given(args, "max_rollouts", "max_iterations")
                 budget = Budget(**{**saved["budget"], **given})
+            block_order = [block["name"] for block in saved["search"]["blocks"]]
             optimizer = Optimizer.resume(
-                run_dir, **_optimize.agent_arguments(inputs), budget=budget, max_workers=args.max_workers
+                run_dir,
+                **_optimize.agent_arguments(inputs, block_order=block_order),
+                budget=budget,
+                max_workers=args.max_workers,
             )
         except (TypeError, ValueError) as error:
             emit_error(str(error), debug=debug, exc=error)
             return EXIT_BAD_INPUT
+        if limits:  # a later resume keeps them
+            _optimize.save_inputs(run_dir, inputs)
         try:
             result = asyncio.run(_optimize.drive(optimizer, lambda _: None))
         except KeyboardInterrupt:
@@ -449,6 +463,16 @@ def _add_run(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentPa
             "met only when clearly beaten); MODULE:ATTR names a constraint or a list of them"
         ),
     )
+    goal.add_argument(
+        "--derived",
+        metavar="MODULE:ATTR",
+        action="append",
+        default=None,
+        help=(
+            "repeatable: a Derived metric, or a list of them, computed per run from the evaluator scores and usage; "
+            "--objective and --constraint name it by its name, e.g. 'minimize:cost:scale=0.01', 'cost<=0.05'"
+        ),
+    )
 
     objects = parser.add_argument_group("objects from your code (MODULE:ATTR; default: the Optimizer's)")
     objects.add_argument("--search", metavar="MODULE:ATTR", default=None, help="a Search: blocks, proposers, schedule")
@@ -525,9 +549,26 @@ def _add_run(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentPa
     settings.add_argument(
         "--reflection-model", metavar="MODEL_ID", default=None, help="the model rewriting text values"
     )
+    _add_reflection_limits(settings, resume=False)
     settings.add_argument("--base-dir", metavar="DIR", default=None, help="parent of run folders")
     settings.add_argument("--name", default=None, help="prefix of the run folder's name")
     parser.set_defaults(func=_before_start(_run), run_parser=parser)
+
+
+def _add_reflection_limits(parser: Any, *, resume: bool) -> None:
+    """`Reflection`'s `max_tokens`, `model_attempts` and `max_retry_delay`, on `run` and `resume`."""
+    for flag, metavar, text, default in (
+        (
+            "--reflection-max-tokens",
+            "N",
+            "output tokens per reply of the text rewriter's model",
+            "its known limit, at most 32000",
+        ),
+        ("--reflection-model-attempts", "N", "tries per model call of the text rewriter on a transient error", "8"),
+        ("--reflection-max-retry-delay", "SECONDS", "the longest wait between those tries", "240"),
+    ):
+        shown = "the run's" if resume else default
+        parser.add_argument(flag, type=int, default=None, metavar=metavar, help=f"{text} (default: {shown})")
 
 
 def add_subparser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -567,5 +608,6 @@ def add_subparser(subparsers: argparse._SubParsersAction, parent: argparse.Argum
     resume.add_argument(
         "--max-workers", type=int, default=None, metavar="N", help="parallel trials (default: the run's)"
     )
+    _add_reflection_limits(resume, resume=True)
     resume.set_defaults(func=_before_start(_resume))
     return parser
