@@ -6,7 +6,7 @@ from typing_extensions import Any
 
 from ..tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
-from ._judge_tools import JudgeToolGuard
+from ._judge_tools import JudgeToolGuard, serializable_tools
 from ._trace_index import TraceIndex
 from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.case_prompt_template import compose_test_prompt
@@ -45,14 +45,46 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
         self.trajectory_description = trajectory_description
         self.model = model
         self.include_inputs = include_inputs
-        self._tools: list[str | dict[str, str] | Any] = [
-            exact_match_scorer,
-            in_order_match_scorer,
-            any_order_match_scorer,
-            *(tools or []),
-        ]
+        self._user_tools = tools
         self.system_prompt = system_prompt
         self.disclosure = self._validate_disclosure(disclosure)
+
+    @property
+    def _tools(self) -> list[str | dict[str, str] | Any]:
+        """The judge's tools: the built-in scorers, then `tools`, read at each call so an in-place change counts."""
+        return [exact_match_scorer, in_order_match_scorer, any_order_match_scorer, *(self._user_tools or [])]
+
+    @property
+    def tools(self) -> list[Any] | None:
+        """User-supplied additional tools for the evaluator agent.
+
+        Excludes the built-in exact/in-order/any-order match scorers in `_tools`: those
+        are always active and are not part of what the caller passed in, so `to_dict()`
+        below only serializes tools from this property. Only tools that can be written as
+        valid JSON in a utf-8 file survive `to_dict()`; the rest are skipped with a warning
+        and must be re-attached after `from_dict()`.
+        """
+        return self._user_tools
+
+    @tools.setter
+    def tools(self, value: list[Any] | None) -> None:
+        self._user_tools = value
+
+    def to_dict(self) -> dict:
+        """
+        Convert the evaluator into a dictionary.
+
+        Returns:
+            dict: A dictionary containing the evaluator's information. Includes only
+            user-supplied tools that can be written as valid JSON in a utf-8 file. Tools
+            that cannot (decorated functions, NaN or Infinity floats, strings with
+            unpaired surrogates) are skipped with a warning and must be re-attached after
+            `from_dict()`.
+        """
+        _dict = super().to_dict()
+        if kept := serializable_tools(self._user_tools):
+            _dict["tools"] = kept
+        return _dict
 
     def update_trajectory_description(self, new_description: dict) -> None:
         """
