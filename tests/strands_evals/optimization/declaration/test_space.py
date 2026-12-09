@@ -268,6 +268,22 @@ def test_a_value_just_past_a_bound_is_outside_until_complete_stores_the_bound():
     space.validate(completed)
 
 
+@pytest.mark.parametrize(
+    ("low", "high", "step", "points"),
+    [
+        (0.1, 0.7, 0.2, [0.1, 0.3, 0.5, 0.7]),  # 0.1 + 3 * 0.2 is 0.7000000000000001, past the bound
+        (0.05, 0.95, 0.15, [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95]),  # 0.05 + 3 * 0.15 is 0.49999999999999994
+        (-1.0, 1.0, 0.4, [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]),  # -1.0 + 2 * 0.4 is -0.19999999999999996
+    ],
+)
+def test_every_float_sum_on_a_stepped_grid_completes_to_its_decimal_point_within_the_bounds(low, high, step, points):
+    space = Space({"x": Float(low, high, default=low, step=step)})
+    completed = [space.complete({"x": low + k * step})["x"] for k in range(len(points))]
+    assert [repr(value) for value in completed] == [repr(point) for point in points]
+    for value in completed:
+        space.validate({"x": value})
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), "0.3", 1])
 def test_complete_leaves_a_non_number_at_a_stepped_key_for_validate(value):
     space = Space({"temperature": Float(0.0, 1.0, default=0.3, step=0.1)})

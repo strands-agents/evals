@@ -284,6 +284,23 @@ def test_a_json_number_is_searched_with_its_int_or_float(settings):
     assert turns.source.pointer == "/max_turns"
 
 
+def test_a_json_number_keeps_its_markers_step_and_must_lie_on_its_grid(settings):
+    space = Space(
+        {
+            "max_turns": JsonField(settings, "/max_turns", Int(2, 20, step=2)),
+            "temperature": JsonField(settings, "/temperature", Float(0.0, 1.0, step=0.1)),
+        }
+    )
+    assert (space.param("max_turns").default, space.param("max_turns").step) == (2, 2)
+    assert (space.param("temperature").default, space.param("temperature").step) == (0.7, 0.1)
+    assert space.complete({"temperature": 7 * 0.1})["temperature"] == 0.7  # 0.7000000000000001, as the file's value
+    with pytest.raises(ValueError, match="max_turns: 3 is not min_value=2 plus a multiple of step=2"):
+        space.validate({"max_turns": 3, "temperature": 0.7})
+    # The file's value is the baseline, so it is checked against the grid like a default.
+    with pytest.raises(TypeError, match="the file's value 0.7 doesn't fit its marker: Float default 0.7 is not"):
+        JsonField(settings, "/temperature", Float(0.0, 1.0, step=0.25))
+
+
 def test_a_float_takes_an_integer_in_the_file_as_a_float(settings):
     space = Space({"top_p": JsonField(settings, "/top_p", Float(0.0, 1.0))})
     assert (space.param("top_p").default, type(space.param("top_p").default)) == (1.0, float)

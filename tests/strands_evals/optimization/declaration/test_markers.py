@@ -127,6 +127,21 @@ def test_a_bad_step_fails_at_declaration(make, match):
         make()
 
 
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: Int(0, 10, step=-2),
+        lambda: Float(0.0, 1.0, step=0.0),
+        lambda: Float(0.0, 1.0, step=float("inf")),
+        lambda: Float(0.0, 1.0, step=True),
+        lambda: Float(0.0, 1.0, step="0.1"),  # type: ignore[arg-type]
+    ],
+)
+def test_a_step_that_is_negative_zero_or_not_a_finite_number_fails_at_declaration(make):
+    with pytest.raises(TypeError, match="step must be positive"):
+        make()
+
+
 def test_filling_a_default_keeps_the_step_and_checks_the_grid():
     assert Int(0, 100, step=10)._with_default(40).step == 10
     assert Float(0.0, 1.0, step=0.1)._with_default(0.7).step == 0.1
