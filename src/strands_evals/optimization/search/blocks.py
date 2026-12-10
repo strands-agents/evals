@@ -216,19 +216,17 @@ class Nested(Schedule):
     the opener's values) whose parents are the round's own eligible candidates.
     A round holds `1 + inner_iterations * ctx.proposals_per_iteration` candidates: its opener uses 1, an
     inner `Nested`'s opener 1 when it proposed something other than a repeat (a repeat of a measured
-    candidate costs only its own round), and
-    a step that saved a candidate the `n_candidates` it was given (`IterationRecord.n_candidates`). A step's
-    `n_candidates` is cut to the room left in every round around it, so the last one can be narrower, and
-    the round ends when the room is used up; an inner step that saved nothing uses none, while an opener
-    that saved nothing (every draw invalid) still uses its 1. An opener repeating a
-    measured candidate opens the round on it at no cost. At the round's end the outer proposer observes the
-    round's best candidate (`Observation.source_id` when it isn't the opener; the round's candidates in
-    `round_candidate_ids` either way); an opener that isn't eligible is observed as None with outcome
-    `ineligible`, and the round's inner steps are skipped, as they are when the opener saved nothing (every
-    draw invalid). A round also ends when the inner schedule returns None. Rounds stop after
-    `ctx.redraws + 1` in a row measure nothing new (an opener that saved nothing counts as one); then
-    `next()` returns None. When `outer` is not among `ctx.blocks` (an enclosing round narrowed it out), the
-    inner schedule runs alone. Nested inner schedules add one entry to `Step.round` per level.
+    candidate costs only its own round), and a step that saved a candidate the `n_candidates` it was given
+    (`IterationRecord.n_candidates`). A step's `n_candidates` is cut to the room left in every round around it, so the
+    last one can be narrower, and the round ends when the room is used up; an inner step that saved nothing uses none,
+    while an opener that saved nothing (every draw invalid) still uses its 1. An opener repeating a measured candidate
+    opens the round on it at no cost. At the round's end the outer proposer observes the round's best candidate
+    (`Observation.source_id` when it isn't the opener; the round's candidates in `round_candidate_ids` either way); an
+    opener that isn't eligible is observed as None with outcome `ineligible`, and the round's inner steps are skipped,
+    as they are when the opener saved nothing (every draw invalid). A round also ends when the inner schedule returns
+    None. Rounds stop after `ctx.redraws + 1` in a row measure nothing new (an opener that saved nothing counts as one);
+    then `next()` returns None. When `outer` is not among `ctx.blocks` (an enclosing round narrowed it out), the inner
+    schedule runs alone. Nested inner schedules add one entry to `Step.round` per level.
 
     Attributes:
         outer: The outer block's name (for a `Block` given unnamed, the schedule `Search.resolve` returns
@@ -404,9 +402,8 @@ class Search:
             has nothing to nest (no structural block, or one structural block and nothing else): then it is
             `Joint()`.
         redraws: Caps re-asks per block per iteration after a duplicate (of an eligible candidate, or an
-            ineligible one a re-score can't change), an
-            invalid patch, a patch touching keys outside its block, or no patches at all. A round's opener
-            is never re-asked on a duplicate: the round opens on that candidate.
+            ineligible one a re-score can't change), an invalid patch, a patch touching keys outside its block, or no
+            patches at all. A round's opener is never re-asked on a duplicate: the round opens on that candidate.
     """
 
     blocks: tuple[Block, ...]
@@ -483,11 +480,14 @@ class Search:
 
         A variable that is a declared name expands to every key under it that the block's proposer can
         propose; the others are left to other blocks or their kind's default block, so
-        `Block(Thompson(), "manager")` takes the choice and leaves `manager.window.window_size` to "numbers".
-        Otherwise it must be a flat key. A key named directly (the declared name of a plain marker, or a
-        flat key) goes to that block even when another block's declared name reaches it, so
-        `Block(TPE(), "manager")` next to `Block(TPE(), "manager.window.window_size")` gives the first
-        block the rest of `manager`.
+        `Block(Thompson(), "manager")` takes the choice and leaves `manager.window.window_size` to "numbers",
+        and a block whose proposer proposes numbers but not choices takes `manager.window.window_size` and
+        leaves the choice to "structure". A variable that isn't a declared name must be a flat key. A
+        variable names a key directly when it is that key and reaches no other: a key under a declared name,
+        such as `manager.window.window_size`, or a declared name whose only key is itself, such as
+        `temperature`. A key named directly goes to that block even when another block's declared name
+        reaches it, so `Block(TPE(), "manager")` next to `Block(TPE(), "manager.window.window_size")` gives
+        the first block the rest of `manager`.
         Keys in no block go to their kind's default block, key by key: text keys ->
         `Reflection()` ("text"); a `choice()`'s selector key -> `TPE(n_startup_trials=2)` ("structure");
         `int`, `float`, and `one_of` keys, those under a choice's alternatives included -> `TPE()`
@@ -517,11 +517,11 @@ class Search:
                 same way (both directly, or both through a declared name); a block left with no key (or
                 whose declared names reach only keys its proposer can't propose); a key named directly whose
                 kind the block's proposer can't propose (not in `proposer.kinds`, e.g. a text key given to
-                `TPE`), naming the key and the block; or a `Nested` (given, or in `within`) whose
-                outer block is an unnamed `Block` not in this search, is outside its scope, or has keys that
-                exist only under a choice in one of its inner blocks; or, for the default schedule,
-                structural blocks whose choices depend on each other in a cycle; or a
-                `DynamicSkillLibrary` key in no block.
+                `TPE`, or `effort` in `Block(Reflection(), "prompt", "effort")`), naming the key and the
+                block; or a `Nested` (given, or in `within`) whose outer block is an unnamed `Block` not in
+                this search, is outside its scope, or has keys that exist only under a choice in one of its
+                inner blocks; or, for the default schedule, structural blocks whose choices depend on each
+                other in a cycle; or a `DynamicSkillLibrary` key in no block.
         """
         params = space.params()
         order = {info.key: i for i, info in enumerate(params)}
@@ -539,8 +539,9 @@ class Search:
                         f"{label[i]!r} names {variable!r}, which is neither a declared name nor a key; "
                         f"declared names: {sorted(by_name)}"
                     )
+                # A name that reaches several keys names none of them directly, a choice's own key included.
+                direct = expanded == [variable]
                 for key in expanded:
-                    direct = key == variable
                     if not direct and space.param(key).kind not in block.proposer.kinds:
                         skipped.setdefault(i, []).append(key)  # left to another block or its kind's default
                         continue
@@ -580,6 +581,13 @@ class Search:
             if name is None:
                 kinds = {space.param(key).kind for key in ordered}
                 name = unique(next((g for g, ks in _GROUPS.items() if kinds <= ks), "block"))
+            if i in skipped:
+                logger.info(
+                    "block=<%s>, proposer=<%s>, keys=<%s> | left to another block or their kind's default block",
+                    name,
+                    type(block.proposer).__name__,
+                    skipped[i],
+                )
             names[id(block)] = name
             resolved.append((Block(block.proposer, *block.variables, name=name), ordered))
         owner = {key for _, keys in resolved for key in keys}

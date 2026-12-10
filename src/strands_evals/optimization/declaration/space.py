@@ -84,9 +84,8 @@ class ParamInfo:
     `active_when=("cm", "recent")`. When a proposal switches `cm` to `summary`, `Space.complete`
     drops `cm.recent.preserve_recent` (if it were kept, it would change the candidate id without
     changing the agent) and fills the keys `summary` brings in. Validation, TPE, the score model's
-    design, and `Nested` read it too. Conditions are one level deep, since
-    `component()` takes no nested markers. Text keys can't sit under a `choice()`, so theirs is
-    always None.
+    design, and `Nested` read it too. Conditions are one level deep, since `component()` takes no nested markers. Text
+    keys can't sit under a `choice()`, so theirs is always None.
 
     `min_value` / `max_value` are the inclusive bounds of an `Int` / `Float`. `size_cap` depends on
     the kind: for `"text"` it caps the whole value's length in characters; for `"skills"` it
