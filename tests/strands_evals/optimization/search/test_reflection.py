@@ -675,7 +675,8 @@ def test_submit_restores_the_parents_whitespace_only_when_it_fits(folders):
 
 def test_tool_specs_match_golden(folders, tmp_path):
     """The two tools' specs as the rewriter reads them (name, description, input schema) are exactly
-    `golden/reflection/tool_specs.json`; on a mismatch, the rendered specs are written to `tmp_path` to copy over it."""
+    `golden/reflection/tool_specs.json`; on a mismatch, the rendered specs are written to `tmp_path` to copy over it.
+    Strands' `@tool` renders them, so a strands upgrade can change them too."""
     tools = [_confined_shell(folders.work, folders.roots, []), _submit_tool(folders.work, {}, ["prompt"], {}, [])]
     rendered = json.dumps([t.tool_spec for t in tools], indent=2, ensure_ascii=False) + "\n"
     golden_file = Path(__file__).parent / "golden" / "reflection" / "tool_specs.json"
