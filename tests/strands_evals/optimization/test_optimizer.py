@@ -605,9 +605,11 @@ def test_setup_warns_when_a_step_far_outnumbers_max_workers_and_suggests_a_bound
     with pytest.warns(UserWarning, match=r"4 candidates x 46 train cases x 1 runs = 184 trials") as caught:
         optimizer._setup()
     [message] = [str(w.message) for w in caught if "184 trials" in str(w.message)]
-    assert "max_workers is 4, so they run 4 at a time" in message
-    assert "as far as your model provider's rate limits allow" in message
-    assert message.endswith("for example to 32")  # not the step's 184
+    assert message == (
+        "a full step scores 4 candidates x 46 train cases x 1 runs = 184 trials, but max_workers is 4, "
+        "so they run 4 at a time and steps take longer; raise max_workers as far as your model "
+        "provider's rate limits allow, for example to 32"  # not the step's 184
+    )
 
 
 def test_setup_suggests_no_more_workers_than_a_step_has_trials(tmp_path):
