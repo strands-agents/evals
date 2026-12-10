@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import inspect
+import json
 import math
 from collections.abc import Callable, Sequence
 from typing import Any, TypeVar, cast
@@ -144,6 +146,39 @@ class OneOf(_ValueMarker):
         return OneOf(*self.options, default=default)
 
 
+class JsonChoice(OneOf):
+    """A choice among JSON values (lists and objects included), carried as canonical JSON text.
+
+    Each option is stored as its canonical JSON (sorted keys, no spaces), so a candidate's value is
+    plain text and searches, records, and the score model treat the key as any other choice.
+    `Space.resolve` decodes the chosen text back to its JSON value for the factory. `--tune
+    PATH=JSON_LIST` declares one when a list or object is among the options, e.g.
+    `--tune 'builtinTools=[[],["read"]]'` for the tool sets an agent may run with.
+    """
+
+    def __init__(self, *options: Any, default: Any = _UNSET):
+        """Declare a choice among JSON values.
+
+        Args:
+            *options: The JSON values to choose from; scalars, lists, and objects may be mixed.
+            default: The baseline value; omit to use the wrapped parameter's default, or the first option.
+
+        Raises:
+            TypeError: No options, an option that isn't a JSON value (NaN and infinity included),
+                options whose canonical JSON repeats, or a default that isn't one of the options.
+        """
+        canonical = tuple(_canonical_json("JsonChoice options", option) for option in options)
+        super().__init__(
+            *canonical, default=_UNSET if default is _UNSET else _canonical_json("JsonChoice default", default)
+        )
+
+    def _with_default(self, default: Any) -> JsonChoice:
+        # The stored options are already canonical text; only the new default still needs encoding.
+        marker = JsonChoice.__new__(JsonChoice)
+        OneOf.__init__(marker, *self.options, default=_canonical_json("JsonChoice default", default))
+        return marker
+
+
 class TextValue(_ValueMarker):
     """A text knob; `size_cap` rejects prompt bloat. Without `default=`, the parameter's (see `_ValueMarker`)."""
 
@@ -180,7 +215,7 @@ class Component(_Marker):
 
     Attributes:
         factory: The class or callable to construct.
-        fixed: Constructor kwargs passed through as is.
+        fixed: Constructor kwargs that aren't tunable; every build gets its own deep copy of them.
         tunable: Constructor kwargs declared as `Int` / `Float` / `OneOf`, each with a default.
         label: The alternative's label inside a `choice()`; the class name by default.
     """
@@ -198,8 +233,12 @@ class Component(_Marker):
         self.label: str = label if label is not None else getattr(factory, "__name__", type(factory).__name__)
 
     def build(self, values: dict[str, Any]) -> Any:
-        """A fresh instance through the real constructor, with `values` for the tunable kwargs."""
-        return self.factory(**self.fixed, **values)
+        """A fresh instance through the real constructor, with `values` for the tunable kwargs.
+
+        The fixed kwargs are deep-copied together on every call (see `component()`), so two kwargs
+        that name one object still name one (new) object in the build.
+        """
+        return self.factory(**copy.deepcopy(self.fixed), **values)
 
     def _labeled(self, label: str) -> Component:
         """A copy carrying `label`; a copy, because one component may sit in several choices."""
@@ -212,8 +251,8 @@ class Choice(_Marker):
     Create it with `choice()`, which checks the labels; constructing it directly skips that.
 
     Attributes:
-        alternatives: Label -> a `Component` or a fixed value, baseline first; each component's
-            `label` is its key.
+        alternatives: Label -> a `Component` or a fixed value (deep-copied for every build),
+            baseline first; each component's `label` is its key.
     """
 
     def __init__(self, alternatives: dict[str, Component | Any]):
@@ -221,22 +260,30 @@ class Choice(_Marker):
 
 
 def component(factory: Callable[..., Any], /, **kwargs: Any) -> Component:
-    """Declare one constructible alternative; `Int`/`Float`/`OneOf` kwargs are tunable, others pass through.
+    """Declare one constructible alternative; `Int`/`Float`/`OneOf` kwargs are tunable, others are fixed.
 
     `factory` is positional-only, so a constructor kwarg named `factory` can still be passed. An
     `Int` / `Float` / `OneOf` kwarg without `default=` takes the constructor parameter's default
-    (a `OneOf` without one, its first option), e.g.
-    `component(SlidingWindowConversationManager, window_size=Int(4, 40), pin_first=OneOf(None, 1))`
-    (the constructor's defaults, 40 and None, are the baseline). A constructor default of None
-    doesn't count for an `Int` / `Float`: pass `default=`.
+    (a `OneOf` without one, its first option), e.g. `component(ContextManager, archive=OneOf(None, False))`
+    (the constructor's default, None, is the baseline). A constructor default of None doesn't count for
+    an `Int` / `Float`: pass `default=`.
 
     The constructor is probed once, here, with its defaults, so its side effects (a client it
     creates) run at declaration and the probed instance is discarded. A positional label comes from
     the factory's `__name__`, so a lambda or a `functools.partial` must be labeled by keyword in
     `choice()`.
 
-    Other kwargs pass through as is, so every build gets the same objects: build stateful ones (an
-    `Agent`, a client) inside the factory, or they are shared across trials.
+    Other kwargs are fixed and copied fresh on every build (`fn()` included): each build gets one
+    deep copy of them all, so builds don't share them, and two kwargs naming one object still name
+    one object. What they refer to is copied too, e.g. the object behind a bound method, and an
+    `object()` sentinel becomes a new object that `is` no longer matches. Functions, classes, and
+    enum members, which `deepcopy` returns as they are, stay shared. A fixed kwarg that can't be
+    deep-copied (such as an `Agent` or a model, which hold locks) raises here: construct it in the
+    factory instead, e.g. `component(make_summarizing, context_utilization=Float(0.5, 0.95))` with a
+    function `make_summarizing(context_utilization=0.85)` that builds a `ContextManager` summarizing
+    with its own model.
+    The factory is never copied, so an object it refers to is shared: that is how to share one on
+    purpose (a thread-safe client), or to avoid copying a large one for every build.
 
     Args:
         factory: The class or callable to construct.
@@ -246,8 +293,8 @@ def component(factory: Callable[..., Any], /, **kwargs: Any) -> Component:
         TypeError: A kwarg the constructor doesn't take (when its signature can be read), the
             constructor rejects its own defaults (the exception is chained), an `Int` / `Float` kwarg
             has no default anywhere (a constructor default of None counts as none), a default that
-            doesn't fit its marker, or another marker (`TextValue`, a nested component or choice) is
-            passed as a kwarg.
+            doesn't fit its marker, another marker (`TextValue`, a nested component or choice) is
+            passed as a kwarg, or a fixed kwarg can't be deep-copied (the exception is chained).
     """
     if not callable(factory):
         raise TypeError(f"component() needs a class or callable, got {factory!r}")
@@ -264,6 +311,12 @@ def component(factory: Callable[..., Any], /, **kwargs: Any) -> Component:
         if unknown:
             raise TypeError(f"component({name}): no keyword arguments named {unknown}")
     for key, value in kwargs.items():
+        if isinstance(value, JsonChoice):
+            # `Component.build` passes values straight to the constructor, which would get the canonical
+            # text rather than the decoded JSON value; only `Space.resolve` decodes, for a top-level name.
+            raise TypeError(
+                f"component({name}): {key}= is a JsonChoice; declare it as its own marker, not in a component"
+            )
         if isinstance(value, (Int, Float, OneOf)):
             result.tunable[key] = _with_constructor_default(name, key, value, parameters)
         elif isinstance(value, _Marker):
@@ -272,6 +325,12 @@ def component(factory: Callable[..., Any], /, **kwargs: Any) -> Component:
                 "only Int, Float, and OneOf arguments are tunable"
             )
         else:
+            _check_copyable(
+                value,
+                f"component({name}): {key}=",
+                f"construct it inside the factory instead: pass component() a function that builds the object "
+                f"and its {key} on each call (or that refers to one {key} object, to share it on purpose)",
+            )
             result.fixed[key] = value
     try:
         result.build({key: marker.default for key, marker in result.tunable.items()})
@@ -285,8 +344,10 @@ def choice(*alternatives: Component, **labeled: Component | Any) -> Choice:
 
     Pass components positionally, labeled by class name, or by keyword, labeled by the keyword:
     `choice(window=component(...), summary=component(...))`. The keyword form is needed when the same
-    class appears twice. A keyword alternative may also be a fixed value, passed through as is:
-    `choice(on=component(ToolCallLimiter, max_calls=Int(1, 20)), off=None)`. Labels become key
+    class appears twice. A keyword alternative may also be a fixed value:
+    `choice(on=component(ToolCallLimiter, max_calls=Int(1, 20)), off=None)`. Like a fixed
+    `component()` kwarg, it is deep-copied for every build (`fn()` included), and one that can't be
+    deep-copied raises; declare it with `component()` instead. Labels become key
     segments, so they contain no `.` or `/`. Each component in the result is a copy carrying its
     label, so one component can sit in several choices.
 
@@ -302,8 +363,9 @@ def choice(*alternatives: Component, **labeled: Component | Any) -> Choice:
     Raises:
         TypeError: No alternatives, positional and keyword alternatives mixed, a positional fixed
             value, a positional lambda or `functools.partial` (label it by keyword), a class as a
-            fixed value (wrap it in `component()`), a marker other than a component, the same class
-            twice positionally, or a label with `.` or `/`.
+            fixed value (wrap it in `component()`), a marker other than a component, a fixed value
+            that can't be deep-copied (the exception is chained), the same class twice positionally,
+            or a label with `.` or `/`.
     """
     if alternatives and labeled:
         raise TypeError("choice() takes alternatives either positionally or by keyword, not both")
@@ -334,6 +396,13 @@ def choice(*alternatives: Component, **labeled: Component | Any) -> Choice:
                 f"choice({label}=...) is a {type(alternative).__name__}; an alternative is a component(...) "
                 "or a fixed value"
             )
+        if not isinstance(alternative, Component):
+            _check_copyable(
+                alternative,
+                f"choice({label}=...)",
+                f"declare it with component() so each build constructs one, or as {label}=component(lambda: ...) "
+                "to share one object on purpose",
+            )
     pairs = list(labeled.items()) if labeled else [(alternative.label, alternative) for alternative in alternatives]
     names = [label for label, _ in pairs]
     if len(set(names)) != len(names):
@@ -357,6 +426,20 @@ def choice(*alternatives: Component, **labeled: Component | Any) -> Choice:
 def _is_option(value: Any, options: Sequence[Any]) -> bool:
     """Whether `value` is one of `options`, comparing types too (so `True` is not the option `1`)."""
     return any(type(option) is type(value) and option == value for option in options)
+
+
+def _canonical_json(what: str, value: Any) -> str:
+    """`value` as canonical JSON text (sorted keys, no spaces); `what` names the value in the error.
+
+    Raises:
+        TypeError: `value` isn't a JSON value (an object, NaN, or infinity).
+    """
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        raise TypeError(
+            f"{what} must be JSON values (str, number, bool, None, list, or object), got {value!r}"
+        ) from None
 
 
 def _default_size_cap(baseline: str) -> int:
@@ -400,6 +483,25 @@ def _check_str(name: str, value: str | None) -> None:
         raise TypeError(f"{name} must be a str, got {type(value).__name__}")
 
 
+def _check_copyable(value: Any, where: str, fix: str) -> None:
+    """Raise `TypeError` unless `value` can be deep-copied, as every build gets its own copy of a fixed value.
+
+    Checked at declaration, so an alternative that can't be copied fails here rather than making every
+    candidate that chooses it unbuildable.
+
+    Args:
+        value: A fixed `component()` kwarg or a fixed `choice()` alternative.
+        where: Error prefix, e.g. `"component(Manager): summarizer="` or `"choice(off=...)"`.
+        fix: What to do instead, appended to the message.
+    """
+    try:
+        copy.deepcopy(value)
+    except Exception as error:  # deepcopy runs the value's code: a lock raises TypeError, a boto3 client RecursionError
+        raise TypeError(
+            f"{where} can't be deep-copied ({type(error).__name__}: {error}), and every build gets its own copy; {fix}"
+        ) from error
+
+
 def _parameters(factory: Callable[..., Any]) -> dict[str, inspect.Parameter] | None:
     """The factory's parameters, or None when its signature can't be read (some builtins)."""
     try:
@@ -433,9 +535,9 @@ _ValueMarkerT = TypeVar("_ValueMarkerT", bound=_ValueMarker)
 def _fill_default(marker: _ValueMarkerT, default: Any, *, where: str, source: str) -> _ValueMarkerT:
     """`marker` with `default` (a constructor's or a wrapped function's) filled in, if it has none.
 
-    Shared by `component()` and `tunable`. None is never an `Int` / `Float` / `TextValue` value, so it
-    raises asking for `default=` instead of building with a value the space rejects; a `OneOf` may
-    list None as an option, so it goes through the option check.
+    Shared by `component()`, `tunable`, and `JsonField`. None is never an `Int` / `Float` / `TextValue`
+    value, so it raises asking for `default=` instead of building with a value the space rejects; a
+    `OneOf` may list None as an option, so it goes through the option check.
 
     Args:
         marker: The marker to fill.

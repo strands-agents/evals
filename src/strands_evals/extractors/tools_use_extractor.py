@@ -14,8 +14,8 @@ def extract_agent_tools_used_from_messages(agent_messages):
         agent_messages: List of message dictionaries from agent conversation
 
     Returns:
-        list: Tool usage information with name, input, and tool_result
-        [{name: str, input: dict, tool_result: str}, ...]
+        list: Tool usage information with name, input, tool_result, and is_error
+        [{name: str, input: dict, tool_result: str, is_error: bool}, ...]
     """
     tools_used = []
     for i, message in enumerate(agent_messages):
@@ -107,8 +107,8 @@ def extract_agent_tools_used_from_trace(session: Session) -> list[dict]:
         session: Session object containing trace data
 
     Returns:
-        list: Tool usage information with name, input, and tool_result
-        [{name: str, input: dict, tool_result: str}, ...]
+        list: Tool usage information with name, input, tool_result, and is_error
+        [{name: str, input: dict, tool_result: str, is_error: bool}, ...]
     """
     from ..types.trace import EvaluationLevel
 
@@ -123,8 +123,11 @@ def extract_agent_tools_used_from_trace(session: Session) -> list[dict]:
         tool_name = tool_execution.tool_call.name
         tool_input_args = tool_execution.tool_call.arguments
         tool_result = tool_execution.tool_result.content if tool_execution.tool_result else None
+        is_error = bool(tool_execution.tool_result and tool_execution.tool_result.error)
 
-        tools_used.append({"name": tool_name, "input": tool_input_args, "tool_result": tool_result})
+        tools_used.append(
+            {"name": tool_name, "input": tool_input_args, "tool_result": tool_result, "is_error": is_error}
+        )
 
     return tools_used
 
@@ -141,8 +144,8 @@ def extract_agent_tools_used(source: list | Session) -> list[dict]:
         source: Either agent_messages (list) or Session object
 
     Returns:
-        list: Tool usage information with name, input, and tool_result
-        [{name: str, input: dict, tool_result: str}, ...]
+        list: Tool usage information with name, input, tool_result, and is_error
+        [{name: str, input: dict, tool_result: str, is_error: bool}, ...]
     Raises:
         TypeError: If source is neither a list nor a Session object
     """
