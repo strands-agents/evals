@@ -8,7 +8,7 @@ from strands.models.model import Model
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ..types.trace import EvaluationLevel
 from ._judge_tools import JudgeToolGuard
-from .evaluator import Evaluator
+from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.tool_parameter_accuracy import get_template
 
 
@@ -42,20 +42,26 @@ class ToolParameterAccuracyEvaluator(Evaluator[InputT, OutputT]):
         model: Model | str | None = None,
         system_prompt: str | None = None,
         name: str | None = None,
+        disclosure: DisclosureMode = "never",
     ):
         super().__init__(name=name)
         self.system_prompt = system_prompt if system_prompt is not None else get_template(version).SYSTEM_PROMPT
         self.version = version
         self.model = model
+        self.disclosure = self._validate_disclosure(disclosure)
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         tool_inputs = self._parse_trajectory(evaluation_case)
+        rows = self._tool_level_prompts(evaluation_case, tool_inputs)
         results = []
 
-        for tool_input in tool_inputs:
-            prompt = self._format_tool_level_prompt(tool_input)
+        for prompt, tools in rows:
             evaluator_agent = Agent(
-                model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+                model=self.model,
+                system_prompt=self.system_prompt,
+                tools=tools,
+                callback_handler=None,
+                plugins=[JudgeToolGuard()],
             )
             result = evaluator_agent(prompt, structured_output_model=ToolParameterAccuracyRating)
             rating = cast(ToolParameterAccuracyRating, result.structured_output)
@@ -73,12 +79,16 @@ class ToolParameterAccuracyEvaluator(Evaluator[InputT, OutputT]):
 
     async def evaluate_async(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         tool_inputs = self._parse_trajectory(evaluation_case)
+        rows = self._tool_level_prompts(evaluation_case, tool_inputs)
         results = []
 
-        for tool_input in tool_inputs:
-            prompt = self._format_tool_level_prompt(tool_input)
+        for prompt, tools in rows:
             evaluator_agent = Agent(
-                model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+                model=self.model,
+                system_prompt=self.system_prompt,
+                tools=tools,
+                callback_handler=None,
+                plugins=[JudgeToolGuard()],
             )
             result = await evaluator_agent.invoke_async(prompt, structured_output_model=ToolParameterAccuracyRating)
             rating = cast(ToolParameterAccuracyRating, result.structured_output)
