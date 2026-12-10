@@ -172,7 +172,7 @@ class Reflection(Proposer):
     `refused` (the first 10 of each), and the `digest` the agent was given, by its `sha256`, `chars`, and
     `failing_cases` (its text can be rebuilt from the parent's saved train trials). A call that returns no patch
     after its agent ran writes on its `proposer_usage` event the `state` a patch would have held, the agent's reply
-    to the task message as `rationale` (None when empty; replies to send-backs aren't kept), and a `reason`:
+    to the task message as `rationale` (None when empty; replies to over-limit and refusal send-backs aren't kept), and a `reason`:
 
     - `nothing_submitted`: no value was accepted and no submission was refused (a submission naming a missing file,
       or one outside the working folder, accepts nothing and isn't a refusal);
