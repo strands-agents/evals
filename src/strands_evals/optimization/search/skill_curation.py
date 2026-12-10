@@ -336,7 +336,7 @@ def _problem_lines(dropped: Mapping[str, str], retiring: Sequence[str] = ()) -> 
         else:
             where = f"{kind}/{name}/{_SKILL_FILE}"
         lines.append(f"- {where}: {reason}")
-    if retiring and any(label.split(" ", 1)[0] in ("update", "create") for label in dropped):
+    if retiring and any(label.split(" ", 1)[0] in ("update", "create", "file") for label in dropped):
         lines.append(
             f"- retire.txt still retires {', '.join(retiring)}: if a refused edit above carries the guidance of one, "
             "remove it from retire.txt too"
