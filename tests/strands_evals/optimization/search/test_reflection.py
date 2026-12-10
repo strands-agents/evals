@@ -7,6 +7,7 @@ import select
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -670,6 +671,19 @@ def test_submit_restores_the_parents_whitespace_only_when_it_fits(folders):
     assert submitted == {"p": "x" * 10}  # "x" * 10 + "\n" would be 11, over the cap of 10
     _submit_tool(folders.work, submitted, ["p"], {"p": "old\n"}, [], {"p": 11})(file_path_dict={"p": "p.txt"})
     assert submitted == {"p": "x" * 10 + "\n"}
+
+
+def test_tool_specs_match_golden(folders, tmp_path):
+    """The two tools' specs as the rewriter reads them (name, description, input schema) are exactly
+    `golden/reflection/tool_specs.json`; on a mismatch, the rendered specs are written to `tmp_path` to copy over it.
+    Strands' `@tool` renders them, so a strands upgrade can change them too."""
+    tools = [_confined_shell(folders.work, folders.roots, []), _submit_tool(folders.work, {}, ["prompt"], {}, [])]
+    rendered = json.dumps([t.tool_spec for t in tools], indent=2, ensure_ascii=False) + "\n"
+    golden_file = Path(__file__).parent / "golden" / "reflection" / "tool_specs.json"
+    golden, written = golden_file.read_text(encoding="utf-8"), tmp_path / golden_file.name
+    if rendered != golden:
+        written.write_text(rendered, encoding="utf-8", newline="\n")
+    assert rendered == golden, f"the specs differ from {golden_file}; they were written to {written}"
 
 
 @pytest.mark.parametrize("name", ["order-1042", "case_7", "RefundFlow", "q12a"])
