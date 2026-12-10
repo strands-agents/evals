@@ -156,7 +156,10 @@ class Schedule(ABC):
         draws were all invalid, uses no `max_iterations` slot. A schedule of your own that keeps planning steps is
         treated as returning None (with a `UserWarning`) once the last `(ctx.redraws + 2) * len(ctx.blocks)` steps
         of `ctx.past` saved no candidate: at the top level the search stops with `exhausted`, inside a `Nested`
-        round the round ends. `Joint`, `Alternate`, and `Nested` stop by their own rules and are never cut short.
+        round the round ends. `Joint`, `Alternate`, and `Nested` stop by their own rules and are never cut short
+        when they are the search's schedule or a `Nested`'s inner schedule. Called from a schedule of your own
+        they get its allowance: that is enough for a `Nested` over `Alternate()`, but a `Nested` inside a `Nested`
+        can plan more such steps in a row, and is then cut short with the warning.
         """
 
     def config(self) -> dict[str, Any]:
@@ -680,7 +683,9 @@ def _plan(schedule: Schedule, ctx: ScheduleContext) -> Step | None:
 
     `Joint`, `Alternate`, and `Nested` are planned as they are: their own rules end every run of steps that save
     nothing. The allowance exceeds the longest such run of a `Nested` over `Alternate()` on as many blocks,
-    `(redraws + 2) * blocks - 1`, so a schedule that hands its context to one is not cut short.
+    `(redraws + 2) * blocks - 1`, so a schedule that hands its context to one is not cut short. It does not cover
+    a `Nested` inside a `Nested`, whose runs can be longer (44 steps against an allowance of 15 at `redraws=3` on
+    three blocks): a schedule of your own that hands its context to one stops at the allowance, with the warning.
     """
     step = schedule.next(ctx)
     if step is None or type(schedule) in (Joint, Alternate, Nested):

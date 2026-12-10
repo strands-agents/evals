@@ -967,6 +967,38 @@ def test_the_built_in_schedules_run_past_the_allowance_for_a_schedule_of_your_ow
     assert steps[-1] is None and len(history.past) == 1 + 8 + 4 * 9
 
 
+class Wrapping(Schedule):
+    """A schedule of your own that hands every context to another schedule."""
+
+    name = "wrapping"
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def next(self, ctx):
+        return self.inner.next(ctx)
+
+
+def test_a_schedule_of_your_own_around_a_nested_inside_a_nested_stops_at_its_allowance():
+    space = two_structures(temperature=Float(0.0, 1.0, default=0.5))
+    blocks = [
+        Block(Fake(), "manager", name="a"),
+        Block(Fake(), "router", name="b"),
+        Block(Fake(), "temperature", name="t"),
+    ]
+    two_levels = Nested("a", Nested("b", Joint(), inner_iterations=2), inner_iterations=3)
+    history = History(Wrapping(two_levels), blocks, space)
+    history.values["base"] = TWO_BASE
+
+    with pytest.warns(UserWarning, match="Wrapping.next planned another step after 15 steps"):
+        steps = history.run(lambda step, i: ["feasible"] if i == 0 else [("duplicate", "base")] * step.n_candidates)
+
+    # Planned as the schedule itself, the same Nested runs 44 steps in a row that saved nothing (the test above).
+    # Behind a schedule of your own it gets that schedule's allowance, (redraws + 2) x 3 blocks = 15: the documented
+    # limit of the rule, which only covers a Nested over Alternate().
+    assert steps[-1] is None and len(history.past) == 1 + 15
+
+
 TWO_BASE = {
     "manager": "Window",
     "manager.Window.size": 40,
