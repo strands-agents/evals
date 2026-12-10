@@ -112,7 +112,8 @@ class PairedComparison(BaseModel):
     For a ratio, `mean_diff` holds the ratio of means. `ci_low` / `ci_high` are None with one shared case
     (no interval from one difference); in a `PooledTest`, also when some fold has one shared case.
     `candidate_mean` and `reference_mean` are each side's mean over the same `n_cases` shared cases, so
-    `mean_diff` is their difference (or ratio); None in a comparison saved before they existed.
+    `mean_diff` is their difference (or ratio); None in a comparison saved before they existed, and in a
+    `PooledTest`, which pools the per-case differences only.
     """
 
     model_config = ConfigDict(frozen=True)
