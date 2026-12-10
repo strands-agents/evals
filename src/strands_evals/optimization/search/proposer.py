@@ -30,8 +30,9 @@ class ProposalRequest:
         scores: The step's parent's train scores (`SplitScores.train`).
         inputs: Train case name -> `case.input`, for the cases in `trials`. Inputs only: no expected field
             (`expected_output`, `expected_trajectory`, ...) and no `metadata` is ever passed.
-        fit: Read-only; None before 2 candidates are eligible, after a refit that raised, or while any
-            metric is flagged.
+        fit: Read-only; None before 2 candidates are eligible, or after a refit that raised. It can have
+            flagged metrics (`fit.flagged`), whose models failed the held-out check: leave those out, as the
+            ranking does (`candidates` hold only the other metrics' estimates).
         candidates: Every scored candidate so far: eligible ones in ranking order, then the ineligible in
             scoring order. Invalid and duplicate proposals never appear.
         n: How many patches to return: the step's `Step.n_candidates` (at most `proposals_per_iteration`),
@@ -69,6 +70,11 @@ class Proposer(ABC):
 
     An ABC because users subclass it.
 
+    An instance serves one `Optimizer`, since it may keep what it is told. An optimizer binds it when its run
+    starts, before anything is written, and frees it only if setup fails (nothing was told to it); any other
+    optimizer given a bound instance raises `ValueError`. Give each optimizer its own instances,
+    `Optimizer.resume` included.
+
     Attributes:
         kinds: The variable types it can propose.
         concurrent: True when it keeps no state between proposals (Reflection): the optimizer makes a
@@ -79,21 +85,31 @@ class Proposer(ABC):
 
     kinds: ClassVar[frozenset[ParamKind]]
     concurrent: ClassVar[bool] = False
+    # The token of the optimizer this instance serves, set on the instance (not a ClassVar) when that optimizer
+    # binds it; None until then.
+    _bound_to: object | None = None
 
     @abstractmethod
     async def propose(self, request: ProposalRequest) -> list[Patch]:
         """Return up to `request.n` patches; `[]` means nothing useful this time (a redraw cause).
 
-        Raising means the proposer itself failed and ends the run with `stop_reason="proposer_error"`.
+        Raising means the proposer itself failed: the search stops before the end phase (`Optimizer.run` raises
+        `ProposerError`), and `Optimizer.resume` continues it. Retry a transient failure inside `propose`.
         """
 
     @abstractmethod
     def observe(self, observation: Observation) -> None:
-        """Called exactly once per patch this proposer returned."""
+        """Called exactly once per patch this proposer returned.
+
+        After a resume it is also called for patches returned before the kill, which this instance never
+        proposed and whose `state` was read back from JSON: the closed iterations' patches, replayed from their
+        `observe` events, and the killed iteration's, which runs again on its recorded proposals.
+        """
 
     def evidence(self, evidence: Evidence) -> None:  # noqa: B027 (optional hook, empty on purpose)
-        """Called once per scored candidate another block proposed, except while this block waits for an open
-        `Nested` round's end (then it is told only the round's best); does nothing by default.
+        """Called once for the baseline at setup and once per scored candidate another block proposed, except
+        while this block waits for an open `Nested` round's end (then it is told only the round's best); does
+        nothing by default.
 
         Each call is an `evidence` event, replayed on resume like `observe`.
         """
