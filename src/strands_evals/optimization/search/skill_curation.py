@@ -72,7 +72,8 @@ class SkillCuration(Proposer):
     uses). Edits that fail are sent back in the same conversation, naming each file and why, up to `send_backs`
     times; one still failing is dropped with its reason while the others are kept. A retirement is then undone when
     a dropped edit carried the retired skill's text (a fold or rename whose new text was refused), so the skill isn't
-    lost.
+    lost. Only a verbatim carry is found (a run of 40 characters): a fold that rewords the skill's text and is also
+    refused still retires it, so the send-back tells the agent that `retire.txt` still applies.
 
     The agent's tool is the shell `Reflection` uses, confined by the same path check to its own folders, with the same
     environment rules (`PATH`, the locale variables, and `shell_env`); it is not a sandbox. Its prompts are in
@@ -272,7 +273,7 @@ class SkillCuration(Proposer):
                     if not dropped or final:
                         break
                     sent_back.append(dict(dropped))
-                    problems = _problem_lines(dropped)
+                    problems = _problem_lines(dropped, applied["retire"])
                     await _proposer_send(
                         agent, SEND_BACK.format(problems=problems), cut_offs, pin=True, owner="SkillCuration"
                     )
@@ -321,8 +322,10 @@ class SkillCuration(Proposer):
         }
 
 
-def _problem_lines(dropped: Mapping[str, str]) -> str:
-    """One line per refused edit for `SEND_BACK`: the file to fix, and why it was refused."""
+def _problem_lines(dropped: Mapping[str, str], retiring: Sequence[str] = ()) -> str:
+    """One line per refused edit for `SEND_BACK`: the file to fix, and why it was refused. When a revision or new
+    skill is refused while `retiring` skills still stand, a last line says so: the agent that answers by deleting
+    the refused edit would otherwise leave `retire.txt` retiring a skill whose guidance that edit carried."""
     lines = []
     for label, reason in dropped.items():
         kind, name = label.split(" ", 1)
@@ -333,6 +336,11 @@ def _problem_lines(dropped: Mapping[str, str]) -> str:
         else:
             where = f"{kind}/{name}/{_SKILL_FILE}"
         lines.append(f"- {where}: {reason}")
+    if retiring and any(label.split(" ", 1)[0] in ("update", "create") for label in dropped):
+        lines.append(
+            f"- retire.txt still retires {', '.join(retiring)}: if a refused edit above carries the guidance of one, "
+            "remove it from retire.txt too"
+        )
     return "\n".join(lines)
 
 
@@ -487,8 +495,9 @@ def _apply(
     that was dropped carried the retired skill's text: a revision or new skill, or one of the `stray` texts, that
     shares a run of `_VERBATIM_CHARS` characters (compared as the leakage screen compares) with the retired skill
     that no other held skill has. So a fold or rename whose new text was refused doesn't delete the skill, while a
-    retirement next to an unrelated dropped edit stands. A retirement is not undone when the library would then
-    fail `space.validate` (a new skill took its folder on a case-insensitive file system).
+    retirement next to an unrelated dropped edit stands. A paraphrase shares no run, so a fold that rewords the
+    skill's text and is also refused still retires it; nothing here can tell. A retirement is not undone when the
+    library would then fail `space.validate` (a new skill took its folder on a case-insensitive file system).
     """
     names, sources = _shown_sources(request)
     current = dict(held)

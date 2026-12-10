@@ -514,7 +514,7 @@ async def test_a_retirement_is_not_undone_into_a_library_that_would_be_invalid(t
     space.validate({"skills": patch.updates["skills"]})
 
 
-async def test_a_retirement_is_not_sent_back_with_the_edit_that_failed(space):
+async def test_a_retirement_that_stands_is_not_refused_but_the_send_back_says_it_stands(space):
     model = Recording(
         [
             write("create/refunds/SKILL.md", COPIED),
@@ -528,7 +528,48 @@ async def test_a_retirement_is_not_sent_back_with_the_edit_that_failed(space):
     (patch,), _ = await curate(space, [], model=model)
     assert sorted(json.loads(patch.updates["skills"])) == ["refunds", "triage"]  # the fix landed, so billing is retired
     (back,) = sent(model)
-    assert "retire.txt" not in back
+    assert "- retire.txt, the line" not in back  # the retirement itself is not refused
+    assert "- retire.txt still retires billing: if a refused edit above carries the guidance of one" in back
+
+
+async def test_a_send_back_without_a_retirement_says_nothing_of_one(space):
+    model = Recording([write("create/refunds/SKILL.md", COPIED), manifest(), "Done.", "Kept it."])
+    await curate(space, [], model=model)
+    assert all("retire.txt" not in back for back in sent(model))
+
+
+async def test_a_refused_retirement_alone_is_not_followed_by_the_standing_line(space):
+    model = Recording([write("retire.txt", "nowhere\n"), manifest(), "Done.", "Kept it."])
+    await curate(space, [], model=model)
+    (back, _) = sent(model)
+    assert "- retire.txt, the line 'nowhere'" in back and "still retires" not in back
+
+
+@pytest.mark.parametrize("also_remove_retirement", [False, True])
+async def test_an_agent_that_gives_up_a_refused_fold_is_told_the_retirement_stands(
+    billing_space, also_remove_retirement
+):
+    fold = skill_text(
+        "triage", "Do the thing.\n" + BILLING + "Say: I could not find the order you asked about, sorry.\n"
+    )
+    remove = "rm -rf update retire.txt" if also_remove_retirement else "rm -rf update"
+    model = Recording(
+        [
+            write("update/triage/SKILL.md", fold),  # refused: it copies a trial's output
+            write("retire.txt", "billing\n"),
+            manifest(),
+            "Folded billing into triage.",
+            ToolUse("shell", {"command": remove}),
+            "Dropped the update.",
+        ]
+    )
+    patches, _ = await curate(billing_space, [], model=model)
+    (back,) = sent(model)
+    assert "- retire.txt still retires billing: if a refused edit above carries the guidance of one" in back
+    # What the agent does with it decides: told, it may drop the retirement too; if it doesn't, billing is retired.
+    assert [sorted(json.loads(patch.updates["skills"])) for patch in patches] == (
+        [] if also_remove_retirement else [["triage"]]
+    )
 
 
 async def test_n_patches_come_from_n_curations(space):
