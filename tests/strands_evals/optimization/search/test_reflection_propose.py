@@ -128,10 +128,7 @@ async def test_a_rewrite_becomes_a_patch_and_its_folders_are_removed(temp_root):
     assert patch.rationale == "Asked for the number."
     assert patch.usage.tokens == 45 and patch.usage.output_tokens == 15 and patch.usage.models == ["scripted-model"]
     assert patch.state["trials"] == 2 and patch.state["versions"] == 1
-    digest = patch.state["digest"]
-    assert digest["text"].startswith("# Digest: the current version's 2 conversations, 2 cases")
-    assert digest["sha256"] == hashlib.sha256(digest["text"].encode()).hexdigest()
-    assert digest["chars"] == len(digest["text"]) and digest["failing_cases"] == 1
+    assert patch.state["digest"]["failing_cases"] == 1 and len(patch.state["digest"]["sha256"]) == 64
     assert patch.state["revised"] == [] and patch.state["dropped"] == {} and patch.state["rejected"] == []
     assert events == []
     assert os.listdir(temp_root) == []
@@ -966,7 +963,7 @@ async def test_an_empty_calls_state_has_a_patchs_keys():
     assert state["digest"] == patch.state["digest"]  # the same parent's trials: the same digest
 
 
-async def test_the_recorded_digest_is_the_text_the_agent_read():
+async def test_the_recorded_digest_hash_is_of_the_text_the_agent_read():
     class Recording(ScriptedModel):
         def __init__(self, turns):
             super().__init__(turns)
@@ -983,5 +980,7 @@ async def test_the_recorded_digest_is_the_text_the_agent_read():
     events = []
     assert await reflection.propose(request(events=events)) == []
     (result,) = [b["toolResult"] for m in model.last_messages for b in m["content"] if "toolResult" in b]
-    text = empty_call(events)["state"]["digest"]["text"]
-    assert result["content"][0]["text"] == text + "\n[exit code 0]"
+    read = result["content"][0]["text"].removesuffix("\n[exit code 0]")
+    digest = empty_call(events)["state"]["digest"]
+    assert set(digest) == {"sha256", "chars", "failing_cases"}  # the text itself isn't stored
+    assert (digest["sha256"], digest["chars"]) == (hashlib.sha256(read.encode()).hexdigest(), len(read))
