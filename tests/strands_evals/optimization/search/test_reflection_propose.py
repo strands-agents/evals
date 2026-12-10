@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -235,6 +236,29 @@ async def test_a_transient_error_on_every_try_is_raised_after_8_tries():
         await reflection.propose(request(events=events))
     assert model.calls == 8
     assert [e for e, _ in events] == ["proposer_retry"] * 8 + ["proposer_usage"]  # the 8th failure is raised
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+async def test_model_attempts_sets_how_many_times_a_failing_call_is_tried(attempts):
+    """Also for a transient error that isn't a throttle: the retried errors stay Reflection's own."""
+    error = EventStreamError({"Error": {"Code": "internalServerException", "Message": "Oops."}}, "ConverseStream")
+    model = ScriptedModel([error])
+    reflection = Reflection(model, model_attempts=attempts)
+    reflection._warned = True
+    with pytest.raises(EventStreamError):
+        await reflection.propose(request())
+    assert model.calls == attempts
+
+
+async def test_max_retry_delay_caps_the_wait_before_a_call_is_tried_again(monkeypatch):
+    monkeypatch.setattr("strands_evals.optimization.search.reflection._RETRY_DELAY", 4)  # the real first wait
+    turns = [ModelThrottledException("slow down")] * 2
+    turns += [write("p.txt", "Be brief."), submit(prompt="p.txt"), "Done."]
+    started = time.monotonic()
+    (patch,), events, _ = await propose(turns, max_retry_delay=0)
+    assert time.monotonic() - started < 3  # uncapped, the two waits would be 4 s and 8 s
+    assert patch.updates == {"prompt": "Be brief.\n"}
+    assert [e for e, _ in events] == ["proposer_retry"] * 2
 
 
 async def test_an_infrastructure_failure_on_every_try_raises():

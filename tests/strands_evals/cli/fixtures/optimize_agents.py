@@ -20,6 +20,7 @@ from strands_evals.optimization import (
     AtMost,
     BayesBenchModel,
     Block,
+    Derived,
     FinalPick,
     Float,
     Int,
@@ -29,6 +30,7 @@ from strands_evals.optimization import (
     OneOf,
     Search,
     Split,
+    TextValue,
     TopRanked,
     choice,
     component,
@@ -112,6 +114,24 @@ def manager_agent(manager=None, temperature=0.9):
     )
 
 
+@tunable(
+    manager=choice(
+        window=component(dict, preserve_recent=Int(4, 40, default=40)),
+        summary=component(dict, context_utilization=Float(0.1, 0.8, default=0.3)),
+    ),
+    system_prompt=TextValue(default=EXACT),
+)
+def prompt_manager_agent(manager=None, system_prompt=EXACT):
+    """`manager_agent` with a tunable prompt, declared after the choice: the default search's text block is not
+    its first."""
+    return Agent(
+        model=World(0.25, manager),
+        context_manager=context_manager(manager),
+        system_prompt=system_prompt,
+        callback_handler=None,
+    )
+
+
 def plain_agent():
     """Not tunable: `optimize run` rejects it."""
     return Agent(model=World(0.25, None), callback_handler=None)
@@ -171,6 +191,12 @@ split = Split(  # matched to the experiment's cases by name
 )
 objective = Maximize("Correct")
 constraints = [AtMost("tokens", 450)]
+cost = Derived("cost", lambda m: m["tokens"] / 1000, range=(0, None))
+derived = [cost]
+other_cost = Derived("cost", lambda m: m["tokens"] / 100)
+tokens_metric = Derived("tokens", lambda m: m["tokens"])  # named like a usage metric
+cost_constraints = [AtMost("cost", 1)]  # names the --derived metric by string
+other_cost_constraints = [AtMost(other_cost, 1)]
 
 ITERATIONS: list[int] = []
 
