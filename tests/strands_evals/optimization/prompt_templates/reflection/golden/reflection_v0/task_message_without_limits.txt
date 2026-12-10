@@ -2,7 +2,7 @@ Write a new version of the parameters below, so that the agent does better on th
 
 ## The versions measured so far
 
-2 versions, best first for this study's goal. Each version's results are, for each metric, the study's estimate of its mean over all of its conversations, which also draws on the versions like it, then its measured mean (a version with no estimate shows its measured mean alone). The current version (marked ←) is the one whose conversations are in the trajectory folder. Each version's parameters, in full, are in `/reflection/versions`: one folder per version, named by its rank, with its results in `version.md` and each parameter alone in a file of its own (`<name>.txt`, listed in `version.md`).
+2 versions, best first for this study's goal. Each version's results are, for each metric, the study's estimate of its mean over all of its conversations, which also draws on the versions like it, then its measured mean. A result marked `adjusted` has no estimate: its first number is the version's mean with the conversations it wasn't judged on filled in from the other versions. A lone number is the measured mean. The current version (marked ←) is the one whose conversations are in the trajectory folder. Each version's parameters, in full, are in `/reflection/versions`: one folder per version, named by its rank, with its results in `version.md` and each parameter alone in a file of its own (`<name>.txt`, listed in `version.md`).
 
 | Rank | Version | Built from | Changed | Correctness | Helpfulness | tokens | seconds | Conversations |
 |---|---|---|---|---|---|---|---|---|
