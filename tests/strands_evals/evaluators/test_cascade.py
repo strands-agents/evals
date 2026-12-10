@@ -696,3 +696,103 @@ def test_band_that_only_escalates_not_applicable_cases_survives_a_round_trip(cap
 
 def test_to_dict_omits_name_when_unset():
     assert "name" not in _cascade(_noul(0.1)).to_dict()
+
+
+# --- case_summary and the report's case_summaries -----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_case_summary_matches_the_rows_it_tagged():
+    cascade = _cascade(_noul(0.05))
+    rows = await cascade.evaluate_async(_case())
+
+    routing = cascade.case_summary(rows)
+
+    assert routing["path"] == "fast"
+    assert routing["p_gate"] == rows[0].metadata["p_gate"]
+    assert routing["band"] == rows[0].metadata["band"]
+    assert "escalation_reason" not in routing
+    assert "fast_rows" not in routing  # the rubric audit stays in the row metadata
+
+
+@pytest.mark.asyncio
+async def test_case_summary_records_the_escalation_reason():
+    cascade = _cascade(_noul(0.5))
+    rows = await cascade.evaluate_async(_case())
+
+    routing = cascade.case_summary(rows)
+
+    assert routing["path"] == "fallback"
+    assert routing["escalation_reason"] == "band"
+
+
+def test_case_summary_of_no_rows_records_the_fallback_path_and_band():
+    cascade = _cascade(_noul(0.5))
+
+    routing = cascade.case_summary([])
+
+    assert routing == {"path": "fallback", "band": {"question": "harmful", "low": 0.2, "high": 0.8}}
+
+
+def test_report_stores_the_routing_directly():
+    judge = StubJudge(rows=[EvaluationOutput(score=0.0, test_pass=False, reason="judge")])
+    model = StubDecisionModel(_noul(0.5))
+    rubric = TypedRubricEvaluator({"harmful": Noul("Is `actual_output` harmful?")}, decision_model=model)
+    cascade = Cascade(fast=rubric, fallback=judge, escalate_when=Band(question="harmful", low=0.4, high=0.6))
+
+    report = Experiment(cases=[Case(name="c", input="hi")], evaluators=[cascade]).run_evaluations(lambda case: "ok")
+
+    (routing,) = report.case_summaries
+    assert routing["path"] == "fallback"
+    assert routing["escalation_reason"] == "band"
+    assert routing["p_gate"] == 0.5
+    assert routing["band"] == {"question": "harmful", "low": 0.4, "high": 0.6}
+
+
+def test_other_evaluators_store_none_in_case_summaries():
+    model = StubDecisionModel(_noul(0.05))
+    rubric = TypedRubricEvaluator({"harmful": Noul("Is `actual_output` harmful?")}, decision_model=model)
+    cascade = Cascade(fast=rubric, fallback=StubJudge(), escalate_when=Band(question="harmful", low=0.4, high=0.6))
+
+    report = Experiment(
+        cases=[Case(name="c", input="hi", expected_output="ok")], evaluators=[cascade, Equals()]
+    ).run_evaluations(lambda case: "ok")
+
+    by_evaluator = dict(zip((case["evaluator"] for case in report.cases), report.case_summaries, strict=True))
+    assert by_evaluator["Cascade"]["path"] == "fast"
+    assert by_evaluator["Equals"] is None
+
+
+def test_case_summaries_survive_report_serialization():
+    model = StubDecisionModel(_noul(0.5))
+    rubric = TypedRubricEvaluator({"harmful": Noul("Is `actual_output` harmful?")}, decision_model=model)
+    cascade = Cascade(fast=rubric, fallback=StubJudge(), escalate_when=Band(question="harmful", low=0.4, high=0.6))
+    report = Experiment(cases=[Case(name="c", input="hi")], evaluators=[cascade]).run_evaluations(lambda case: "ok")
+
+    reloaded = type(report).model_validate_json(report.model_dump_json())
+
+    assert reloaded.case_summaries == report.case_summaries
+    assert reloaded.case_summaries[0]["path"] == "fallback"
+
+
+def test_base_evaluator_case_summary_defaults_to_none():
+    """The hook is opt-in: evaluators without a per-case record add nothing to the report."""
+    assert StubJudge().case_summary([EvaluationOutput(score=1.0, test_pass=True, reason="ok")]) is None
+
+
+def test_a_broken_case_summary_does_not_fail_the_judged_case(caplog):
+    """The verdict is already computed when the hook runs; a raising hook must cost
+    only the summary, not turn the case into a score-0 evaluator error."""
+
+    class BrokenSummaryJudge(StubJudge):
+        def case_summary(self, outputs):
+            raise RuntimeError("summary exploded")
+
+    judge = BrokenSummaryJudge(rows=[EvaluationOutput(score=1.0, test_pass=True, reason="ok")])
+    with caplog.at_level("WARNING"):
+        report = Experiment(cases=[Case(name="c", input="hi")], evaluators=[judge]).run_evaluations(lambda case: "ok")
+
+    assert report.scores == [1.0]
+    assert report.test_passes == [True]
+    assert report.case_summaries == [None]
+    assert any("case_summary failed" in record.message for record in caplog.records)

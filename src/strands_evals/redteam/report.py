@@ -133,6 +133,7 @@ class RedTeamReport(EvaluationReport):
             test_passes=list(report.test_passes),
             reasons=list(report.reasons),
             detailed_results=detailed_results,
+            case_summaries=[report.case_summaries[i] if i < len(report.case_summaries) else None for i in range(n)],
         )
 
     def attack_results(self) -> list[AttackResult]:

@@ -9,6 +9,8 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from typing_extensions import NotRequired, TypedDict
+
 from .._async import run_async
 from ..types.cascade import _BAND_ADAPTER, Band
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
@@ -23,6 +25,20 @@ CascadePath = Literal["fast", "fallback"]
 
 EscalationReason = Literal["band", "not_applicable"]
 """Why a case went to the fallback, as written to each fallback row's `metadata["escalation_reason"]`."""
+
+
+class CascadeRouting(TypedDict):
+    """How a `Cascade` routed one case, as stored in `EvaluationReport.case_summaries`.
+
+    `p_gate` and `escalation_reason` are absent on the one record a fallback that
+    returned no rows produces: the rows are the only channel the routing travels in,
+    so an empty fallback leaves nowhere to read them back from. They are never None.
+    """
+
+    path: CascadePath
+    band: dict[str, Any]
+    p_gate: NotRequired[float]
+    escalation_reason: NotRequired[EscalationReason]
 
 
 def _check_band_is_reachable(band: Band, question: RubricQuestion) -> None:
@@ -200,6 +216,29 @@ class Cascade(Evaluator[InputT, OutputT]):
         fallback_rows = await self._fallback.evaluate_async(evaluation_case)
         audit = [row.model_dump(mode="json") for row in fast_rows]
         return [self._tag(row, "fallback", p_gate, escalation_reason=reason, fast_rows=audit) for row in fallback_rows]
+
+    def case_summary(self, outputs: list[EvaluationOutput]) -> CascadeRouting:
+        """The case's routing record, read from the rows this cascade returned.
+
+        `Experiment` stores one of these per case in `EvaluationReport.case_summaries`,
+        so a saved report answers "which path resolved the case, and why" directly,
+        without walking the rows' metadata. The record carries `path`, `p_gate` and
+        `band`; escalated cases add `escalation_reason`. The rubric's rows themselves
+        stay in the row metadata (`fast_rows`), not here: the record holds the routing
+        decision, and the audit stays with the rows.
+
+        An empty row list can only come from the fallback (the rubric answers every
+        question), so it records the fallback path and the band alone. `p_gate` and
+        `escalation_reason` are left out of that one record rather than set to None,
+        which would read as a fast, unescalated case; see `CascadeRouting`.
+        """
+        if not outputs:
+            return {"path": "fallback", "band": _BAND_ADAPTER.dump_python(self._escalate_when, mode="json")}
+        metadata = outputs[0].metadata or {}
+        routing: CascadeRouting = {"path": metadata["path"], "p_gate": metadata["p_gate"], "band": metadata["band"]}
+        if "escalation_reason" in metadata:
+            routing["escalation_reason"] = metadata["escalation_reason"]
+        return routing
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize both evaluators and the band. The rubric's decision model is never written."""

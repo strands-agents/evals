@@ -408,6 +408,8 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
 
         Returns:
             A dict with evaluator_name, test_pass, score, reason, and detailed_results.
+            The evaluator's `case_summary` record is added under `case_summary` (None
+            for most evaluators); the error paths leave it unset.
         """
 
         @retry(
@@ -486,6 +488,19 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
                 except Exception as e:
                     logger.debug(f"Skipping CloudWatch logging: {str(e)}")
 
+                # Guarded like _get_label above: the verdict is already computed, so a
+                # broken summary hook must not turn a judged case into an evaluator error.
+                try:
+                    summary = evaluator.case_summary(evaluation_outputs)
+                    case_summary = dict(summary) if summary is not None else None
+                except Exception as summary_error:
+                    logger.warning(
+                        "evaluator=<%s>, case=<%s>, error=<%s> | case_summary failed, storing none",
+                        evaluator.get_name(),
+                        case_name,
+                        summary_error,
+                    )
+                    case_summary = None
                 return {
                     "evaluator_name": evaluator.get_name(),
                     "evaluator_type": evaluator.get_type_name(),
@@ -493,6 +508,7 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
                     "score": aggregate_score,
                     "reason": aggregate_reason or "",
                     "detailed_results": evaluation_outputs,
+                    "case_summary": case_summary,
                 }
 
         except RetryError as e:
@@ -763,6 +779,7 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
                 "detailed_results": [],
                 "diagnoses": [],
                 "recommendations": [],
+                "case_summaries": [],
             }
             for evaluator in self._evaluators
         }
@@ -782,6 +799,7 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
                 evaluator_data[eval_name]["detailed_results"].append(eval_result["detailed_results"])
                 evaluator_data[eval_name]["diagnoses"].append(diagnosis)
                 evaluator_data[eval_name]["recommendations"].append(recommendation)
+                evaluator_data[eval_name]["case_summaries"].append(eval_result.get("case_summary"))
 
         reports: list[ReportT] = []
         for evaluator in self._evaluators:
@@ -800,6 +818,7 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
                 detailed_results=data["detailed_results"],
                 diagnoses=data["diagnoses"],
                 recommendations=data["recommendations"],
+                case_summaries=data["case_summaries"],
             )
             reports.append(report)
 

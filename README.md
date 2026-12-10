@@ -973,6 +973,8 @@ not apply to the case. The second wins, and its `p_gate` says nothing about the 
 the decision model with `cascade.fast.decision_model = decision_model`, and on
 `cascade.fallback` too when the fallback is a `TypedRubricEvaluator`.
 
+The report also stores each case's routing directly: `report.case_summaries[i]` is a dict with `path` and `band`, plus `p_gate` and, on escalated cases, `escalation_reason`. Cases judged by other evaluators store None there, and so does the one degenerate record of a fallback that returned no rows, which carries only `path` and `band`: the routing travels in the rows, so an empty fallback leaves no `p_gate` to read back. A saved report therefore answers how its cases were routed without reading the row metadata back. The slot is generic: any evaluator can store a per-case record by overriding `Evaluator.case_summary`.
+
 Rendered Cascade reports include `path` and `p_gate` columns. Fallback cases show the final
 verdicts and a separate fast-rubric audit, with the decision models identified by stage.
 These details also appear when rendering a saved report with `strands-evals --rich report`.
