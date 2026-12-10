@@ -93,21 +93,18 @@ class SpanInfo(BaseModel):
     @field_serializer("start_time", "end_time")
     def serialize_datetime_utc(self, dt: datetime) -> str:
         """Serialize datetime fields in UTC timezone with ISO format."""
-        try:
-            # Convert to UTC if timezone-aware, otherwise assume it's already UTC
-            if dt.tzinfo is not None:
-                utc_dt = dt.astimezone(timezone.utc)
-            else:
-                utc_dt = dt.replace(tzinfo=timezone.utc)
-            # Return ISO format string with 'Z' suffix for UTC
-            return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        except (ValueError, OverflowError):
-            # Boundary instants (e.g. datetime.max with a negative UTC offset) overflow
-            # astimezone(timezone.utc); preserve the instant with offset-aware ISO format.
+        # Convert to UTC if timezone-aware, otherwise assume it's already UTC
+        if dt.tzinfo is not None:
             try:
-                return dt.isoformat()
-            except (ValueError, OverflowError):
-                return dt.replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                utc_dt = dt.astimezone(timezone.utc)
+            except OverflowError:
+                # Boundary instants (e.g. datetime.max with a negative UTC offset) overflow
+                # astimezone(timezone.utc); preserve the instant with offset-aware ISO format.
+                return dt.isoformat(timespec="microseconds")
+        else:
+            utc_dt = dt.replace(tzinfo=timezone.utc)
+        # Return ISO format string with 'Z' suffix for UTC
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 class BaseSpan(BaseModel):

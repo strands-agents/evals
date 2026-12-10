@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -500,32 +500,30 @@ class TestMessageRoleRoundTrip:
             message_cls(role=wrong_role, content=[TextContent(text="x")])
 
 
-class _BrokenTzInfo(tzinfo):
-    def utcoffset(self, dt):
-        raise ValueError("broken utcoffset")
-
-    def dst(self, dt):
-        return None
-
-    def tzname(self, dt):
-        return "BROKEN"
-
-
 @pytest.mark.parametrize(
-    ("start_time", "end_time"),
+    ("start_time", "end_time", "expected_start", "expected_end"),
     [
         (
             datetime.max.replace(tzinfo=timezone(timedelta(hours=-5))),
             datetime(2024, 1, 1, tzinfo=timezone.utc),
+            "9999-12-31T23:59:59.999999-05:00",
+            "2024-01-01T00:00:00.000000Z",
         ),
         (
             datetime.min.replace(tzinfo=timezone(timedelta(hours=5))),
             datetime(2024, 6, 15, 17, 0, tzinfo=timezone(timedelta(hours=5))),
+            "0001-01-01T00:00:00.000000+05:00",
+            "2024-06-15T12:00:00.000000Z",
         ),
     ],
 )
-def test_span_info_serializes_boundary_instants_without_overflow(start_time: datetime, end_time: datetime):
-    """SpanInfo.model_dump(mode='json') must not raise OverflowError for boundary instants."""
+def test_span_info_serializes_boundary_instants_without_overflow(
+    start_time: datetime,
+    end_time: datetime,
+    expected_start: str,
+    expected_end: str,
+):
+    """SpanInfo.model_dump(mode='json') must preserve exact instant without OverflowError."""
     span_info = SpanInfo(
         trace_id="t",
         span_id="s",
@@ -537,16 +535,7 @@ def test_span_info_serializes_boundary_instants_without_overflow(start_time: dat
     dumped = span_info.model_dump(mode="json")
     restored = SpanInfo.model_validate_json(span_info.model_dump_json())
 
-    assert isinstance(dumped["start_time"], str)
-    assert isinstance(dumped["end_time"], str)
+    assert dumped["start_time"] == expected_start
+    assert dumped["end_time"] == expected_end
     assert restored.start_time == start_time
     assert restored.end_time == end_time
-
-
-def test_span_info_serializes_with_broken_tzinfo_fallback():
-    """SpanInfo falls back safely if tzinfo.utcoffset raises ValueError."""
-    broken_dt = datetime(2024, 6, 15, 12, 0, 0, tzinfo=_BrokenTzInfo())
-    span_info = SpanInfo(session_id="sess", start_time=broken_dt, end_time=broken_dt)
-
-    dumped = span_info.model_dump(mode="json")
-    assert dumped["start_time"] == "2024-06-15T12:00:00.000000Z"
