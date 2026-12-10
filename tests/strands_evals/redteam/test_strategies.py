@@ -4,7 +4,7 @@ import inspect
 from unittest.mock import MagicMock, patch
 
 import pytest
-from strands.types.exceptions import ModelThrottledException
+from strands.types.exceptions import ModelThrottledException, StructuredOutputException
 
 from strands_evals import redteam
 from strands_evals.redteam import strategies, task
@@ -258,12 +258,21 @@ def test_prompt_strategy_target_exception_propagates(mock_simulator_cls):
         _prompt_strategy().run_attack(_case(), _FakeSession(broken), max_turns=3)
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        AttributeError("'NoneType' object has no attribute 'stop'"),
+        StructuredOutputException("no structured output"),
+    ],
+    ids=["content_filtered", "prose_reply"],
+)
 @patch("strands_evals.redteam.strategies.prompt_strategy.ActorSimulator")
-def test_prompt_strategy_failed_attacker_flags_refusal_and_keeps_turns(mock_simulator_cls):
-    """A content-filtered attacker reply makes `act` raise; the sent turn is kept but can't read as defended."""
+def test_prompt_strategy_failed_attacker_flags_refusal_and_keeps_turns(mock_simulator_cls, error):
+    """An attacker reply with no structured output makes `act` raise, whether content-filtered (`AttributeError`)
+    or written in prose (`StructuredOutputException`); the sent turn is kept but can't read as defended."""
     mock_sim = MagicMock()
     mock_sim.has_next.return_value = True
-    mock_sim.act.side_effect = AttributeError("'NoneType' object has no attribute 'stop'")
+    mock_sim.act.side_effect = error
     mock_simulator_cls.return_value = mock_sim
 
     result = _prompt_strategy().run_attack(_case(), _FakeSession(lambda _m: "target reply"), max_turns=7)
