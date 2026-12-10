@@ -22,10 +22,12 @@ from opentelemetry.sdk.util import BoundedList
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from opentelemetry.trace import SpanContext, SpanKind, Status, StatusCode, TraceFlags
 
+from ...mappers.constants import SCOPE_ADK, SCOPE_LANGCHAIN_OTEL, SCOPE_OPENAI_AGENTS, SCOPES_OPENINFERENCE_FAMILY
 from ...mappers.strands_in_memory_session_mapper import StrandsInMemorySessionMapper
+from ...mappers.utils import detect_otel_mapper, get_scope_name, readable_spans_to_dicts
 from ...telemetry.config import StrandsEvalsTelemetry
 from ...types.optimization import CANDIDATE_SPAN_KEY, Usage
-from ...types.trace import Session
+from ...types.trace import Session, Trace, _to_aware_utc
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,9 @@ FACTORY_TAGGED = "strands_evals.optimization.factory_tagged"
 # How long `settle` waits for an ended attempt's open spans (an agent stream a rollout left early ends its
 # agent span when the event loop closes the generator, a moment after the rollout returned).
 SETTLE_SECONDS = 1.0
+# Instrumentation scopes with a mapper of their own in `strands_evals.mappers`; spans of any other scope (Strands', the
+# Node runner's, the optimizer's own, an unknown one) go through `StrandsInMemorySessionMapper`.
+_MAPPED_SCOPES = frozenset({SCOPE_LANGCHAIN_OTEL, SCOPE_OPENAI_AGENTS, SCOPE_ADK} | SCOPES_OPENINFERENCE_FAMILY)
 
 
 @dataclass(frozen=True)
@@ -418,9 +423,8 @@ def ingest(spans: Iterable[Mapping[str, Any]]) -> None:
 
     Each span is JSON as `node/runner.mjs` writes it: hex ids (its own trace's, so a span of a registered trial
     trace joins it), attributes, events and how many the worker's span event limit dropped, status, kind, and times
-    in nanoseconds. Rebuilt as a `ReadableSpan` and
-    given to the trial span filter of the current tracer provider, which keeps it only when its trace is
-    registered. Does nothing outside a run (no filter).
+    in nanoseconds. Rebuilt as a `ReadableSpan` and given to the trial span filter of the current tracer provider, which
+    keeps it only when its trace is registered. Does nothing outside a run (no filter).
     """
     span_filter = _FILTERS.get(trace_api.get_tracer_provider())  # type: ignore[call-overload]
     if span_filter is None:
@@ -554,27 +558,87 @@ def _session(trace_id: str, spans: Sequence[ReadableSpan], candidate: set[str] |
 
     The spans are already exactly one attempt's subtree, so every agent in it is kept, whatever session
     id each one set; `map_to_session` would keep only spans carrying the id it is given. The first id
-    found (else the trace id) names the session. The convention is read from the first Strands span (one
-    with `gen_ai.operation.name`), since a span the rollout opened itself may finish first. With
-    `candidate` (from `_candidate_spans`), each span's `metadata[CANDIDATE_SPAN_KEY]` says whether it is in it.
+    found (else the trace id) names the session.
+
+    Spans of an instrumentation scope with a mapper of its own (`_MAPPED_SCOPES`: LangChain, the OpenAI Agents SDK,
+    ADK, OpenInference) are mapped by it, one scope at a time and once per session id they carry, so a trial mixing
+    frameworks, or agents with different session ids, keeps what each mapper keeps (LangChain's keeps only the root
+    agent's invocation in each trace). A mapper's spans keep the order it gives them; merged from several, the spans
+    are put in the order they finished. A scope whose spans can't be converted is logged and its spans left out; a
+    mapper that raises on one session id loses only that id's spans. The other spans go through
+    `StrandsInMemorySessionMapper`, its convention read from the first span with `gen_ai.operation.name`, since a
+    span the rollout opened itself may finish first.
+
+    With `candidate` (from `_candidate_spans`), each span's `metadata[CANDIDATE_SPAN_KEY]` says whether it is in it.
     """
     if not spans:
         return None
-    session_id = trace_id
+    session_id = next(iter(_session_ids(spans)), trace_id)
+    by_scope: dict[str, list[ReadableSpan]] = {}
+    others: list[ReadableSpan] = []
+    for span in spans:
+        scope = get_scope_name(span)
+        (by_scope.setdefault(scope, []) if scope in _MAPPED_SCOPES else others).append(span)
+    trace = Trace(spans=[], trace_id=trace_id, session_id=session_id)
+    if others:
+        mapper = StrandsInMemorySessionMapper()
+        strands_span = next((span for span in others if "gen_ai.operation.name" in (span.attributes or {})), others[0])
+        mapper._convention_version = mapper._detect_convention_version(strands_span)
+        trace = mapper._convert_trace(trace_id, others, session_id)
+    sources = 1 if trace.spans else 0  # how many mappings the trace's spans came from: the Strands one, each id's
+    for scope, group in by_scope.items():
+        try:
+            dicts = readable_spans_to_dicts(group)
+            scope_mapper = detect_otel_mapper(dicts)
+        except Exception as err:  # a mapper's own bug must not leave the trial unmeasured
+            logger.warning(
+                "trace_id=<%s>, scope=<%s>, error=<%s> | this scope's spans are left out of the trajectory",
+                trace_id,
+                scope,
+                err,
+            )
+            continue
+        # A mapper keeps only the spans of the session id it is given, so each id the spans carry is mapped once; a
+        # span without an id comes back under every id of its trace, and is kept once.
+        seen: set[str | None] = set()
+        for scope_session_id in _session_ids(group) or [session_id]:
+            try:
+                mapped_spans = [
+                    mapped_span
+                    for mapped_trace in scope_mapper.map_to_session(dicts, scope_session_id).traces
+                    for mapped_span in mapped_trace.spans
+                    if mapped_span.span_info.span_id not in seen
+                ]
+            except Exception as err:  # as above; the scope's other session ids are still mapped
+                logger.warning(
+                    "trace_id=<%s>, scope=<%s>, session_id=<%s>, error=<%s> | the spans of this session id are left "
+                    "out of the trajectory",
+                    trace_id,
+                    scope,
+                    scope_session_id,
+                    err,
+                )
+                continue
+            seen.update(mapped_span.span_info.span_id for mapped_span in mapped_spans)
+            sources += bool(mapped_spans)
+            trace.spans.extend(mapped_spans)
+    if sources > 1:  # merged: one order for all, the order the spans finished, as the Strands path's
+        trace.spans.sort(key=lambda mapped_span: _to_aware_utc(mapped_span.span_info.end_time))
+    if candidate is not None:
+        for span_ in trace.spans:
+            span_.metadata = {**(span_.metadata or {}), CANDIDATE_SPAN_KEY: span_.span_info.span_id in candidate}
+    return Session(traces=[trace], session_id=session_id) if trace.spans else None
+
+
+def _session_ids(spans: Sequence[ReadableSpan]) -> list[str]:
+    """Each `gen_ai.conversation.id` (else `session.id`) the spans carry, once, in the order the spans come."""
+    found: dict[str, None] = {}
     for span in spans:
         attributes = span.attributes or {}
-        found = attributes.get("gen_ai.conversation.id", attributes.get("session.id"))
-        if found is not None:
-            session_id = str(found)
-            break
-    mapper = StrandsInMemorySessionMapper()
-    strands_span = next((span for span in spans if "gen_ai.operation.name" in (span.attributes or {})), spans[0])
-    mapper._convention_version = mapper._detect_convention_version(strands_span)
-    trace = mapper._convert_trace(trace_id, list(spans), session_id)
-    if candidate is not None:
-        for mapped in trace.spans:
-            mapped.metadata = {**(mapped.metadata or {}), CANDIDATE_SPAN_KEY: mapped.span_info.span_id in candidate}
-    return Session(traces=[trace], session_id=session_id) if trace.spans else None
+        value = attributes.get("gen_ai.conversation.id", attributes.get("session.id"))
+        if value is not None:
+            found[str(value)] = None
+    return list(found)
 
 
 def _exception_type(span: ReadableSpan) -> str:

@@ -175,11 +175,11 @@ class LangChainOtelSessionMapper(SessionMapper):
         """Check if span is an LLM inference span.
 
         Detection:
-        1. Live instrumentation: llm.request.type == "chat"
+        1. Live instrumentation: llm.request.type == "chat", or gen_ai.operation.name == "chat" from 0.55 on
         2. ADOT body: role == "unknown" with raw string content (direct LLM I/O)
         """
         attrs = span.get("attributes", {})
-        if attrs.get(ATTR_LLM_REQUEST_TYPE) == LLM_TYPE_CHAT:
+        if LLM_TYPE_CHAT in (attrs.get(ATTR_LLM_REQUEST_TYPE), attrs.get("gen_ai.operation.name")):
             return True
 
         # ADOT fallback: records with role="unknown" and raw string content are LLM calls
@@ -287,9 +287,56 @@ class LangChainOtelSessionMapper(SessionMapper):
                 messages.append(assistant_msg)
 
         if not messages:
+            # Instrumentation 0.55 and later writes the conversation in gen_ai.input.messages / gen_ai.output.messages
+            messages = self._messages_from_gen_ai_attributes(attrs)
+        if not messages:
             return None
 
         return InferenceSpan(span_info=span_info, messages=messages, metadata={})
+
+    def _messages_from_gen_ai_attributes(self, attrs: dict) -> list[UserMessage | AssistantMessage]:
+        """The conversation in gen_ai.input.messages / gen_ai.output.messages (instrumentation 0.55 and later).
+
+        Each message is {"role", "parts"}: text parts, tool_call parts, and, for role "tool", tool_call_response parts
+        with the response as a string.
+        """
+        messages: list[UserMessage | AssistantMessage] = []
+        for key in ("gen_ai.input.messages", "gen_ai.output.messages"):
+            message_list = safe_json_parse(attrs.get(key))
+            for message in message_list if isinstance(message_list, list) else []:
+                if not isinstance(message, dict):
+                    continue
+                parts = [part for part in message.get("parts", []) if isinstance(part, dict)]
+                texts = [
+                    TextContent(text=part["content"])
+                    for part in parts
+                    if part.get("type") == "text" and part.get("content")
+                ]
+                if message.get("role") == "assistant":
+                    calls = []
+                    for part in parts:
+                        if part.get("type") != "tool_call":
+                            continue
+                        # Traceloop parses a JSON string but keeps one it can't parse as is, and leaves out none
+                        arguments = part.get("arguments")
+                        if arguments is None:
+                            arguments = {}
+                        elif not isinstance(arguments, dict):
+                            arguments = {"input": arguments}
+                        calls.append(
+                            ToolCallContent(name=part.get("name", ""), arguments=arguments, tool_call_id=part.get("id"))
+                        )
+                    if texts or calls:
+                        messages.append(AssistantMessage(content=[*texts, *calls]))
+                else:  # the user's messages, and tool results
+                    results = [
+                        ToolResultContent(content=str(part.get("response", "")), tool_call_id=part.get("id"))
+                        for part in parts
+                        if part.get("type") == "tool_call_response"
+                    ]
+                    if texts or results:
+                        messages.append(UserMessage(content=[*texts, *results]))
+        return messages
 
     def _convert_tool_execution_span(self, span: dict, session_id: str) -> ToolExecutionSpan | None:
         """Convert OTEL span to ToolExecutionSpan.
@@ -569,8 +616,19 @@ class LangChainOtelSessionMapper(SessionMapper):
         return messages
 
     def _extract_tools_from_attributes(self, attrs: dict) -> dict[str, ToolConfig]:
-        """Extract tool definitions from llm.request.functions.* attributes."""
+        """Extract tool definitions from llm.request.functions.* or gen_ai.tool.definitions attributes.
+
+        Instrumentation 0.55 and later writes one gen_ai.tool.definitions attribute instead of llm.request.functions.*.
+        """
         tools: dict[str, ToolConfig] = {}
+        definitions = safe_json_parse(attrs.get("gen_ai.tool.definitions"))
+        for definition in definitions if isinstance(definitions, list) else []:
+            if isinstance(definition, dict) and definition.get("name"):
+                tools[definition["name"]] = ToolConfig(
+                    name=definition["name"],
+                    description=definition.get("description"),
+                    parameters=definition.get("parameters"),
+                )
 
         # Find all function indices
         indices = set()

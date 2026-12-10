@@ -5,6 +5,7 @@ import pytest
 
 from strands_evals.optimization import (
     Candidate,
+    DynamicSkillLibrary,
     FileText,
     Float,
     Int,
@@ -335,3 +336,33 @@ def test_a_reformatted_json_value_is_the_same_candidate(tmp_path):
     same = baseline.child(space, {"stop": '[ "a",\n"b" ]'}, origin=["text"], rationale="")
     assert same.id == baseline.id
     assert diff(space, baseline, same, root=tmp_path) == ""
+
+
+# a DynamicSkillLibrary's diff
+
+
+def _skill(name, body="Do the thing.\n"):
+    return f"---\nname: {name}\ndescription: Use when.\n---\n{body}"
+
+
+@pytest.fixture
+def curated(tmp_path):
+    library = tmp_path / "skills"
+    for name in ("triage", "billing"):
+        (library / name).mkdir(parents=True)
+        (library / name / "SKILL.md").write_text(_skill(name), newline="")
+    space = Space({"skills": DynamicSkillLibrary(library)})
+    return space, tmp_path
+
+
+def test_a_curated_librarys_diff_shows_created_removed_and_revised_skills(curated):
+    space, root = curated
+    skills = {"triage": _skill("triage", "Sort by severity first.\n"), "refunds": _skill("refunds")}
+    base = Candidate.baseline(space)
+    other = base.child(space, {"skills": json.dumps(skills)}, origin=["skills"], rationale="")
+    text = diff(space, base, other, root=root)
+    assert "--- a/skills/billing/SKILL.md\n+++ /dev/null\n" in text
+    assert "--- /dev/null\n+++ b/skills/refunds/SKILL.md\n" in text
+    assert "-Do the thing.\n+Sort by severity first.\n" in text
+    assert changed_values(space, base, other) == {}
+    assert diff(space, base, base, root=root) == ""

@@ -8,8 +8,10 @@ import pickle
 import shutil
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import botocore.exceptions
 import pytest
@@ -25,6 +27,8 @@ from strands_evals.optimization import (
     AtMost,
     Block,
     Budget,
+    Derived,
+    DynamicSkillLibrary,
     Evidence,
     FileText,
     FinalPick,
@@ -56,7 +60,7 @@ from strands_evals.optimization import (
     tunable,
 )
 from strands_evals.optimization.declaration.space import Space
-from strands_evals.optimization.optimizer import _same_name, _slots_used
+from strands_evals.optimization.optimizer import _executor_threads, _loop_executor_threads, _same_name, _slots_used
 from strands_evals.optimization.record.resume import load_state
 from strands_evals.optimization.record.run_directory import RunDirectory
 from strands_evals.optimization.result import _reports, _run_cost
@@ -66,6 +70,10 @@ from strands_evals.types.evaluation import NOT_APPLICABLE, EvaluationOutput
 from strands_evals.types.optimization import CaseSplit, Estimate, TrialRecord, TrialStatus
 from strands_evals.types.trace import InferenceSpan
 from tests.strands_evals.optimization.scripted_model import ScriptedModel
+
+# Many tests here call run_async with max_workers=64 on pytest's loop, whose default executor is smaller; their
+# rollouts use no threads. The tests of that warning record warnings with the "always" filter, which overrides this.
+pytestmark = pytest.mark.filterwarnings("ignore:the event loop's default executor:UserWarning")
 
 
 class Score(Evaluator):
@@ -197,6 +205,17 @@ def test_no_evaluators_and_no_objective():
         _optimizer(_experiment(evaluators=[]), objective=Minimize("tokens"), agent_failure_score=None)
 
 
+@pytest.mark.parametrize("range_", [(0, None), (0, 10)])
+def test_a_derived_cost_warns_like_a_usage_metric(range_):
+    # A crash's cost is computed from its real usage, bounded range or not.
+    cost = Derived("cost", lambda m: 0.001 * m["tokens"], range=range_)
+    with pytest.warns(UserWarning, match="every goal is a usage metric or a Derived metric"):
+        _optimizer(objective=Minimize(cost))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _optimizer(objective=Minimize(cost), constraints=[AtLeast("Score", 0.5)])
+
+
 def test_bad_name():
     with pytest.raises(ValueError, match="lowercase"):
         _optimizer(name="My Run")
@@ -251,6 +270,17 @@ def test_metrics_record_roles_ranges_and_effective_scale():
         "tokens": {"kind": "usage", "roles": ["objective"], "range": [0.0, None], "weight": 1.0, "scale": 1000.0},
     }
     assert config["constraints"] == ["Stars >= 3"]
+
+
+def test_a_derived_objective_resumes_by_its_name(tmp_path):
+    def build(name):
+        derived = Derived(name, lambda m: 1 - m["Score"], range=(0, 1))
+        return _optimizer(objective=Minimize(derived), constraints=[AtLeast("Score", 0.0)])._config()
+
+    reopened = RunDirectory.open(RunDirectory.create(tmp_path, build("miss")).root)
+    load_state(reopened, config=build("miss"))
+    with pytest.raises(ValueError, match="^objective changed: 'Minimize\\(miss\\)' -> 'Minimize\\(gap\\)'"):
+        load_state(reopened, config=build("gap"))
 
 
 def test_space_stores_text_as_a_hash():
@@ -359,6 +389,7 @@ async def test_the_baseline_is_saved_and_scored_on_train(tmp_path):
     assert [e["event"] for e in events] == ["config", "propose"] + ["trial"] * 8 + ["score"]
     assert events[1]["number"] == 0 and events[1]["origin"] == ["baseline"] and events[1]["parent_id"] is None
     assert events[-1]["rollouts"] == 8 and events[-1]["statuses"] == {"completed": 8}
+    assert "baseline_scales" not in events[-1]  # only a Pareto leaving a scale to the baseline records one
     assert {e["record"]["split"] for e in events if e["event"] == "trial"} == {"train"}
     assert optimizer._budget.spent == 8
 
@@ -422,6 +453,18 @@ async def test_a_goal_metric_never_measured_stops_at_setup(tmp_path):
     with pytest.raises(RuntimeError, match=r"goal metric\(s\) \['Grounded'\] have no value on any train case"):
         await optimizer._score_baseline()
     assert _events(optimizer)[-1]["reason"] == "setup"
+
+
+async def test_a_goal_metric_taken_out_on_every_case_stops_at_setup_with_the_reason(tmp_path):
+    cached = Derived("cached", lambda m: m["cache_read_tokens"], range=(0, None))
+    optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(), constraints=[AtMost(cached, 100)])
+    optimizer._setup()
+    with pytest.raises(
+        RuntimeError,
+        match=r"\['cached'\] have no value on any train case.*; first goal value taken out \(case\d+\): cached needs "
+        r"'cache_read_tokens', which this run has no value of$",
+    ):
+        await optimizer._score_baseline()
 
 
 async def test_build_task_gets_the_candidates_values(tmp_path):
@@ -561,6 +604,77 @@ def test_setup_warns_when_a_step_runs_in_batches(tmp_path):
     optimizer = _optimizer(base_dir=tmp_path)
     with pytest.warns(UserWarning, match=r"4 candidates x 8 train cases x 1 runs = 32 trials, but max_workers is 4"):
         optimizer._setup()
+
+
+# run() and the event loop's default executor
+
+
+def test_run_gives_its_loop_a_default_executor_wider_than_max_workers(tmp_path):
+    # 40 calls must all be in a thread at once: more than max_workers, and more than asyncio's default (at most 32)
+    n = 40
+    optimizer = _optimizer(base_dir=tmp_path, max_workers=5)
+    barrier = threading.Barrier(n, timeout=10)
+    threads = []
+
+    def wait():
+        threads.append(threading.current_thread())
+        barrier.wait()  # breaks unless all n calls are running at once
+
+    async def run_async():
+        await asyncio.gather(*(asyncio.to_thread(wait) for _ in range(n)))
+        return "done"
+
+    optimizer.run_async = run_async
+    assert optimizer.run() == "done"
+    assert not any(thread.is_alive() for thread in threads)  # the executor is shut down with the loop
+
+
+def test_run_does_not_warn_about_the_default_executor(tmp_path):
+    optimizer = _searching(
+        Block(Scripted({"temperature": 0.5}), "temperature"),
+        schedule=Alternate(),
+        base_dir=tmp_path,
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=1,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = optimizer.run()
+    assert isinstance(result, OptimizationResult)
+    assert not [w for w in caught if "default executor" in str(w.message)]
+
+
+async def test_run_async_warns_when_the_loops_default_executor_is_smaller_than_max_workers(tmp_path):
+    optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(InfrastructureError("sandbox down")), rerun_passes=0)
+    warning = (
+        r"default executor has \d+ threads but max_workers is 64: .*set_default_executor\(ThreadPoolExecutor\(256\)\)"
+    )
+    with pytest.warns(UserWarning, match=warning), pytest.raises(RuntimeError, match="unmeasured"):
+        await optimizer.run_async()
+
+
+def test_run_async_does_not_warn_once_the_loop_has_max_workers_threads(tmp_path):
+    optimizer = _quiet(base_dir=tmp_path, rollout_fn=_rollout(InfrastructureError("sandbox down")), rerun_passes=0)
+
+    async def main():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(64))
+        with pytest.raises(RuntimeError, match="unmeasured"):
+            await optimizer.run_async()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(main())
+    assert not [w for w in caught if "default executor" in str(w.message)]
+
+
+def test_executor_sizes():
+    assert [_executor_threads(n) for n in (1, 5, 32, 64)] == [32, 40, 256, 256]  # 8 per trial, 32 to 256
+    small = ThreadPoolExecutor(max_workers=3)
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=small)) == 3
+    # not created yet: asyncio will create ThreadPoolExecutor() with its default size
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=None)) == ThreadPoolExecutor()._max_workers
+    assert _loop_executor_threads(SimpleNamespace(_default_executor=object())) is None  # another kind of executor
+    assert _loop_executor_threads(object()) is None  # a loop that doesn't expose the attribute
 
 
 # the search loop
@@ -1268,6 +1382,30 @@ def _two_steps(*updates, **kwargs):
     )
 
 
+def _coolness():
+    """A derived objective and a floor on its evaluator (so setup doesn't warn): the coolest is the warmest."""
+    coolness = Derived("coolness", lambda m: 1.0 - m["Temperature"], range=(0, 1))
+    return {"objective": Minimize(coolness), "constraints": [AtLeast("Temperature", 0.0)]}
+
+
+async def test_a_derived_objective_is_fitted_picked_and_tested_like_an_evaluator(tmp_path):
+    coolness = Derived("coolness", lambda m: 1.0 - m["Temperature"], range=(0, 1))
+    with pytest.warns(UserWarning, match="every goal is a usage metric or a Derived metric"):
+        optimizer = _two_steps(
+            {"temperature": 0.5}, {"temperature": 1.0}, base_dir=tmp_path, objective=Minimize(coolness)
+        )
+    result = await optimizer.run_async()
+    assert optimizer._config()["metrics"] == {
+        "coolness": {"kind": "derived", "roles": ["objective"], "range": [0.0, 1.0]}
+    }
+    fits = [e for e in _events(optimizer) if e["event"] == "fit"]
+    assert fits[-1]["is_fitted"] and list(fits[-1]["diagnostics"]) == ["coolness"]
+    assert result.best.values["temperature"] == 1.0 and result.validation.estimates
+    assert result.test.difference["coolness"].mean_diff == pytest.approx(-1.0)
+    best = next(row for row in result.to_rows("proposal") if row["candidate_id"] == result.best.id)
+    assert best["train.coolness"] == 0.0 and best["estimate.coolness"] == pytest.approx(0.0, abs=0.1)
+
+
 async def test_the_end_phase_ships_the_best_finalist_and_writes_the_run_files(tmp_path):
     optimizer = _two_steps({"temperature": 0.5}, {"temperature": 1.0}, base_dir=tmp_path)
     result = await optimizer.run_async()
@@ -1715,6 +1853,18 @@ async def test_a_killed_run_resumes_to_the_same_result_spending_nothing_twice(tm
     assert resumed_optimizer._budget.spent == original_optimizer._budget.spent
     new_trials = sum(1 for e in _events_at(copy) if e["event"] == "trial") - trials_before
     assert new_trials == sum(1 for e in _events(original_optimizer) if e["event"] == "trial") - trials_before
+
+
+async def test_a_killed_run_with_a_derived_objective_computes_it_again_from_the_saved_trials(tmp_path):
+    original_optimizer = _default_search(tmp_path / "runs", **_coolness())
+    original = await original_optimizer.run_async()
+    copy = _killed(original_optimizer._run.root, tmp_path, lambda events: _index(events, "finalists"))
+    resumed_optimizer = _resume(copy, **_coolness())
+    resumed = await resumed_optimizer.run_async()
+    _assert_same(resumed, original)
+    assert resumed_optimizer._budget.spent == original_optimizer._budget.spent
+    baseline = resumed_optimizer._train[resumed.baseline_id]
+    assert all(case["coolness"] == 1.0 for case in baseline.metrics_by_case.values())  # temperature 0
 
 
 async def test_a_run_killed_after_setup_tells_the_baseline_once_on_resume(tmp_path):
@@ -3482,6 +3632,75 @@ async def test_pareto_ships_the_front_s_max_gain_member_and_tests_every_member(t
     )
 
 
+class Cost(Evaluator):
+    """An unbounded cost that grows with the agent's temperature: 3 at the baseline's 0.0."""
+
+    score_range = (0.0, None)
+
+    async def evaluate_async(self, evaluation_case):
+        return [EvaluationOutput(score=3 + 10 * float(evaluation_case.actual_output), test_pass=True, reason="c")]
+
+
+_COST_PARETO = Pareto(Maximize("Temperature"), Minimize("Cost"))
+
+
+def test_a_pareto_scale_left_to_the_baseline_is_stored_as_none():
+    experiment = _experiment(evaluators=[Temperature(), Cost()])
+    optimizer = _optimizer(experiment, objective=Pareto(Maximize("Temperature"), Minimize("Cost"), Minimize("tokens")))
+    metrics = optimizer._config()["metrics"]
+    assert (metrics["Temperature"]["scale"], metrics["Cost"]["scale"], metrics["tokens"]["scale"]) == (1.0, None, None)
+
+
+async def test_the_baseline_sets_the_scale_a_pareto_leaves_to_it(tmp_path):
+    optimizer = _quiet(
+        experiment=_experiment(evaluators=[Temperature(), Cost()]),
+        base_dir=tmp_path,
+        rollout_fn=_temperature_rollout,
+        objective=_COST_PARETO,
+    )
+    optimizer._setup()
+    scores = await optimizer._score_baseline()
+    # Cost's scale is the baseline's mean, 3, so the baseline at temperature 0 is (0 - 3 / 3) / 2.
+    assert optimizer._criteria.baseline_scales == {"Cost": 3.0}
+    assert scores.objective == pytest.approx(-0.5)
+    assert optimizer._criteria.objective_value({"Temperature": 1.0, "Cost": 13.0}) == pytest.approx((1 - 13 / 3) / 2)
+    event = _events(optimizer)[-1]
+    assert event["event"] == "score" and event["baseline_scales"] == {"Cost": 3.0}
+    assert all(v == pytest.approx(-0.5) for runs in event["objective_by_run"].values() for v in runs)
+
+
+@pytest.mark.parametrize("where", ["during setup", "mid-iteration"])
+async def test_a_resumed_run_sets_the_same_baseline_scale(tmp_path, where):
+    experiment = _experiment(evaluators=[Temperature(), Cost()])
+    original_optimizer = _optimizer(
+        experiment,
+        rollout_fn=_temperature_rollout,
+        objective=_COST_PARETO,
+        max_workers=64,
+        base_dir=tmp_path / "runs",
+        proposals_per_iteration=2,
+        budget=Budget(max_iterations=4),
+    )
+    original = await original_optimizer.run_async()
+    cuts = {
+        "during setup": lambda events: _index(events, "trial", nth=3),
+        "mid-iteration": lambda events: _index(events, "score", after=_index(events, "iteration_end", nth=2)),
+    }
+    copy = _killed(original_optimizer._run.root, tmp_path, cuts[where])
+    killed = 1 + sum(1 for e in _events_at(copy) if e["event"] == "iteration_end")
+    resumed_optimizer = Optimizer.resume(
+        copy, experiment=experiment, factory=create_agent, rollout_fn=_temperature_rollout, objective=_COST_PARETO
+    )
+    resumed = await resumed_optimizer.run_async()
+    _assert_same(resumed, original, rerun=killed if where == "mid-iteration" else None)
+    assert resumed_optimizer._criteria.baseline_scales == original_optimizer._criteria.baseline_scales == {"Cost": 3.0}
+    # Recorded on the baseline's train score and no other event, in both logs (the resumed one scores the
+    # baseline again only when the cut left no closed iteration).
+    for events in (_events(original_optimizer), _events_at(copy)):
+        recorded = [(e["candidate_id"], e["split"], e["baseline_scales"]) for e in events if "baseline_scales" in e]
+        assert recorded == [(original.baseline_id, "train", {"Cost": 3.0})]
+
+
 async def test_pareto_a_test_report_the_budget_skipped_names_the_budget_for_every_front_member(tmp_path):
     def shared():
         """What the run and its resumes are given alike (fresh proposers each time)."""
@@ -3906,3 +4125,114 @@ async def test_a_baseline_guard_outside_the_baselines_noise_doesnt_warn(tmp_path
         warnings.simplefilter("always")
         await optimizer.run_async()
     assert not [w for w in caught if "(baseline" in str(w.message)]
+
+
+# a DynamicSkillLibrary: the whole library as one value
+
+
+class Curator(Proposer):
+    """Adds one skill to the parent's library per patch, named after the iteration."""
+
+    kinds = frozenset({"skills"})
+
+    async def propose(self, request):
+        patches = []
+        for i in range(request.n):
+            skills = json.loads(request.parent.values["skills"])
+            name = f"skill-{request.iteration}-{request.redraw}-{i}"
+            skills[name] = f"---\nname: {name}\ndescription: Use when.\n---\nDo.\n"
+            patches.append(Patch(updates={"skills": json.dumps(skills)}, rationale=f"add {name}"))
+        return patches
+
+    def observe(self, observation):
+        pass
+
+
+def _curated_factory(library):
+    @tunable(skills=DynamicSkillLibrary(library))
+    def create(skills):
+        return skills
+
+    return create
+
+
+async def _count_skills(agent_factory, case):
+    """The output is a tenth of the number of skills the agent's library holds, so more skills score higher."""
+    skills = agent_factory()
+    return str(len([p for p in skills.iterdir() if (p / "SKILL.md").is_file()]) / 10)
+
+
+def _curating(tmp_path, **kwargs):
+    library = tmp_path / "skills"
+    if not library.exists():
+        (library / "triage").mkdir(parents=True)
+        (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    return Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        _curated_factory(library),
+        rollout_fn=_count_skills,
+        search=Search([Block(Curator(), "skills")]),
+        budget=Budget(max_iterations=2),
+        proposals_per_iteration=1,
+        max_workers=64,
+        **kwargs,
+    )
+
+
+async def test_a_curated_library_is_searched_through_its_values(tmp_path):
+    optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
+    result = await optimizer.run_async()
+    # Each version holds one more skill than its parent, so the last scores highest and ships.
+    assert len(result.candidates) == 3 and result.best.id == list(result.candidates)[-1]
+    assert sorted(json.loads(result.best.values["skills"])) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    assert "skills/skill-2-0-0/SKILL.md\n" in result.best.diff() and result.best.changed == {}
+    copy = optimizer.run_dir / "candidates" / result.best.id / "optimization_files"
+    assert sorted(p.parent.name for p in copy.rglob("SKILL.md")) == ["skill-1-0-0", "skill-2-0-0", "triage"]
+    # run.json records the default as a hash, as for text.
+    (info,) = json.loads((optimizer.run_dir / "run.json").read_text())["space"]
+    assert info["kind"] == "skills" and set(info["default"]) == {"sha256", "length"}
+
+
+async def test_a_killed_curated_run_resumes_to_the_same_result(tmp_path):
+    original_optimizer = _curating(tmp_path, base_dir=tmp_path / "runs")
+    original = await original_optimizer.run_async()
+    copy = _killed(original_optimizer.run_dir, tmp_path, lambda events: _index(events, "iteration_end"))
+    resumed_optimizer = Optimizer.resume(
+        copy,
+        experiment=_experiment(evaluators=[Temperature()]),
+        factory=_curated_factory(tmp_path / "skills"),
+        rollout_fn=_count_skills,
+        search=Search([Block(Curator(), "skills")]),
+    )
+    resumed = await resumed_optimizer.run_async()
+    assert list(resumed.candidates) == list(original.candidates)
+    assert resumed.best.id == original.best.id and resumed.best.diff() == original.best.diff()
+
+
+async def test_build_task_gets_a_workspace_for_a_curated_library_alone(tmp_path):
+    library = tmp_path / "skills"
+    (library / "triage").mkdir(parents=True)
+    (library / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    seen = []
+
+    def build_task(ctx):
+        seen.append((ctx.workspace, ctx.resolve("skills")))
+
+        async def task(case):
+            return "0.1"
+
+        return task
+
+    optimizer = Optimizer(
+        _experiment(evaluators=[Temperature()]),
+        build_task=build_task,
+        space={"skills": DynamicSkillLibrary(library)},
+        search=Search([Block(Curator(), "skills")]),
+        budget=Budget(max_iterations=1),
+        proposals_per_iteration=1,
+        max_workers=64,
+        base_dir=tmp_path / "runs",
+    )
+    await optimizer._start()
+    workspace, resolved = seen[0]
+    assert workspace is not None and resolved.is_relative_to(workspace)

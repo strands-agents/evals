@@ -6,8 +6,9 @@ from typing_extensions import Any
 
 from ..tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
-from ._judge_tools import JudgeToolGuard
-from .evaluator import Evaluator
+from ._judge_tools import JudgeToolGuard, serializable_tools
+from ._trace_index import TraceIndex
+from .evaluator import DisclosureMode, Evaluator
 from .prompt_templates.case_prompt_template import compose_test_prompt
 from .prompt_templates.prompt_templates import judge_trajectory_template_tools as SYSTEM_PROMPT
 
@@ -37,19 +38,53 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
         include_inputs: bool = True,
         name: str | None = None,
         tools: list[Any] | None = None,
+        disclosure: DisclosureMode = "never",
     ):
         super().__init__(name=name)
         self.rubric = rubric
         self.trajectory_description = trajectory_description
         self.model = model
         self.include_inputs = include_inputs
-        self._tools: list[str | dict[str, str] | Any] = [
-            exact_match_scorer,
-            in_order_match_scorer,
-            any_order_match_scorer,
-            *(tools or []),
-        ]
+        self._user_tools = tools
         self.system_prompt = system_prompt
+        self.disclosure = self._validate_disclosure(disclosure)
+
+    @property
+    def _tools(self) -> list[str | dict[str, str] | Any]:
+        """The judge's tools: the built-in scorers, then `tools`, read at each call so an in-place change counts."""
+        return [exact_match_scorer, in_order_match_scorer, any_order_match_scorer, *(self._user_tools or [])]
+
+    @property
+    def tools(self) -> list[Any] | None:
+        """User-supplied additional tools for the evaluator agent.
+
+        Excludes the built-in exact/in-order/any-order match scorers in `_tools`: those
+        are always active and are not part of what the caller passed in, so `to_dict()`
+        below only serializes tools from this property. Only tools that can be written as
+        valid JSON in a utf-8 file survive `to_dict()`; the rest are skipped with a warning
+        and must be re-attached after `from_dict()`.
+        """
+        return self._user_tools
+
+    @tools.setter
+    def tools(self, value: list[Any] | None) -> None:
+        self._user_tools = value
+
+    def to_dict(self) -> dict:
+        """
+        Convert the evaluator into a dictionary.
+
+        Returns:
+            dict: A dictionary containing the evaluator's information. Includes only
+            user-supplied tools that can be written as valid JSON in a utf-8 file. Tools
+            that cannot (decorated functions, NaN or Infinity floats, strings with
+            unpaired surrogates) are skipped with a warning and must be re-attached after
+            `from_dict()`.
+        """
+        _dict = super().to_dict()
+        if kept := serializable_tools(self._user_tools):
+            _dict["tools"] = kept
+        return _dict
 
     def update_trajectory_description(self, new_description: dict) -> None:
         """
@@ -70,18 +105,15 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
         Returns:
             The results of the evaluation as EvaluationOutput.
         """
+        evaluation_prompt, disclosure_tools = self._render_with_disclosure(
+            evaluation_case, lambda idx: self._compose(evaluation_case, idx)
+        )
         evaluator_agent = Agent(
             model=self.model,
             system_prompt=self.system_prompt,
-            tools=self._tools,
+            tools=[*self._tools, *disclosure_tools],
             callback_handler=None,
             plugins=[JudgeToolGuard()],
-        )
-        evaluation_prompt = compose_test_prompt(
-            evaluation_case=evaluation_case,
-            rubric=self.rubric,
-            include_inputs=self.include_inputs,
-            uses_trajectory=True,
         )
         result = evaluator_agent(evaluation_prompt, structured_output_model=EvaluationOutput)
         return [cast(EvaluationOutput, result.structured_output)]
@@ -96,18 +128,27 @@ class TrajectoryEvaluator(Evaluator[InputT, OutputT]):
         Returns:
             The results of the evaluation as EvaluationOutput.
         """
+        evaluation_prompt, disclosure_tools = self._render_with_disclosure(
+            evaluation_case, lambda idx: self._compose(evaluation_case, idx)
+        )
         evaluator_agent = Agent(
             model=self.model,
             system_prompt=self.system_prompt,
-            tools=self._tools,
+            tools=[*self._tools, *disclosure_tools],
             callback_handler=None,
             plugins=[JudgeToolGuard()],
         )
-        evaluation_prompt = compose_test_prompt(
+        result = await evaluator_agent.invoke_async(evaluation_prompt, structured_output_model=EvaluationOutput)
+        return [cast(EvaluationOutput, result.structured_output)]
+
+    def _compose(self, evaluation_case: EvaluationData[InputT, OutputT], trace_index: TraceIndex | None) -> str:
+        """Compose the trajectory judge prompt, substituting the trace overview on overflow."""
+        override = self._disclosed_trace_section(trace_index) if trace_index is not None else None
+        return compose_test_prompt(
             evaluation_case=evaluation_case,
             rubric=self.rubric,
             include_inputs=self.include_inputs,
             uses_trajectory=True,
+            trajectory_description=self.trajectory_description,
+            trajectory_override=override,
         )
-        result = await evaluator_agent.invoke_async(evaluation_prompt, structured_output_model=EvaluationOutput)
-        return [cast(EvaluationOutput, result.structured_output)]

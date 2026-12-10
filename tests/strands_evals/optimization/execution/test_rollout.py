@@ -16,7 +16,7 @@ from strands.types.exceptions import EventLoopException, ModelThrottledException
 
 from strands_evals import Case, Experiment
 from strands_evals.evaluators import Evaluator
-from strands_evals.optimization import InfrastructureError, TextValue, tunable
+from strands_evals.optimization import InfrastructureError, TextValue, Usage, tunable
 from strands_evals.optimization.declaration.tunable import _FactoryArgumentError
 from strands_evals.optimization.execution.rollout import (
     TrialLog,
@@ -440,6 +440,70 @@ async def test_no_agent_spans_means_no_trajectory(traces):
         "output": "no agent here",
         "trajectory": None,
     }
+
+
+REPORTED_USAGE = Usage(
+    tokens=1500,
+    input_tokens=1200,
+    output_tokens=300,
+    cache_read_tokens=1000,
+    cache_write_tokens=None,
+    model_calls=4,
+    seconds=12.5,
+    models=["remote-model"],
+)
+
+
+async def test_should_record_the_returned_counts_when_a_task_reports_usage(traces):
+    log = TrialLog()
+
+    async def remote(case):
+        return {"output": "done remotely", "usage": REPORTED_USAGE}
+
+    out = await _run(instrument(remote, log, traces), _case(), traces)
+
+    usage = log.records()["case-1"].usage
+    assert usage.model_copy(update={"seconds": REPORTED_USAGE.seconds}) == REPORTED_USAGE
+    assert out["output"] == "done remotely"
+
+
+async def test_should_keep_the_measured_seconds_when_a_task_reports_usage(traces):
+    log = TrialLog()
+
+    async def remote(case):
+        await asyncio.sleep(0.05)
+        return {"output": "done remotely", "usage": REPORTED_USAGE}
+
+    await _run(instrument(remote, log, traces), _case(), traces)
+
+    assert 0.05 <= log.records()["case-1"].usage.seconds < REPORTED_USAGE.seconds
+
+
+async def test_should_record_the_returned_usage_instead_of_the_span_sum_when_the_task_also_runs_an_agent(traces):
+    log = TrialLog()
+    build = _agent_factory()
+
+    async def mixed(case):
+        await build().invoke_async(case.input)
+        return {"output": "x", "usage": REPORTED_USAGE}
+
+    await _run(instrument(mixed, log, traces), _case(), traces)
+
+    usage = log.records()["case-1"].usage
+    assert usage.model_copy(update={"seconds": REPORTED_USAGE.seconds}) == REPORTED_USAGE
+
+
+async def test_should_stop_the_run_when_a_task_returns_usage_that_is_not_a_usage(traces):
+    log = TrialLog()
+
+    async def wrong(case):
+        return {"output": "x", "usage": {"tokens": 5}}
+
+    with pytest.raises(TypeError, match="Usage"):
+        await _run(instrument(wrong, log, traces), _case(), traces)
+
+    assert isinstance(log.setup_error, TypeError)
+    assert log.records() == {}
 
 
 async def test_an_agent_failure_is_logged_and_raised(traces):

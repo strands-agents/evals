@@ -41,10 +41,9 @@ class Thompson(Proposer):
     A metric the fit flagged (`fit.flagged`) is left out of the draw: a flagged objective term doesn't move
     the pick, and a flagged constraint isn't drawn against (the ranking still judges it on measured means).
     With no fit, every objective term flagged, or a flagged name that isn't a goal metric, a fresh
-    combination at random. With
-    none fresh, every combination is a choice: the draw's best measured one is a duplicate, which the
-    optimizer redraws, and a `Nested` opener opens its round on, so Thompson keeps choosing which structure
-    to refine. `[]` only when no block key is active under the parent's choices.
+    combination at random. With none fresh, every combination is a choice: the draw's best measured one is a duplicate,
+    which the optimizer redraws, and a `Nested` opener opens its round on, so Thompson keeps choosing which structure to
+    refine. `[]` only when no block key is active under the parent's choices.
 
     `random_weights=True` (default): with two or more objectives (`WeightedSum` or `Pareto`), each draw
     weighs them with fresh Dirichlet(1, ..., 1) weights, each term oriented and divided by its metric

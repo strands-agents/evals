@@ -1,5 +1,6 @@
 import asyncio
 import errno
+from types import SimpleNamespace
 
 import botocore.exceptions as botocore_errors
 import pytest
@@ -17,6 +18,59 @@ AGENT = TrialStatus.AGENT_FAILURE
 
 def _client_error(code: str) -> ClientError:
     return ClientError({"Error": {"Code": code, "Message": "boom"}}, "ConverseStream")
+
+
+class _StatusError(Exception):
+    """An OpenAI-, Anthropic- or LiteLLM-style error: the status on the error."""
+
+    def __init__(self, status_code: int):
+        super().__init__(f"status {status_code}")
+        self.status_code = status_code
+
+
+class _ResponseError(Exception):
+    """An httpx-style error: the status on the response."""
+
+    def __init__(self, status_code: int):
+        super().__init__(f"status {status_code}")
+        self.response = SimpleNamespace(status_code=status_code)
+
+
+class _GoogleError(Exception):
+    """A Google client's error: the status in `code`, which other errors use for other things."""
+
+    def __init__(self, code: int):
+        super().__init__(f"code {code}")
+        self.code = code
+
+
+class APIConnectionError(Exception):  # matched by name: the client packages are optional
+    pass
+
+
+class APITimeoutError(APIConnectionError):
+    pass
+
+
+class TransportError(Exception):  # httpx's base for a timeout, a failed connection, or a dropped stream
+    pass
+
+
+class TimeoutException(TransportError):
+    pass
+
+
+class ReadTimeout(TimeoutException):
+    pass
+
+
+def _requests_connection_error() -> type[OSError]:
+    """`requests.exceptions.ConnectionError`: an `OSError` named like the builtin, not a subclass of it."""
+
+    class ConnectionError(OSError):  # noqa: A001 - the point is the name
+        pass
+
+    return ConnectionError
 
 
 CASES = [
@@ -82,6 +136,23 @@ CASES = [
         id="EventStreamError-modelStreamErrorException",
     ),
     pytest.param(_client_error("ValidationException"), AGENT, id="ClientError-ValidationException"),
+    # Another model client's error: by HTTP status, else by the class name of a lost connection or a timeout.
+    pytest.param(_StatusError(429), INFRASTRUCTURE, id="http-429"),
+    pytest.param(_StatusError(408), INFRASTRUCTURE, id="http-408"),
+    pytest.param(_StatusError(409), INFRASTRUCTURE, id="http-409"),
+    pytest.param(_StatusError(503), INFRASTRUCTURE, id="http-503"),
+    pytest.param(_StatusError(400), AGENT, id="http-400"),
+    pytest.param(_ResponseError(502), INFRASTRUCTURE, id="http-response-502"),
+    pytest.param(_ResponseError(404), AGENT, id="http-response-404"),
+    pytest.param(_GoogleError(429), INFRASTRUCTURE, id="google-code-429"),
+    pytest.param(_GoogleError(404), AGENT, id="google-code-404"),
+    pytest.param(_GoogleError(3), AGENT, id="google-code-not-http"),
+    pytest.param(APIConnectionError("lost"), INFRASTRUCTURE, id="APIConnectionError"),
+    pytest.param(APITimeoutError("slow"), INFRASTRUCTURE, id="APITimeoutError-subclass"),
+    pytest.param(ReadTimeout("stalled"), INFRASTRUCTURE, id="httpx-ReadTimeout-under-TransportError"),
+    pytest.param(ConnectionResetError("reset"), INFRASTRUCTURE, id="builtin-ConnectionResetError"),
+    pytest.param(_requests_connection_error()("refused"), INFRASTRUCTURE, id="requests-ConnectionError"),
+    pytest.param(TimeoutError("deadline"), AGENT, id="builtin-TimeoutError-is-the-users-deadline"),
     pytest.param(ValueError("bad output"), AGENT, id="ValueError"),
     pytest.param(asyncio.TimeoutError(), AGENT, id="user-deadline"),
     pytest.param(KeyError("missing"), AGENT, id="KeyError"),
