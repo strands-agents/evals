@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import math
+import numbers
 import statistics
+import warnings
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Literal
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Literal, TypeVar
 
 from scipy import stats
 
@@ -25,9 +28,10 @@ from ...types.optimization import (
     Usage,
     near,
 )
-from .metrics import USAGE_METRICS, MetricRegistry
+from .metrics import USAGE_METRICS, Derived, MetricRegistry
 
-MetricTarget = str | Evaluator | type[Evaluator]
+MetricTarget = str | Evaluator | type[Evaluator] | Derived
+_BoundT = TypeVar("_BoundT", bound="_Bound")
 
 
 @dataclass(frozen=True, init=False)
@@ -37,24 +41,28 @@ class _Direction:
     metric: str
     weight: float
     scale: float | None
+    derived: Derived | None = field(default=None, compare=False, repr=False)
 
     def __init__(self, target: MetricTarget, /, *, weight: float = 1.0, scale: float | None = None):
         """Name the metric; an evaluator instance resolves via `get_name()`, a class via `get_type_name()`.
 
-        Names are checked against the run's evaluators when the `Optimizer` is built.
+        Names are checked against the run's evaluators when the `Optimizer` is built. A `Derived` target is
+        named by its `name` and kept as `derived`, so `Criteria` registers it.
 
         Args:
-            target: A metric name, an evaluator class, or an evaluator instance.
+            target: A metric name, an evaluator class, an evaluator instance, or a `Derived` metric.
             weight: Relative importance inside `WeightedSum` or `Pareto`.
             scale: The size of a meaningful change, so metrics in different units combine; None means the
-                metric's range width (1.0 for a 0-1 evaluator). An unbounded metric (every usage metric)
-                inside `WeightedSum` or `Pareto` needs it.
+                metric's range width (1.0 for a 0-1 evaluator). For an unbounded metric (every usage metric),
+                None inside `Pareto` means the baseline's train mean (its absolute value); inside `WeightedSum`
+                such a metric needs `scale=`.
 
         Raises:
             TypeError: `weight` or `scale` is not a number.
             ValueError: `weight` or `scale` is not a finite number > 0.
         """
         object.__setattr__(self, "metric", _metric_name(target))
+        object.__setattr__(self, "derived", target if isinstance(target, Derived) else None)
         object.__setattr__(self, "weight", _positive("weight", weight))
         object.__setattr__(self, "scale", None if scale is None else _positive("scale", scale))
 
@@ -91,13 +99,13 @@ class _Combination:
 
         Raises:
             TypeError: No objectives, or one that isn't a `Maximize` / `Minimize`.
-            ValueError: The same target string twice, or, with two or more objectives, a usage metric name
-                without `scale=`. `Criteria`
-                repeats both checks on resolved names and ranges (an evaluator with an unbounded
-                `score_range`, `"Helpfulness"` next to `HelpfulnessEvaluator`).
+            ValueError: The same target string twice, or, in a `WeightedSum` of two or more objectives, a usage
+                metric name without `scale=`. `Criteria` repeats both checks on resolved names and ranges (an evaluator
+                with an unbounded `score_range`, `"Helpfulness"` next to `HelpfulnessEvaluator`).
         """
-        # A combination of one objective is that objective, so it needs no scale to combine with others.
-        _check_terms(type(self).__name__, objectives, need_scale=len(objectives) > 1)
+        # A combination of one objective is that objective, so it needs no scale to combine with others; a Pareto
+        # takes an unbounded metric's scale from the baseline.
+        _check_terms(type(self).__name__, objectives, need_scale=len(objectives) > 1 and not isinstance(self, Pareto))
         object.__setattr__(self, "objectives", tuple(objectives))
 
     def __str__(self) -> str:
@@ -114,9 +122,13 @@ class WeightedSum(_Combination):
     `Minimize("tokens")`) is its oriented value / scale.
     `WeightedSum(Maximize("Helpfulness"), Minimize("tokens", scale=1000))` makes 1,000 tokens worth
     as much as the whole 0-1 Helpfulness range. Per case, N/A evaluator terms drop and the remaining
-    evaluator weights are rescaled to the same total; usage terms are never rescaled. All evaluator
-    terms N/A, or any usage term unmeasured, leaves the case unmeasured. A `WeightedSum` of one
-    objective is that objective.
+    evaluator weights are rescaled to the same total; usage terms, `Derived` terms, and evaluator terms with
+    no worst end (a `score_range` open on the worse side) are never rescaled. All the other evaluator terms
+    N/A, or any usage, `Derived`, or no-worst-end term unmeasured, leaves the case unmeasured. A crashed run
+    has no value for an evaluator with no worst end (unless `agent_failure_score` is a number), so it leaves
+    that run and its case's objective unmeasured, and a case whose every run crashed leaves the candidate
+    ineligible. An unbounded metric needs `scale=`, the exchange rate between the terms. A `WeightedSum` of
+    one objective is that objective.
     """
 
 
@@ -127,8 +139,14 @@ class Pareto(_Combination):
     no other one beats on every objective. Candidates are ranked by the weighted gain, `WeightedSum`'s value
     with each objective's own `weight` and `scale`, and the champion is the validated front's highest-gain
     member (the baseline when nothing feasible beats it); every front member is tested against the
-    baseline. Constraints only filter candidates; they are never front dimensions. A `Pareto` of one
-    objective is that objective.
+    baseline. Constraints only filter candidates; they are never front dimensions. An unbounded metric
+    given without `scale=` (`Minimize("tokens")`) takes as its scale the absolute value of the baseline's
+    mean on train, set once when the baseline is scored (1 when that mean is 0). The front doesn't depend
+    on scales, but the ranking and the champion do: with equal weights, using 10% more tokens than the
+    baseline counts as much as 0.1 of a 0-1 score. Give `scale=` to set that exchange rate yourself, and
+    always for a metric that can be negative or positive (a `score_range` reaching below and above 0),
+    whose baseline mean can be near 0 and make its term outweigh the others. A `Pareto` of one objective is
+    that objective.
     """
 
 
@@ -137,38 +155,135 @@ Objective = Maximize | Minimize | WeightedSum | Pareto
 
 @dataclass(frozen=True, init=False)
 class _Bound:
-    """A bound on one metric's mean; during the search it only ranks, at the final pick it decides."""
+    """A bound on one metric's mean; during the search it only ranks, at the final pick it decides.
+
+    The bound is a number, or is set from the baseline's measured mean: on train once the baseline is scored, for
+    the search, and again on validation for the final pick; plus `baseline_offset`, or times `baseline_ratio` (for
+    metrics that are > 0). A constraint counts as met only at P(met) >= `feasibility_threshold`, so leave room for
+    noise between the baseline and its bound.
+
+    Attributes:
+        metric: The metric's name.
+        baseline_offset: Added to the baseline's mean; None for a fixed bound or a ratio.
+        baseline_ratio: Multiplies the baseline's mean; None for a fixed bound or an offset.
+        baseline: The baseline's mean the bound was set from; None for a fixed bound, or before it is set.
+    """
 
     metric: str
-    bound: float
+    baseline_offset: float | None
+    baseline_ratio: float | None
+    baseline: float | None
+    _bound: float | None
+    derived: Derived | None = field(default=None, compare=False, repr=False)
 
-    def __init__(self, target: MetricTarget, /, bound: float):
-        """Name the metric as in `Maximize`.
+    def __init__(
+        self,
+        target: MetricTarget,
+        /,
+        bound: float | None = None,
+        *,
+        baseline_offset: float | None = None,
+        baseline_ratio: float | None = None,
+    ):
+        """Name the metric as in `Maximize`, and give exactly one of `bound`, `baseline_offset`, `baseline_ratio`.
 
         Args:
-            target: A metric name, an evaluator class, or an evaluator instance.
+            target: A metric name, an evaluator class, an evaluator instance, or a `Derived` metric.
             bound: The limit on the mean; by position or keyword (`AtMost("tokens", bound=4000)`).
+            baseline_offset: The limit is the baseline's mean plus this (negative for below it).
+            baseline_ratio: The limit is the baseline's mean times this, > 0.
 
         Raises:
-            TypeError: `bound` is not a finite number.
+            TypeError: Not exactly one of the three is given, or the one given is not a finite number.
+            ValueError: `baseline_ratio` is not > 0.
         """
-        if isinstance(bound, bool) or not isinstance(bound, (int, float)) or not math.isfinite(bound):
-            raise TypeError(f"{type(self).__name__} bound must be a finite number, got {bound!r}")
+        name = type(self).__name__
+        given = {
+            k: v
+            for k, v in (("bound", bound), ("baseline_offset", baseline_offset), ("baseline_ratio", baseline_ratio))
+            if v is not None
+        }
+        if len(given) != 1:
+            raise TypeError(
+                f"{name} takes exactly one of bound, baseline_offset, baseline_ratio, got "
+                f"{', '.join(given) if given else 'none'}"
+            )
+        ((kind, value),) = given.items()
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise TypeError(f"{name} {kind} must be a finite number, got {value!r}")
+        if kind == "baseline_ratio" and value <= 0:
+            raise ValueError(f"{name} baseline_ratio must be > 0, got {value!r}")
         object.__setattr__(self, "metric", _metric_name(target))
-        object.__setattr__(self, "bound", float(bound))
+        object.__setattr__(self, "derived", target if isinstance(target, Derived) else None)
+        object.__setattr__(self, "baseline_offset", float(value) if kind == "baseline_offset" else None)
+        object.__setattr__(self, "baseline_ratio", float(value) if kind == "baseline_ratio" else None)
+        object.__setattr__(self, "baseline", None)
+        object.__setattr__(self, "_bound", float(value) if kind == "bound" else None)
+
+    @property
+    def bound(self) -> float:
+        """The limit on the mean.
+
+        Raises:
+            RuntimeError: The bound is set from the baseline, which hasn't been scored yet.
+        """
+        if self._bound is None:
+            raise RuntimeError(f"{self}: the bound is set from the baseline's mean, which hasn't been measured yet")
+        return self._bound
+
+    @property
+    def is_relative(self) -> bool:
+        """The bound is set from the baseline (`baseline_offset` or `baseline_ratio`)."""
+        return self.baseline_offset is not None or self.baseline_ratio is not None
+
+    def at_baseline(self: _BoundT, mean: float) -> _BoundT:
+        """This constraint with its bound set from the baseline's mean; a fixed bound is returned as is."""
+        if not self.is_relative:
+            return self
+        if self.baseline_offset is not None:
+            bound = mean + self.baseline_offset
+        else:
+            assert self.baseline_ratio is not None
+            bound = mean * self.baseline_ratio
+        return self._copy(baseline=float(mean), _bound=float(bound))
+
+    def _copy(self: _BoundT, **fields: object) -> _BoundT:
+        clone = object.__new__(type(self))
+        for name in ("metric", "baseline_offset", "baseline_ratio", "baseline", "_bound", "derived"):
+            object.__setattr__(clone, name, fields.get(name, getattr(self, name)))
+        return clone
 
     def __str__(self) -> str:
-        """E.g. `"tokens <= 4000"`; stored in `run.json`."""
+        """E.g. `"tokens <= 4000"`, `"tokens <= baseline * 1.2"`, or once set `"tokens <= 1800 (baseline 1500 * 1.2)"`.
+
+        The unset form is stored in `run.json`.
+        """
         operator = "<=" if isinstance(self, AtMost) else ">="
-        return f"{self.metric} {operator} {_number(self.bound)}"
+        if not self.is_relative:
+            return f"{self.metric} {operator} {_number(self.bound)}"
+        if self.baseline_ratio is not None:
+            relation = f"* {_number(self.baseline_ratio)}"
+        else:
+            offset = self.baseline_offset
+            assert offset is not None
+            relation = f"{'-' if offset < 0 else '+'} {_number(abs(offset))}"
+        if self._bound is None:
+            return f"{self.metric} {operator} baseline {relation}"
+        return f"{self.metric} {operator} {self._bound:.6g} (baseline {self.baseline:.6g} {relation})"
 
 
 class AtMost(_Bound):
-    """The metric's mean must not exceed `bound`, e.g. `AtMost("tokens", 4000)`."""
+    """The metric's mean must not exceed the bound.
+
+    E.g. `AtMost("tokens", 4000)`, or set from the baseline: `AtMost("tokens", baseline_ratio=1.2)`.
+    """
 
 
 class AtLeast(_Bound):
-    """The metric's mean must not fall below `bound`, e.g. `AtLeast("Correctness", 0.8)`."""
+    """The metric's mean must not fall below the bound.
+
+    E.g. `AtLeast("Correctness", 0.8)`, or set from the baseline: `AtLeast("Correctness", baseline_offset=-0.1)`.
+    """
 
 
 Constraint = AtMost | AtLeast
@@ -178,20 +293,24 @@ Constraint = AtMost | AtLeast
 class _Term:
     """One objective term, resolved: its metric, direction, weight in the combination, scale, and offset.
 
-    `is_usage` marks a usage metric (tokens, seconds, ...): when another term is missing on a case, its
-    weight is never rescaled, and when it is missing itself, the case is left unmeasured.
+    `is_required` marks a term a case can't be valued without: a usage metric (tokens, seconds, ...), a
+    `Derived` metric, or an evaluator whose range has no end on its worse side. When another term is missing
+    on a case, its weight is never rescaled, and when it is missing itself, the case is left unmeasured. Only
+    the other evaluator terms are dropped on a case.
 
     `offset` is the term's oriented worst end (the range's low end under `Maximize`, minus its high end
     under `Minimize`), subtracted before dividing by `scale`, so every bounded term of a combination
     spans 0 at worst to 1 at best (with the default scale). 0 for a lone objective and for a term whose
-    worst end is unbounded (usage metrics under `Minimize`).
+    worst end is unbounded (usage metrics under `Minimize`, evaluators open on their worse side).
+
+    `scale` is None for a term that takes the baseline's mean, until `Criteria.set_baseline_scales` sets it.
     """
 
     metric: str
     maximize: bool
     weight: float
-    scale: float
-    is_usage: bool
+    scale: float | None
+    is_required: bool
     offset: float = 0.0
 
 
@@ -199,15 +318,18 @@ class Criteria:
     """The objective plus the constraints; names resolve through the registry at construction.
 
     Attributes:
-        objective: What to optimize, the default filled in, every metric name resolved.
+        objective: What to optimize, the default filled in, every metric name resolved (a `Derived` metric to
+            its name; `registry` holds it).
         constraints: The constraints, metric names resolved.
-        registry: The run's metric registry.
+        registry: The run's metric registry, with the goals' `Derived` metrics added.
         agent_failure_score: What an `agent_failure` run's evaluator metrics count as.
         feasibility_threshold: The P(met) threshold a constraint needs to count as met (not a fraction of cases);
             read by the ranking, the candidate label, and the final pick.
         goal_metrics: The metrics the score model fits, one model each: the objective's metrics, then the
             constraints' metrics, each once, in that order.
         is_pareto: The objective is a `Pareto` of two or more objectives, so the end phase works from the front.
+        baseline_scaled_metrics: Under a `Pareto`, its unbounded metrics given without `scale=`, whose scales
+            `set_baseline_scales` sets from the baseline; empty otherwise.
     """
 
     objective: Objective
@@ -217,6 +339,7 @@ class Criteria:
     feasibility_threshold: float
     goal_metrics: tuple[str, ...]
     is_pareto: bool
+    baseline_scaled_metrics: tuple[str, ...]
 
     def __init__(
         self,
@@ -237,20 +360,21 @@ class Criteria:
         Args:
             objective: What to optimize; None means the mean of every evaluator's score.
             constraints: Bounds every shipped candidate must meet.
-            registry: Resolves the metric names and gives their ranges.
+            registry: Resolves the metric names and gives their ranges. A goal given a `Derived` metric adds
+                it (`Criteria.registry` is then a copy with it), so every goal can name it.
             agent_failure_score: What an `agent_failure` run's evaluator metrics count as.
             feasibility_threshold: The P(met) threshold a constraint needs
                 (`Optimizer(feasibility_threshold=)`), 0 < x < 1.
 
         Raises:
-            ValueError: A metric name is unknown or ambiguous; inside a `WeightedSum` or `Pareto`, the same
-                metric twice after resolution, a metric with an unbounded range and no `scale=`, or an
-                evaluator with no end on its worse side (a low end under `Maximize`, a high end under
-                `Minimize`), since dropping its term on an N/A case would score the case above a perfect one; a lone
-                `Maximize` / `Minimize` with a non-default `weight` or `scale` (read only inside a
-                `WeightedSum` or `Pareto`, so it would be silently ignored); `feasibility_threshold` outside (0, 1);
-                no objective and no evaluators to default to; `agent_failure_score` that isn't "worst", a finite
-                number, or None, or a number outside the range of an evaluator a goal uses.
+            ValueError: A metric name is unknown or ambiguous; a `Derived` metric named like an evaluator, a
+                usage metric, or a different `Derived` metric; inside a `WeightedSum` or `Pareto`, the same
+                metric twice after resolution; inside a `WeightedSum`, a metric with an unbounded range and no
+                `scale=` (a `Pareto` takes the baseline's mean); a lone `Maximize` / `Minimize` with a non-default
+                `weight` or `scale` (read only inside a `WeightedSum` or `Pareto`, so it would be silently ignored);
+                `feasibility_threshold` outside (0, 1); no objective and no evaluators to default to;
+                `agent_failure_score` that isn't "worst", a finite number, or None, or a number outside the range of an
+                evaluator a goal uses.
             TypeError: `objective` or a constraint of an unknown type.
 
         A `WeightedSum` or `Pareto` of one objective is unwrapped to that objective, so it follows the lone
@@ -270,6 +394,11 @@ class Criteria:
             raise ValueError(
                 f'agent_failure_score must be "worst", a finite number, or None, got {agent_failure_score!r}'
             )
+        derived = _derived_metrics(objective, constraints)
+        if derived:
+            registry = MetricRegistry(
+                {name: registry.range(name) for name in registry.evaluators}, [*registry.derived, *derived]
+            )
         self.registry = registry
         self.agent_failure_score = agent_failure_score
         self.feasibility_threshold = feasibility_threshold
@@ -277,25 +406,31 @@ class Criteria:
         self.constraints = tuple(self._resolve_constraint(c) for c in constraints)
         self.is_pareto = isinstance(self.objective, Pareto)
         self._terms = self._build_terms(self.objective)
-        # Fixed by the objective; computed once, since objective_value runs for every run, case, and fit estimate.
-        self._evaluator_terms = tuple(t for t in self._terms if not t.is_usage)
-        self._usage_terms = tuple(t for t in self._terms if t.is_usage)
+        # Fixed by the objective (rebuilt once by set_baseline_scales); computed ahead, since objective_value runs
+        # for every run, case, and fit estimate.
+        self._droppable_terms = tuple(t for t in self._terms if not t.is_required)
+        self._required_terms = tuple(t for t in self._terms if t.is_required)
         self._total_weight = sum(t.weight for t in self._terms)
-        self._evaluator_weight = sum(t.weight for t in self._evaluator_terms)
+        self._droppable_weight = sum(t.weight for t in self._droppable_terms)
+        self.baseline_scaled_metrics = tuple(t.metric for t in self._terms if t.scale is None)
+        self._baseline_scales: dict[str, float] = {}
         self.goal_metrics = tuple(dict.fromkeys([t.metric for t in self._terms] + [c.metric for c in self.constraints]))
         if isinstance(agent_failure_score, (int, float)):
             for name in self.goal_metrics:
-                if not registry.is_usage(name) and not _in_range(agent_failure_score, registry.range(name)):
+                if name in registry.evaluators and not _in_range(agent_failure_score, registry.range(name)):
                     low, high = registry.range(name)
                     raise ValueError(
                         f"agent_failure_score={agent_failure_score!r} is outside {name}'s range [{low}, {high}]; "
                         'use agent_failure_score="worst" to score each evaluator at its own worst end'
                     )
         # Computed once: read for every evaluator of every crashed run.
-        self._agent_failure_values = {name: self._compute_agent_failure_value(name) for name in registry.evaluators}
+        self._agent_failure_values = {
+            name: self._compute_agent_failure_value(name)
+            for name in (*registry.evaluators, *(d.name for d in registry.derived))
+        }
 
     def agent_failure_value(self, metric: str) -> float | None:
-        """What an `agent_failure` run counts as for one evaluator metric.
+        """What an `agent_failure` run counts as for one evaluator or `Derived` metric.
 
         Under `agent_failure_score="worst"`: the range's low end when every goal on the metric is a `Maximize` or
         `AtLeast`, the high end when every one is a `Minimize` or `AtMost`; None when that end is unbounded,
@@ -303,7 +438,9 @@ class Criteria:
         goal uses whose range doesn't contain it (outside a goal metric's range, `Criteria` raises); None
         gives None. Usage metrics always give None (a crash's usage is measured, not scored). A crashed run
         can't tell which evaluators would have found nothing to judge, so it scores an evaluator that
-        another run of the case found N/A too.
+        another run of the case found N/A too. A `Derived` metric is computed from the crashed run's values
+        when it can be; this value stands in only when it can't, and only under "worst" (a number is an
+        evaluator score, which reaches a derived metric through the scores it reads, so it gives None).
 
         Raises:
             KeyError: `metric` is not a resolved metric.
@@ -312,11 +449,13 @@ class Criteria:
         return self._agent_failure_values.get(metric)  # usage metrics aren't in it: None
 
     def _compute_agent_failure_value(self, metric: str) -> float | None:
-        """`agent_failure_value` for one evaluator metric, computed once in `__init__`."""
+        """`agent_failure_value` for one evaluator or derived metric, computed once in `__init__`."""
         low, high = self.registry.range(metric)
         if self.agent_failure_score is None:
             return None
         if self.agent_failure_score != "worst":
+            if self.registry.is_derived(metric):
+                return None
             score = float(self.agent_failure_score)
             return score if _in_range(score, (low, high)) else None
         wants = {"max" if t.maximize else "min" for t in self._terms if t.metric == metric}
@@ -327,6 +466,54 @@ class Criteria:
             return high
         return None
 
+    @property
+    def baseline_scales(self) -> dict[str, float]:
+        """The scales `set_baseline_scales` set, metric -> scale (a copy); empty until then."""
+        return dict(self._baseline_scales)
+
+    def set_baseline_scales(self, records: Sequence[TrialRecord]) -> None:
+        """Set the scales in `baseline_scaled_metrics` from the baseline's train records.
+
+        The optimizer calls it once, after the baseline's train runs and before any `objective_value` (which
+        raises until then).
+
+        Each is the absolute value of the baseline's mean (over cases, of each case's mean over its runs, as
+        `score` measures them), set once so every case, run, and split is valued on one scale. A mean of 0 (up
+        to float noise) gives 1, with a warning; a metric with no value gives 1. Does nothing when
+        `baseline_scaled_metrics` is empty.
+
+        Args:
+            records: The baseline's train trial records.
+
+        Raises:
+            RuntimeError: The scales were already set.
+        """
+        if not self.baseline_scaled_metrics:
+            return
+        if self._baseline_scales:
+            raise RuntimeError(f"the baseline's scales are already set: {self._baseline_scales}")
+        runs_by_case, _, _ = _case_metrics(records, self)
+        scales = {}
+        for metric in self.baseline_scaled_metrics:
+            case_means = [
+                statistics.fmean(values)
+                for runs in runs_by_case.values()
+                if (values := [v for v in runs[metric] if v is not None])
+            ]
+            mean = statistics.fmean(case_means) if case_means else None
+            if mean is not None and near(mean, 0.0):
+                warnings.warn(
+                    f"{metric}'s mean on the baseline's train cases is {mean:.3g}, so its scale in the Pareto is 1; "
+                    "give it a scale= (the size of a meaningful change)",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            scales[metric] = 1.0 if mean is None or near(mean, 0.0) else abs(mean)
+        self._baseline_scales = scales
+        self._terms = tuple(replace(t, scale=scales[t.metric]) if t.scale is None else t for t in self._terms)
+        self._droppable_terms = tuple(t for t in self._terms if not t.is_required)
+        self._required_terms = tuple(t for t in self._terms if t.is_required)
+
     def objective_value(self, metrics: Mapping[str, float]) -> float | None:
         """The objective from per-metric values, always higher-is-better (`Minimize` negates).
 
@@ -334,25 +521,37 @@ class Criteria:
         mean (each objective's `weight`) of each term's oriented value minus its worst end, over its scale:
         0 to 1 for a bounded term with the default scale, whatever its range or direction, so an N/A term
         dropped on a case counts as scoring like the measured ones instead of moving the level. The worst end
-        is fixed by the range, not the baseline, so every case, run, and split is on one scale. Applied to
+        is fixed by the range, and every scale is fixed before the first value (a scale taken from the
+        baseline by `set_baseline_scales`), so every case, run, and split is on one scale. Applied to
         measured values (per case or per run, measured means, the test report) and, by the ranking, to each
         goal metric's estimate from a fit, never to a fitted scalar.
         None when the values leave it unmeasured.
+
+        Raises:
+            RuntimeError: A scale taken from the baseline isn't set yet.
         """
-        # A missing evaluator term drops, its weight spread over the measured evaluator terms; a missing usage
-        # term leaves the value unmeasured, since rescaling a cost up would swamp the scores.
-        if any(t.metric not in metrics for t in self._usage_terms):
+        if self.baseline_scaled_metrics and not self._baseline_scales:
+            raise RuntimeError(
+                f"the scales of {list(self.baseline_scaled_metrics)} come from the baseline and aren't set yet; call "
+                "set_baseline_scales with the baseline's train records first"
+            )
+        # A missing droppable term (an evaluator with a worst end) drops, its weight spread over the measured
+        # droppable terms; a missing required term (usage, `Derived`, or no worst end) leaves the value
+        # unmeasured: rescaling a cost up would swamp the scores, and an evaluator with no worst end has no level
+        # the others could stand in for.
+        if any(t.metric not in metrics for t in self._required_terms):
             return None
-        # Weights are > 0, so 0 means no evaluator term is measured.
-        measured_weight = sum(t.weight for t in self._evaluator_terms if t.metric in metrics)
-        if self._evaluator_terms and measured_weight == 0:
+        # Weights are > 0, so 0 means no droppable term is measured.
+        measured_weight = sum(t.weight for t in self._droppable_terms if t.metric in metrics)
+        if self._droppable_terms and measured_weight == 0:
             return None
-        rescale = self._evaluator_weight / measured_weight if measured_weight else 1.0
+        rescale = self._droppable_weight / measured_weight if measured_weight else 1.0
         total = 0.0
         for term in self._terms:
             if term.metric not in metrics:
                 continue
-            weight = term.weight if term.is_usage else term.weight * rescale
+            assert term.scale is not None  # checked above
+            weight = term.weight if term.is_required else term.weight * rescale
             total += weight * (_oriented(term, metrics[term.metric]) - term.offset) / term.scale
         return total / self._total_weight
 
@@ -365,25 +564,43 @@ class Criteria:
             return None
         return tuple(_oriented(t, metrics[t.metric]) for t in self._terms)
 
-    def unmet_constraints(self, metrics_by_case: Mapping[str, Mapping[str, float]]) -> list[str]:
-        """One sentence per constraint not met on measured means; a constraint never measured counts as unmet.
+    def unmet_constraints(self, metrics: Mapping[str, float]) -> list[str]:
+        """One sentence per constraint not met by `metrics`; a constraint whose metric is missing is never measured.
 
-        Sentences, as `CandidateLabel.unmet_constraints`; the per-constraint margins are `Assessment.violations`.
-
-        `metrics_by_case` maps case name -> metric name -> value, as `CandidateScores.metrics_by_case`.
+        `metrics` maps metric name -> mean, as `objective_value` and `terms` take it. Worded as
+        `CandidateLabel.unmet_constraints`, which is this called on `Assessment.adjusted_means` when the
+        ranking assessed by measured means.
         """
         sentences = []
         for constraint in self.constraints:
-            values = [case[constraint.metric] for case in metrics_by_case.values() if constraint.metric in case]
-            if not values:
+            if constraint.metric not in metrics:
                 sentences.append(f"{constraint}: never measured")
                 continue
-            mean = statistics.fmean(values)
+            mean = metrics[constraint.metric]
             excess = mean - constraint.bound if isinstance(constraint, AtMost) else constraint.bound - mean
             # A mean equal to the bound up to float noise (0.1 + 0.2 against 0.3) is met.
             if excess > 0 and not near(mean, constraint.bound):
                 sentences.append(f"{constraint}: mean {mean:.4g} violates by {excess:.4g}")
         return sentences
+
+    @property
+    def has_baseline_constraints(self) -> bool:
+        """Some constraint's bound is set from the baseline and isn't set yet (`at_baseline` sets it)."""
+        return any(c.is_relative and c.baseline is None for c in self.constraints)
+
+    def at_baseline(self, means: Mapping[str, float]) -> Criteria:
+        """These criteria with each baseline constraint's bound set from the baseline's mean of its metric.
+
+        Args:
+            means: Metric name -> the baseline's measured mean (on train for the search, on validation for the
+                final pick).
+
+        Raises:
+            KeyError: A baseline constraint's metric has no mean.
+        """
+        pinned = copy.copy(self)
+        pinned.constraints = tuple(c.at_baseline(means[c.metric]) if c.is_relative else c for c in self.constraints)
+        return pinned
 
     def _resolve_objective(self, objective: Objective | None) -> Objective:
         """The objective as the run uses it: the default filled in, metric names resolved, and checked.
@@ -391,7 +608,7 @@ class Criteria:
         None becomes the mean of every evaluator's score; a `WeightedSum` or `Pareto` of one objective becomes that
         objective; each name becomes the registry's (`"Helpfulness"` -> `"HelpfulnessEvaluator"`). Raises
         the `ValueError`s listed in `__init__` (a lone objective with `weight=` / `scale=`, a metric twice
-        after resolution, an unbounded metric without `scale=`).
+        after resolution, an unbounded metric without `scale=` in a `WeightedSum`).
         """
         defaulted = objective is None
         if objective is None:
@@ -412,7 +629,8 @@ class Criteria:
                 type(o)(self.registry.resolve(o.metric), weight=o.weight, scale=o.scale) for o in objective.objectives
             ]
             combined = type(objective)(*resolved)  # repeats the same-metric check on resolved names
-            name = type(objective).__name__
+            if isinstance(combined, Pareto):
+                return combined  # an unbounded metric without scale= takes the baseline's mean
             for o in resolved:
                 if o.scale is None and _width(self.registry.range(o.metric)) is None:
                     if defaulted:
@@ -423,17 +641,7 @@ class Criteria:
                         )
                     raise ValueError(
                         f"{o.metric} has no bounded range: give it a scale= (the size of a meaningful "
-                        f"change) so it can be combined in the {name}"
-                    )
-                low, high = self.registry.range(o.metric)
-                worst, side = (low, "low") if isinstance(o, Maximize) else (high, "high")
-                if worst is None and not self.registry.is_usage(o.metric):
-                    # A term is measured from its worst end; with none, dropping it on a case where the evaluator
-                    # is N/A would score that case as if the evaluator had done better than its best.
-                    raise ValueError(
-                        f"{o}: the evaluator {o.metric} has no {side} end in its score_range ({low}, {high}), so "
-                        f"it can't be combined in the {name} (a case it finds N/A would score above a perfect "
-                        f"one); give the evaluator a score_range with a {side} end"
+                        "change) so it can be combined in the WeightedSum"
                     )
             return combined
         raise TypeError(f"objective must be Maximize, Minimize, WeightedSum, or Pareto, got {type(objective).__name__}")
@@ -441,7 +649,7 @@ class Criteria:
     def _resolve_constraint(self, constraint: Constraint) -> Constraint:
         if not isinstance(constraint, (AtMost, AtLeast)):
             raise TypeError(f"constraints must be AtMost or AtLeast, got {type(constraint).__name__}")
-        return type(constraint)(self.registry.resolve(constraint.metric), constraint.bound)
+        return constraint._copy(metric=self.registry.resolve(constraint.metric))
 
     def _build_terms(self, objective: Objective) -> tuple[_Term, ...]:
         if isinstance(objective, (Maximize, Minimize)):
@@ -452,20 +660,21 @@ class Criteria:
                     isinstance(objective, Maximize),
                     1.0,
                     1.0,
-                    self.registry.is_usage(objective.metric),
+                    _is_required(self.registry, objective.metric),
                 ),
             )
         terms = []
         for o in objective.objectives:
             low, high = self.registry.range(o.metric)
+            # None (an unbounded metric under Pareto) until the baseline's mean sets it; a WeightedSum rejected it.
             scale = o.scale if o.scale is not None else _width((low, high))
-            assert scale is not None  # an unbounded metric without scale= was rejected when resolved
             maximize = isinstance(o, Maximize)
-            # Anchored at the worst end, so dropping an N/A term and rescaling the others keeps the level; only a
-            # usage metric (never N/A) may lack that end.
+            # Anchored at the worst end, so dropping an N/A term and rescaling the others keeps the level; a term
+            # with no worst end is never dropped.
             worst = low if maximize else (None if high is None else -high)
             offset = 0.0 if worst is None else worst
-            terms.append(_Term(o.metric, maximize, o.weight, scale, self.registry.is_usage(o.metric), offset))
+            required = _is_required(self.registry, o.metric) or worst is None
+            terms.append(_Term(o.metric, maximize, o.weight, scale, required, offset))
         return tuple(terms)
 
 
@@ -478,10 +687,13 @@ def _case_metrics(
     Evaluator metrics: completed runs as measured, `agent_failure` runs as `criteria.agent_failure_value(metric)`
     (left out when None, and applied even to an evaluator another run of the case found N/A), N/A rows
     dropped, an evaluator that raised left out. Usage metrics: completed and `agent_failure` runs as measured
-    (a crash's tokens are real cost). `infrastructure_invalid` and `evaluator_invalid` runs are left out.
-    An evaluator value outside its range (beyond float noise at an end) is taken out with the reason "give
-    the evaluator a score_range = (low, high)", never clipped, and a NaN or infinite evaluator or usage value
-    with "is not a finite number"; the trial's saved status is left as is.
+    (a crash's tokens are real cost), except an `agent_failure` run whose candidate made no model call, which
+    is left out: it measured nothing, and counting 0 would rank a crashing candidate as the cheapest.
+    `infrastructure_invalid` and `evaluator_invalid` runs are left out.
+    An evaluator value outside its range (beyond float noise at an end, which is set to the end) is taken out
+    with the reason "give the evaluator a score_range = (low, high)", never clipped, and a NaN or infinite
+    evaluator or usage value with "is not a finite number"; the trial's saved status is left as is. `Derived`
+    metrics: computed per run from that run's evaluator and usage values (`_derive`).
 
     Args:
         records: One candidate's trial records on one split.
@@ -497,19 +709,25 @@ def _case_metrics(
     by_case: dict[str, dict[str, list[float | None]]] = {}
     unavailable: dict[str, dict[int, dict[str, str]]] = {}
     not_applicable: dict[str, set[str]] = defaultdict(set)
+    derived = registry.derived
     for record in records:
         values = by_case.setdefault(
-            record.case_name, {metric: [None] * runs for metric in (*registry.evaluators, *USAGE_METRICS)}
+            record.case_name,
+            {metric: [None] * runs for metric in (*registry.evaluators, *USAGE_METRICS, *(d.name for d in derived))},
         )
         if record.status not in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE):
             continue
-        for metric in USAGE_METRICS:
-            usage = _usage_value(record.usage, metric)
-            if usage is not None and not math.isfinite(usage):
-                not_finite = f"{metric}={usage!r} is not a finite number"
-                unavailable.setdefault(record.case_name, {}).setdefault(record.run_index, {})[metric] = not_finite
-                continue
-            values[metric][record.run_index] = usage
+        run_not_applicable: set[str] = set()
+        # A crash before the candidate's first model call measured no cost; counting 0 would rank it cheapest.
+        usage_measured = record.status is TrialStatus.COMPLETED or record.usage.model_calls > 0
+        if usage_measured:
+            for metric in USAGE_METRICS:
+                usage = _usage_value(record.usage, metric)
+                if usage is not None and not math.isfinite(usage):
+                    not_finite = f"{metric}={usage!r} is not a finite number"
+                    unavailable.setdefault(record.case_name, {}).setdefault(record.run_index, {})[metric] = not_finite
+                    continue
+                values[metric][record.run_index] = usage
         for metric in registry.evaluators:
             if record.status is TrialStatus.AGENT_FAILURE:
                 values[metric][record.run_index] = criteria.agent_failure_value(metric)
@@ -519,6 +737,7 @@ def _case_metrics(
                 continue
             if _not_applicable(record, metric):
                 not_applicable[record.case_name].add(metric)
+                run_not_applicable.add(metric)
                 continue
             low, high = registry.range(metric)
             reason = None
@@ -533,8 +752,109 @@ def _case_metrics(
             if reason is not None:
                 unavailable.setdefault(record.case_name, {}).setdefault(record.run_index, {})[metric] = reason
                 continue
-            values[metric][record.run_index] = float(output.score)
+            values[metric][record.run_index] = _clamp(float(output.score), (low, high))
+        if derived:
+            _derive(record, values, criteria, run_not_applicable, unavailable)
     return by_case, unavailable, not_applicable
+
+
+class _Absent(KeyError):
+    """Raised by `_RunValues` for an evaluator or usage metric the run has no value of."""
+
+
+class _RunValues(Mapping[str, float]):
+    """One run's evaluator and usage values by name, read-only, as one `Derived.fn` reads them.
+
+    A name the run has no value of raises `_Absent` (a `KeyError`, so `get` returns its default); a name that
+    is not an evaluator or usage metric raises `ValueError`, since no run could have it.
+    """
+
+    def __init__(self, values: Mapping[str, float], registry: MetricRegistry, reader: str) -> None:
+        self._values, self._registry, self._reader = values, registry, reader
+
+    def __getitem__(self, name: str) -> float:
+        if name in self._values:
+            return self._values[name]
+        if name in self._registry.evaluators or name in USAGE_METRICS:
+            raise _Absent(name)
+        if self._registry.is_derived(name):
+            raise ValueError(
+                f"Derived metric {self._reader!r} read {name!r}, another Derived metric; a Derived metric reads "
+                "only evaluator scores and usage, so compute that part in its fn too"
+            )
+        raise ValueError(
+            f"Derived metric {self._reader!r} read {name!r}, which is not an evaluator or usage metric; "
+            f"it can read {[*self._registry.evaluators, *USAGE_METRICS]}"
+        )
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+
+def _derive(
+    record: TrialRecord,
+    values: dict[str, list[float | None]],
+    criteria: Criteria,
+    run_not_applicable: set[str],
+    unavailable: dict[str, dict[int, dict[str, str]]],
+) -> None:
+    """Fill in each `Derived` metric of one run from the run's evaluator and usage values in `values`.
+
+    When `fn` can't give a value (it reads a metric the run has no value of, or raises an `ArithmeticError`
+    such as a division by zero), an `agent_failure` run takes the derived metric's `agent_failure_value`; a run
+    without one has no value of it, and the reason is kept in `unavailable`. A value that is not finite or lies
+    outside the derived metric's range (beyond float noise at an end, which is set to the end) is taken out with
+    the reason, on a crashed run too, never clipped. Any other exception from `fn` propagates.
+
+    Raises:
+        ValueError: `fn` read a name that is not an evaluator or usage metric (a typo, or another derived
+            metric), so no run could have it.
+        TypeError: `fn` returned something other than a number.
+    """
+    registry, run = criteria.registry, record.run_index
+    inputs = {name: v for name in (*registry.evaluators, *USAGE_METRICS) if (v := values[name][run]) is not None}
+    if record.status is TrialStatus.AGENT_FAILURE and criteria.agent_failure_score == "worst":
+        # Only fn reads a crash's evaluators no goal names, at their low end (scores are higher-is-better).
+        for name in registry.evaluators:
+            if name not in criteria.goal_metrics and (low := registry.range(name)[0]) is not None:
+                inputs.setdefault(name, low)
+    taken_out: dict[str, str] = {}
+    for metric in registry.derived:
+        try:
+            result = metric.fn(_RunValues(inputs, registry, metric.name))
+            if isinstance(result, bool) or not isinstance(result, numbers.Real):
+                raise TypeError(f"Derived metric {metric.name!r} returned {result!r}; fn must return a number")
+            value = float(result)  # an int too large for a float raises OverflowError, an ArithmeticError
+        except _Absent as error:
+            missing = error.args[0]
+            lacks = (
+                "found nothing to judge on this run" if missing in run_not_applicable else "this run has no value of"
+            )
+            reason = f"{metric.name} needs {missing!r}, which {lacks}"
+        except ArithmeticError as error:
+            reason = f"{metric.name} raised {type(error).__name__}: {error}"
+        else:
+            low, high = metric.range
+            if not math.isfinite(value):
+                taken_out[metric.name] = f"{metric.name}={value!r} is not a finite number"
+            elif not _in_range(value, metric.range):
+                taken_out[metric.name] = (
+                    f"{metric.name}={value!r} is outside its range [{low}, {high}]; give the Derived metric a "
+                    "range=(low, high) (None for unbounded)"
+                )
+            else:
+                values[metric.name][run] = _clamp(value, metric.range)
+            continue
+        fallback = criteria.agent_failure_value(metric.name) if record.status is TrialStatus.AGENT_FAILURE else None
+        if fallback is not None:
+            values[metric.name][run] = fallback
+        else:
+            taken_out[metric.name] = reason
+    if taken_out:
+        unavailable.setdefault(record.case_name, {}).setdefault(run, {}).update(taken_out)
 
 
 def score(candidate_id: str, records: Sequence[TrialRecord], criteria: Criteria, splits: CaseSplit) -> SplitScores:
@@ -576,8 +896,8 @@ def measured_metrics(scores: CandidateScores, registry: MetricRegistry) -> dict[
     The unit is the case (its mean over runs, `scores.metrics_by_case`); for a metric only one case has a
     value for (a single-case split, or the other cases unmeasured), the unit is that case's runs, so it still
     gets an interval. Chosen per metric. A metric with no value is left out. For reporting only
-    (`CandidateLabel`, `ValidationReport`, `TestReport`, `CandidateSummary`); the ranking keeps using
-    `CandidateScores.objective` and the fit.
+    (`CandidateLabel`, `ValidationReport`, `TestReport`, `CandidateSummary`); the ranking uses the fit, or
+    measured means adjusted for the cases a candidate has no value on.
 
     Args:
         scores: One candidate's scores on one split.
@@ -634,6 +954,7 @@ def _split_scores(
             f"{candidate_id}: more than one record for (case, run) {duplicates}; pass only the last record per key"
         )
     metrics_by_run, unavailable, not_applicable = _case_metrics(records, criteria)
+    crashed = {(r.case_name, r.run_index) for r in records if r.status is TrialStatus.AGENT_FAILURE}
     objective_by_run: dict[str, list[float | None]] = {}
     objective_by_case: dict[str, float] = {}
     metrics_by_case: dict[str, dict[str, float]] = {}
@@ -645,7 +966,13 @@ def _split_scores(
         ]
         objective_by_run[case] = per_run
         counted = [v for v in per_run if v is not None]
-        if counted:
+        # A crash that counts toward a goal metric's mean but has no objective (a term with no worst end, or usage
+        # it didn't measure) leaves its case unmeasured, as the run is, instead of averaged away.
+        unmeasured_crash = any(
+            v is None and (case, run) in crashed and any(values[m][run] is not None for m in criteria.goal_metrics)
+            for run, v in enumerate(per_run)
+        )
+        if counted and not unmeasured_crash:
             objective_by_case[case] = statistics.fmean(counted)
         metrics_by_case[case] = {
             metric: statistics.fmean(counted_values)
@@ -658,8 +985,8 @@ def _split_scores(
         if (case_values := [case[metric] for case in metrics_by_case.values() if metric in case])
     }
     objective = criteria.objective_value(goal_means)
-    # Eligible candidates are fitted and ranked by `objective` (and under Pareto by every term), so it must be
-    # measured: a goal evaluator N/A on every case passes the per-case check below but can leave it unmeasured.
+    # Eligible candidates are fitted and ranked on these goal means (and under Pareto on every term), so `objective`
+    # must be measured: a goal evaluator N/A on every case passes the per-case check below but can leave it unmeasured.
     eligible = (
         objective is not None
         and (not criteria.is_pareto or criteria.terms(goal_means) is not None)
@@ -703,10 +1030,28 @@ def _in_range(value: float, range_: Range) -> bool:
     return (low is None or value >= low or near(value, low)) and (high is None or value <= high or near(value, high))
 
 
+def _clamp(value: float, range_: Range) -> float:
+    """An in-range value with float noise past an end (1 - 0.3 - 0.2 - 0.5 is -5.55e-17) set to that end."""
+    low, high = range_
+    return min(max(value, -math.inf if low is None else low), math.inf if high is None else high)
+
+
 def _width(range_: Range) -> float | None:
     """A bounded range's width, the default scale; None when unbounded (`MetricRegistry` rejects empty ones)."""
     low, high = range_
     return None if low is None or high is None else high - low
+
+
+def _is_required(registry: MetricRegistry, metric: str) -> bool:
+    """Whether an objective term on `metric` is `_Term.is_required` whatever its range: a usage or `Derived`
+    metric, never dropped with its weight rescaled as an evaluator's term is on a case the evaluator finds N/A."""
+    return registry.is_usage(metric) or registry.is_derived(metric)
+
+
+def _derived_metrics(objective: Objective | None, constraints: Sequence[Constraint]) -> list[Derived]:
+    """The `Derived` metrics the goals were given, in goal order: the objective's, then the constraints'."""
+    directions = objective.objectives if isinstance(objective, _Combination) else (objective,)
+    return [d for goal in (*directions, *constraints) if isinstance(d := getattr(goal, "derived", None), Derived)]
 
 
 def _oriented(term: _Term, value: float) -> float:
@@ -714,14 +1059,16 @@ def _oriented(term: _Term, value: float) -> float:
 
 
 def _metric_name(target: MetricTarget) -> str:
-    """A metric name from a name, an evaluator instance (`get_name()`), or an evaluator class (`get_type_name()`)."""
+    """A metric name from a name, an evaluator (`get_name()`), its class (`get_type_name()`), or a `Derived`."""
     if isinstance(target, str):
         return target
+    if isinstance(target, Derived):
+        return target.name
     if isinstance(target, Evaluator):
         return target.get_name()
     if isinstance(target, type) and issubclass(target, Evaluator):
         return target.get_type_name()
-    raise TypeError(f"a metric is a name, an evaluator, or an evaluator class, got {target!r}")
+    raise TypeError(f"a metric is a name, an evaluator, an evaluator class, or a Derived metric, got {target!r}")
 
 
 def _check_terms(kind: str, objectives: Sequence[Maximize | Minimize], *, need_scale: bool = True) -> None:
