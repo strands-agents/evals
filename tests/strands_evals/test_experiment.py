@@ -937,14 +937,17 @@ def test_write_bytes_atomically_symlinks_and_permissions(tmp_path, monkeypatch, 
 
     link, real = tmp_path / "latest.json", tmp_path / "real.json"
     real.write_bytes(b"old")
+    link.write_bytes(b"old")  # stands for what the mocked link points to, so each mode replaces a file
     monkeypatch.setattr(Path, "is_symlink", lambda self: self == link)
     monkeypatch.setattr(Path, "resolve", lambda self: real if self == link else self)
     copied, real_copymode = [], shutil.copymode
     monkeypatch.setattr(shutil, "copymode", lambda s, d: (copied.append((s, d)), real_copymode(s, d))[1])
 
     write_bytes_atomically(link, b"new", follow_symlinks=follow_symlinks)
-    assert (real if follow_symlinks else link).read_bytes() == b"new"
-    assert (len(copied) == 1 and copied[0][0] == real) if follow_symlinks else copied == []
+    written, untouched = (real, link) if follow_symlinks else (link, real)
+    assert written.read_bytes() == b"new" and untouched.read_bytes() == b"old"
+    # The mode comes from the file that is replaced: the link's target when followed, else the link's own path.
+    assert [source for source, _ in copied] == [written]
 
 
 @pytest.mark.asyncio
