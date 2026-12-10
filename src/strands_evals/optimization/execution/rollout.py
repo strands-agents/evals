@@ -56,7 +56,8 @@ class TrialLogEntry:
         attempts: Every attempt, the last one included.
         trace_id: The trial's trace (its `execute_case` span), which groups its agent and judge spans;
             hex, as in a `Session` (`format(trace_id, "032x")`).
-        usage: The last attempt's usage (`TraceCapture.usage`), read when the attempt ended.
+        usage: The last attempt's usage: the `Usage` its task returned as `usage` with the measured
+            `seconds`, else `TraceCapture.usage`, read when the attempt ended.
         benchmark_usage: The last attempt's other agents' usage (`TraceCapture.benchmark_usage`), read
             when the attempt ended.
         previous_attempts: `(usage, benchmark_usage, status, error_type, error)` for each attempt
@@ -324,7 +325,12 @@ def instrument(task: TaskFn, log: TrialLog, traces: TraceCapture) -> TaskFn:
             mapping_error: Exception | None = None
             try:
                 try:
-                    usage = traces.usage(trace_id, attempt_span_id)
+                    measured = traces.usage(trace_id, attempt_span_id)
+                    usage = (
+                        measured
+                        if reported_usage is None
+                        else reported_usage.model_copy(update={"seconds": measured.seconds})
+                    )
                     benchmark_usage = traces.benchmark_usage(trace_id, attempt_span_id)
                     if status is TrialStatus.COMPLETED:
                         try:
@@ -361,6 +367,7 @@ def instrument(task: TaskFn, log: TrialLog, traces: TraceCapture) -> TaskFn:
         # exception's traceback holds this frame
         ended: tuple[TrialStatus, str | None, str | None] | None = None
         session: Session | None = None
+        reported_usage: Usage | None = None
         try:
             with get_tracer().start_as_current_span(
                 f"attempt {case_name}", attributes={SPAN_KIND: ATTEMPT_SPAN}
@@ -386,6 +393,11 @@ def instrument(task: TaskFn, log: TrialLog, traces: TraceCapture) -> TaskFn:
                 except Exception as error:
                     ended = (classify(error), *_described(error))
                     raise
+                try:
+                    reported_usage = _reported_usage(output)
+                except TypeError as error:
+                    log.setup_error = log.setup_error or error
+                    raise
                 ended = (TrialStatus.COMPLETED, None, None)
         finally:
             if ended is not None:  # the attempt span has ended; `settle` waits for any span still open under it
@@ -398,6 +410,13 @@ def instrument(task: TaskFn, log: TrialLog, traces: TraceCapture) -> TaskFn:
         return {"output": output, "trajectory": session}
 
     return instrumented
+
+
+def _reported_usage(output: Any) -> Usage | None:
+    usage = output.get("usage") if isinstance(output, dict) else None
+    if usage is None or isinstance(usage, Usage):
+        return usage
+    raise TypeError(f"a task returned usage of type {type(usage).__name__}, not strands_evals.optimization.Usage")
 
 
 def _described(error: Exception) -> tuple[str, str]:

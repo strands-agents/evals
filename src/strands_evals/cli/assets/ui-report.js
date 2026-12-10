@@ -167,8 +167,8 @@ const ASPECTS = [
   },
   {
     has: c => c.expected_environment_state != null || c.actual_environment_state != null,
-    rows: c => [['Expected env state', pre(c.expected_environment_state)],
-                ['Actual env state', pre(c.actual_environment_state)]],
+    rows: c => [['Expected environment state', pre(c.expected_environment_state)],
+                ['Actual environment state', pre(c.actual_environment_state)]],
   },
 ];
 

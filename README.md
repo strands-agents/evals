@@ -335,7 +335,7 @@ The package ships skills for coding agents (source in [`.agents/skills/`](.agent
 | --- | --- |
 | [`strands-evals`](.agents/skills/strands-evals/SKILL.md) | Write evaluations: cases and experiments, evaluators, simulators, failure diagnosis, chaos testing, red teaming, and experiment generation. |
 | [`session-converter`](.agents/skills/session-converter/SKILL.md) | Turn past agent conversations (local harness sessions or traces) into an experiment JSON file. |
-| [`optimize`](.agents/skills/optimize/SKILL.md) | Set up, review, and run `strands-evals optimize` on a strands-harness agent (`agent.py` or `agent.ts`), then report the result. |
+| [`optimize`](.agents/skills/optimize/SKILL.md) | Set up, review, and run `strands-evals optimize` on a strands-harness agent (`agent.py` or `agent.ts`), or a Python agent built with another framework that reports its model calls to OpenTelemetry, then report the result. |
 
 The skills ship inside the `strands-agents-evals` package. Install them into your coding assistant with the [`skills` CLI](https://github.com/vercel-labs/skills), run from the environment where you installed the package:
 
@@ -429,6 +429,28 @@ evaluator = TrajectoryEvaluator(
     rubric="Score 1.0 if correct tools used in proper sequence. Use scoring tools to verify trajectory matches."
 )
 ```
+
+### Evaluating Large Traces with Progressive Disclosure
+
+When a session is too large to inline into a judge prompt (large tool results, many turns), inlining the whole trajectory overflows the judge's context window and the case is scored as a failure even when the agent was correct. Judge evaluators can opt in to progressive disclosure: before each call they check the rendered prompt against the judge model's context window, and when it would overflow they hand the judge a compact overview plus discovery tools instead of the full trajectory, so the judge loads only the spans the rubric requires.
+
+```python
+from strands_evals.evaluators import TrajectoryEvaluator
+
+# disclosure="auto": inline the trajectory when it fits, fall back to
+# overview + tools only when it would overflow the judge's context window.
+evaluator = TrajectoryEvaluator(
+    rubric=(
+        "Every factual claim must be supported by tool-result evidence in the trace. "
+        "Verify each claim against the trace before scoring."
+    ),
+    disclosure="auto",
+)
+```
+
+`disclosure` accepts `"never"` (the default: always inline, so a genuine overflow surfaces as a judge error), `"auto"` (disclose only when the prompt would overflow), or `"always"` (always use the overview + tools). On the disclosure path the judge gets a one-line-per-span overview and three tools: `list_spans`, `get_span`, and `search_spans`. Each tool pages or caps its output at a fixed 8,000 characters so no single tool return can overflow the judge's context. For the per-decision judges (`ToolSelectionAccuracyEvaluator`, `ToolParameterAccuracyEvaluator`) each decision's tools expose only the spans that completed before the judged call started, matching the inline history, so the judge never scores a decision with hindsight.
+
+Disclosure requires a `Session` trajectory (`actual_trajectory`): it indexes the session's spans, so a raw message list is inlined as before, and `"always"` logs a warning when it can't build an index. Disclosure replaces only the actual trajectory: a case whose overflow comes from another prompt section, such as a very large `expected_trajectory`, still exceeds the judge window. `OutputEvaluator` scores a final output without a trajectory, so it does not take a `disclosure` argument.
 
 ### Trace-based Helpfulness Evaluation
 

@@ -10,8 +10,21 @@ from pathlib import Path
 import pytest
 
 from strands_evals import Case, Experiment
-from strands_evals.cli.main import main
-from strands_evals.optimization import OptimizationResult, Patch, Proposer
+from strands_evals.cli import _harness, _optimize
+from strands_evals.cli.main import _build_parser, main
+from strands_evals.optimization import (
+    Block,
+    Float,
+    JsonChoice,
+    OptimizationResult,
+    Optimizer,
+    Patch,
+    Proposer,
+    Search,
+    Space,
+)
+from strands_evals.optimization.search import blocks
+from tests.strands_evals.cli.fixtures import optimize_agents
 from tests.strands_evals.cli.fixtures.optimize_agents import EXACT, Correct
 
 AGENTS = "tests.strands_evals.cli.fixtures.optimize_agents"
@@ -60,6 +73,7 @@ def _only_run(tmp_path: Path) -> Path:
 # run
 
 
+@pytest.mark.filterwarnings("error:the event loop's default executor")  # max_workers 40 needs drive's wide executor
 def test_run_saves_its_inputs_and_prints_the_result(experiment_path, tmp_path, capsys):
     assert main(_run_args(experiment_path, tmp_path, "--name", "cli")) == 0
     out, err = capsys.readouterr()
@@ -85,7 +99,11 @@ def test_run_saves_its_inputs_and_prints_the_result(experiment_path, tmp_path, c
         "objective": ["maximize:Correct"],
         "pareto": False,
         "constraints": ["tokens<=450"],
+        "derived": [],
         "reflection_model": None,
+        "reflection_max_tokens": None,
+        "reflection_model_attempts": None,
+        "reflection_max_retry_delay": None,
         "search": None,
         "selection": None,
         "score_model": None,
@@ -310,8 +328,6 @@ def test_agent_flags_go_with_their_agent(experiment_path, tmp_path, capsys, extr
 
 
 def test_config_run_takes_a_rollout(experiment_path, tmp_path, monkeypatch, scripted_text_proposer):
-    from tests.strands_evals.cli.fixtures import optimize_agents
-
     monkeypatch.setattr(optimize_agents, "ROLLOUTS", [])
     config = _write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -321,8 +337,6 @@ def test_config_run_takes_a_rollout(experiment_path, tmp_path, monkeypatch, scri
 
 
 def test_each_trial_gets_an_empty_session_and_a_copy_of_the_memory(tmp_path):
-    from strands_evals.cli import _harness
-
     memory = tmp_path / "memories"
     memory.mkdir()
     (memory / "note.md").write_text("remember this")
@@ -397,8 +411,6 @@ def _iterations(root: Path) -> list[int]:
 def _fresh_fixtures():
     """The fixture module, imported again: its objects as a new process would see them (a `Search` keeps its
     proposers' state from the run that used it)."""
-    from tests.strands_evals.cli.fixtures import optimize_agents
-
     return importlib.reload(optimize_agents)
 
 
@@ -453,6 +465,8 @@ def test_resume_reimports_the_objects(experiment_path, tmp_path, capsys, hooks):
         ("--split", "search", "is a Search, not a Split"),
         ("--on-iteration", "EXACT", "is a str, not a callable"),
         ("--constraint", "search", "is a Search, not a constraint"),
+        ("--derived", "search", "is a Search, not a Derived metric"),
+        ("--derived", "constraints", "holds a AtMost, not a Derived metric"),
     ],
 )
 def test_a_hook_of_the_wrong_type_is_a_usage_error(experiment_path, tmp_path, capsys, flag, attr, message):
@@ -584,8 +598,10 @@ def test_an_agent_flag_replaces_the_run_files_agent_route(experiment_path, tmp_p
 
 
 def test_a_path_form_hook_resolves_against_the_run_files_folder(experiment_path, tmp_path, monkeypatch, capsys):
-    (tmp_path / "agent.py").write_text(f"from {AGENTS} import manager_agent  # noqa: F401\n")
+    (tmp_path / "agent.py").write_text(f"from {AGENTS} import cost, manager_agent  # noqa: F401\n")
     body = RUN_FILE.replace(f'agent = "{AGENTS}:manager_agent"', 'agent = "agent.py:manager_agent"')
+    body += f'derived = ["agent.py:cost", "{AGENTS}:derived"]\nconstraint = ["{AGENTS}:cost_constraints"]\n'
+    body = body.replace('constraint = ["tokens<=450"]\n', "").replace('objective = ["maximize:Correct"]\n', "")
     path = _write_run_file(tmp_path, body)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -593,6 +609,52 @@ def test_a_path_form_hook_resolves_against_the_run_files_folder(experiment_path,
     assert main(["--json", "optimize", "run", str(path)]) == 0
     saved = json.loads((_only_run(tmp_path) / "cli.json").read_text())
     assert saved["agent"] == f"{tmp_path / 'agent.py'}:manager_agent"
+    assert saved["derived"] == [f"{tmp_path / 'agent.py'}:cost", f"{AGENTS}:derived"]  # the same Derived twice
+    assert json.loads((_only_run(tmp_path) / "run.json").read_text())["constraints"] == ["cost <= 1"]
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected_file", "expected_attr"),
+    [
+        ("agent.ts:customAgent", "agent.ts", "customAgent"),
+        ("agent.mjs:handler", "agent.mjs", "handler"),
+        ("./nested/agent.js:myAgent", str(Path("nested") / "agent.js"), "myAgent"),
+    ],
+)
+def test_a_node_agent_file_with_attr_resolves_against_the_run_files_folder(
+    tmp_path, monkeypatch, spec, expected_file, expected_attr
+):
+    body = f'experiment = "experiment.json"\nagent = "{spec}"\n'
+    run_file = _write_run_file(tmp_path, body)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == f"{tmp_path / expected_file}:{expected_attr}"
+
+
+def test_an_agent_sections_node_factory_resolves_against_the_run_files_folder(tmp_path, monkeypatch):
+    run_file = _write_run_file(tmp_path, 'experiment = "experiment.json"\n[agent]\nfactory = "agent.ts:customAgent"\n')
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == f"{tmp_path / 'agent.ts'}:customAgent"
+
+
+def test_a_dotted_agent_module_is_left_unresolved(tmp_path, monkeypatch):
+    run_file = _write_run_file(tmp_path, 'experiment = "experiment.json"\nagent = "pkg.module:factory"\n')
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    args = _build_parser().parse_args(["optimize", "run", str(run_file)])
+    _optimize.apply_run_file(run_file, args.run_parser, args)
+    assert args.agent == "pkg.module:factory"
 
 
 @pytest.mark.parametrize(
@@ -850,20 +912,12 @@ def test_ctrl_c_says_how_to_resume(experiment_path, tmp_path, monkeypatch, capsy
     async def interrupted(optimizer, on_folder):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(_optimize_module(), "drive", interrupted)
+    monkeypatch.setattr(_optimize, "drive", interrupted)
     assert main(_run_args(experiment_path, tmp_path)) == 130
     assert "continue with `strands-evals optimize resume" in capsys.readouterr().err
 
 
-def _optimize_module():
-    from strands_evals.cli import _optimize
-
-    return _optimize
-
-
 def test_resume_overrides_a_killed_run_and_warns_on_a_finished_one(experiment_path, tmp_path, monkeypatch, capsys):
-    from strands_evals.optimization import Optimizer
-
     assert main(_run_args(experiment_path, tmp_path)) == 0
     root = _only_run(tmp_path)
     killed = _killed_copy(root, tmp_path)
@@ -930,20 +984,83 @@ def test_a_flag_replaces_the_file_value_it_excludes(experiment_path, tmp_path, c
     assert main(["--json", "optimize", "run", str(path), *flag]) == 0, capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("extra_flags", "expected_pareto", "expected_specs"),
+    [
+        (["--objective", f"{AGENTS}:objective"], False, [f"{AGENTS}:objective"]),
+        (["--objective", "maximize:Correct"], False, ["maximize:Correct"]),
+        (
+            ["--objective", "maximize:Correct", "--objective", "minimize:tokens:scale=500"],
+            False,
+            ["maximize:Correct", "minimize:tokens:scale=500"],
+        ),
+        (
+            ["--objective", "maximize:Correct", "--objective", "minimize:tokens", "--pareto"],
+            True,
+            ["maximize:Correct", "minimize:tokens"],
+        ),
+    ],
+)
+def test_objective_flag_replaces_run_files_pareto_flag(tmp_path, extra_flags, expected_pareto, expected_specs):
+    body = RUN_FILE.replace(
+        'objective = ["maximize:Correct"]',
+        'objective = ["maximize:Correct", "minimize:tokens"]\npareto = true',
+    )
+    path = _write_run_file(tmp_path, body)
+    parser = _build_parser()
+    args = parser.parse_args(["optimize", "run", str(path), *extra_flags])
+    _optimize.apply_run_file(path, args.run_parser, args)
+    assert args.pareto is expected_pareto
+    assert args.objective_specs == expected_specs
+
+
+def test_pareto_flag_keeps_run_files_objectives_and_cli_objective_replaces_pareto_end_to_end(
+    experiment_path, tmp_path, capsys, hooks
+):
+    body = RUN_FILE.replace(
+        'objective = ["maximize:Correct"]',
+        'objective = ["maximize:Correct", "minimize:tokens"]\npareto = true',
+    )
+    path = _write_run_file(tmp_path, body)
+    assert main(["--json", "optimize", "run", str(path), "--objective", f"{AGENTS}:objective"]) == 0, (
+        capsys.readouterr().err
+    )
+    root = _only_run(tmp_path)
+    assert json.loads((root / "run.json").read_text())["objective"] == "Maximize(Correct)"
+    assert json.loads((root / "cli.json").read_text())["pareto"] is False
+
+    # Passing --pareto alone still combines with the run file's objective list.
+    non_pareto = tmp_path / "weighted.toml"
+    non_pareto.write_text(
+        RUN_FILE.replace(
+            'objective = ["maximize:Correct"]',
+            'objective = ["maximize:Correct", "minimize:tokens"]',
+        ).replace('base_dir = "runs"', 'base_dir = "runs2"')
+    )
+    assert main(["--json", "optimize", "run", str(non_pareto), "--pareto"]) == 0, capsys.readouterr().err
+    root2 = (tmp_path / "runs2").iterdir().__next__()
+    assert json.loads((root2 / "run.json").read_text())["objective"].startswith("Pareto(")
+
+
 def test_n_finalists_replaces_the_files_final_pick(experiment_path, tmp_path, capsys, hooks):
     path = _write_run_file(tmp_path, RUN_FILE + f'final_pick = "{AGENTS}:final_pick"\n')
     assert main(["--json", "optimize", "run", str(path), "--n-finalists", "1"]) == 0, capsys.readouterr().err
     assert json.loads((_only_run(tmp_path) / "run.json").read_text())["final_pick"]["n_finalists"] == 1
 
 
-def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, monkeypatch, capsys):
-    models = []
+def _spy_reflection(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
 
-    def reflection(model=None):
-        models.append(model)
+    def reflection(**kwargs):
+        calls.append(kwargs)
         return AddInstruction()
 
-    monkeypatch.setattr(_optimize_module(), "Reflection", reflection)
+    monkeypatch.setattr(_optimize, "Reflection", reflection)
+    return calls
+
+
+def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, monkeypatch, capsys):
+    calls = _spy_reflection(monkeypatch)
     _write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     body = (
@@ -951,14 +1068,125 @@ def test_reflection_model_replaces_the_files_search(experiment_path, tmp_path, m
     )
     path = _write_run_file(tmp_path, body)
     assert main(["--json", "optimize", "run", str(path), "--reflection-model", "some-model"]) == 0
-    assert models == ["some-model"]
+    assert calls == [{"model": "some-model"}]
+
+
+def test_reflection_limits_reach_the_reflection_from_flags_and_the_run_file(
+    experiment_path, tmp_path, monkeypatch, capsys
+):
+    calls = _spy_reflection(monkeypatch)
+    _write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    body = (
+        SETTINGS + 'reflection_max_tokens = 16000\nobjective = ["maximize:Correct"]\n\n[agent]\nconfig = "agent.json"\n'
+    )
+    path = _write_run_file(tmp_path, body)
+    flags = ["--reflection-model-attempts", "3", "--reflection-max-retry-delay", "60"]
+    assert main(["--json", "optimize", "run", str(path), *flags]) == 0, capsys.readouterr().err
+    assert calls == [{"max_tokens": 16000, "model_attempts": 3, "max_retry_delay": 60}]
+    saved = json.loads((_only_run(tmp_path) / "cli.json").read_text())
+    assert (
+        saved["reflection_max_tokens"],
+        saved["reflection_model_attempts"],
+        saved["reflection_max_retry_delay"],
+    ) == (
+        16000,
+        3,
+        60,
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "argument"),
+    [
+        ("--reflection-max-tokens", "max_tokens"),
+        ("--reflection-model-attempts", "model_attempts"),
+        ("--reflection-max-retry-delay", "max_retry_delay"),
+    ],
+)
+def test_reflection_limits_exclude_search_and_need_text(experiment_path, tmp_path, monkeypatch, capsys, flag, argument):
+    assert main([*_run_args(experiment_path, tmp_path), "--search", f"{AGENTS}:search", flag, "5"]) == 2
+    assert f"--search and {flag}: set {argument}= on the search's Reflection" in capsys.readouterr().err
+    config = _write_config(tmp_path, effort="auto")
+    monkeypatch.chdir(tmp_path)
+    args = _config_args(experiment_path, config, tmp_path, "--no-tune-instructions", "--tune", 'effort=["auto","low"]')
+    assert main([*args, flag, "5"]) == 2
+    assert f"{flag} is set, but nothing tuned is text" in capsys.readouterr().err
+
+
+def test_resume_takes_new_reflection_limits_and_keeps_them(experiment_path, tmp_path, monkeypatch, capsys):
+    real = _optimize.Reflection
+    calls = _spy_reflection(monkeypatch)
+    config = _write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert main([*_config_args(experiment_path, config, tmp_path), "--reflection-max-tokens", "16000"]) == 0
+    killed = _killed_copy(_only_run(tmp_path), tmp_path)
+    capsys.readouterr()
+    monkeypatch.setattr(_optimize, "Reflection", real)
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "0"]) == 2
+    assert json.loads((killed / "cli.json").read_text())["reflection_model_attempts"] is None  # a bad value isn't saved
+    calls = _spy_reflection(monkeypatch)
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "3"]) == 0
+    assert calls == [{"max_tokens": 16000, "model_attempts": 3}]
+    saved = json.loads((killed / "cli.json").read_text())
+    keys = ("reflection_max_tokens", "reflection_model_attempts", "reflection_max_retry_delay")
+    assert {key: saved[key] for key in keys} == {
+        "reflection_max_tokens": 16000,
+        "reflection_model_attempts": 3,
+        "reflection_max_retry_delay": None,
+    }
+
+
+class _Reflection(AddInstruction):
+    """`AddInstruction` under `Reflection`'s name, so a run records the default search with no model to call."""
+
+    def __init__(self, **kwargs):
+        super().__init__()
+
+
+_Reflection.__name__ = "Reflection"
+
+
+def test_resume_with_a_reflection_limit_keeps_the_default_search(experiment_path, tmp_path, monkeypatch, capsys):
+    """A run started without a `--reflection-*` flag, its choice declared before its text, resumes with one: the
+    flag's search is the default one, blocks in its order, so it isn't refused as a changed search."""
+    monkeypatch.setattr(blocks, "Reflection", _Reflection)
+    monkeypatch.setattr(_optimize, "Reflection", _Reflection)
+    args = _run_args(experiment_path, tmp_path)
+    args[args.index(f"{AGENTS}:manager_agent")] = f"{AGENTS}:prompt_manager_agent"
+    assert main(args) == 0, capsys.readouterr().err
+    killed = _killed_copy(_only_run(tmp_path), tmp_path)
+    recorded = json.loads((killed / "run.json").read_text())["search"]
+    assert [block["name"] for block in recorded["blocks"]] == ["structure", "numbers", "text"]
+    capsys.readouterr()
+    assert main(["--json", "optimize", "resume", str(killed), "--reflection-model-attempts", "12"]) == 0, (
+        capsys.readouterr().err
+    )
+    assert json.loads((killed / "cli.json").read_text())["reflection_model_attempts"] == 12
+
+
+def test_build_search_puts_the_blocks_in_a_resumed_runs_order():
+    """Without `block_order`, the default search's blocks and schedule with `Reflection` on the text keys; with a
+    run's recorded order, that order, so a run an earlier release started with `--reflection-model` (text first)
+    still resumes."""
+    space = optimize_agents.prompt_manager_agent.space
+    inputs = _optimize.Inputs(experiment_file="x", agent="m:a", reflection_model_attempts=3)
+
+    def shape(search):
+        resolved, schedule = search.resolve(space)
+        return [(block.name, type(block.proposer).__name__, keys) for block, keys in resolved], schedule.config()
+
+    assert shape(_optimize.build_search(space, inputs)) == shape(Search())
+    earlier = shape(Search([Block(_optimize.Reflection(), "system_prompt")]))
+    assert [name for name, _, _ in earlier[0]] == ["text", "structure", "numbers"]
+    assert shape(_optimize.build_search(space, inputs, ["text", "structure", "numbers"])) == earlier
 
 
 def test_ctrl_c_before_the_run_starts(experiment_path, tmp_path, monkeypatch, capsys):
     def interrupted(inputs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(_optimize_module(), "load_experiment", interrupted)
+    monkeypatch.setattr(_optimize, "load_experiment", interrupted)
     assert main(_run_args(experiment_path, tmp_path)) == 130
     assert "interrupted before the run started; nothing was spent" in capsys.readouterr().err
 
@@ -995,8 +1223,6 @@ def test_resume_ignores_cli_json_keys_it_does_not_know(experiment_path, tmp_path
 
 
 def test_a_harness_version_change_warns(caplog):
-    from strands_evals.cli import _optimize
-
     _optimize.check_harness_version(_optimize.Inputs(experiment_file="x", config="agent.json", harness_version="0.0.1"))
     assert "strands-harness version differs" in caplog.text
 
@@ -1006,6 +1232,17 @@ def test_a_harness_version_change_warns(caplog):
     [
         (["--constraint", "tokens"], "--constraint must be METRIC<=X or METRIC>=X"),
         (["--no-tune-instructions"], "--tune-instructions / --no-tune-instructions go with --config"),
+        (["--derived", f"{AGENTS}:cost"], "no --objective or --constraint names --derived 'cost'"),
+        (["--derived", f"{AGENTS}:cost", "--objective", "minimize:cost"], "cost has no bounded range"),
+        (
+            ["--derived", f"{AGENTS}:cost", "--derived", f"{AGENTS}:other_cost", "--constraint", "cost<=1"],
+            f"--derived '{AGENTS}:cost' and '{AGENTS}:other_cost' hold two different Derived metrics named 'cost'",
+        ),
+        (
+            ["--derived", f"{AGENTS}:cost", "--constraint", f"{AGENTS}:other_cost_constraints"],
+            f"--derived '{AGENTS}:cost' and a goal of --objective or --constraint hold two different",
+        ),
+        (["--derived", f"{AGENTS}:tokens_metric"], "Derived metric 'tokens' is named like an evaluator"),
     ],
 )
 def test_more_usage_errors(experiment_path, tmp_path, capsys, extra, message):
@@ -1108,8 +1345,6 @@ def test_a_route_flag_drops_only_the_file_keys_that_conflict(
     ],
 )
 def test_the_host_tools_warning_reads_builtin_tools_as_the_harness_does(tmp_path, caplog, builtin_tools, warned):
-    from strands_evals.cli import _harness
-
     caplog.clear()
     _harness.warn_host_tools(_write_config(tmp_path, builtinTools=builtin_tools))
     assert (f"tools=<{', '.join(warned)}>" in caplog.text) if warned else ("tools=<" not in caplog.text)
@@ -1186,9 +1421,6 @@ def _timeout_config(folder: Path) -> Path:
 
 
 def test_a_float_range_declares_a_float_around_the_config_value(tmp_path):
-    from strands_evals.cli import _harness
-    from strands_evals.optimization import Float
-
     markers, tuned = _harness.declare(_timeout_config(tmp_path), [f"{TIMEOUT}=float:1..60"], tune_instructions=False)
     marker = markers[TIMEOUT.replace(".", "_")]
     assert isinstance(marker, Float) and (marker.min_value, marker.max_value, marker.default) == (1.0, 60.0, 30.0)
@@ -1206,8 +1438,6 @@ def test_a_float_range_declares_a_float_around_the_config_value(tmp_path):
 def test_a_ranged_number_reaches_each_trials_config(
     experiment_path, tmp_path, monkeypatch, capsys, path, kind, low, high, write, tune
 ):
-    from strands_evals.cli import _harness
-
     seen = []
     real = _harness.harness_agent_kwargs_from_config
 
@@ -1290,9 +1520,6 @@ def test_a_bad_range_table_is_a_usage_error(experiment_path, tmp_path, capsys, f
 
 
 def test_a_list_choice_declares_a_json_choice_on_the_config(tmp_path):
-    from strands_evals.cli import _harness
-    from strands_evals.optimization import JsonChoice, Space
-
     config = _write_config(tmp_path)
     markers, tuned = _harness.declare(config, ['builtinTools=[[],["read"]]'], tune_instructions=False)
     marker = markers["builtinTools"]
@@ -1303,8 +1530,78 @@ def test_a_list_choice_declares_a_json_choice_on_the_config(tmp_path):
 
 
 def test_a_list_choice_missing_the_configs_value_is_rejected(tmp_path):
-    from strands_evals.cli import _harness
-
     config = _write_config(tmp_path, builtinTools=["read"])
     with pytest.raises(ValueError, match="the config's value .* must be one of the options"):
         _harness.declare(config, ['builtinTools=[[],["write"]]'], tune_instructions=False)
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("Correct>=baseline-0.05", "Correct >= baseline - 0.05"),
+        ("Correct >= baseline + 0.1", "Correct >= baseline + 0.1"),
+        ("tokens<=baseline*1.2", "tokens <= baseline * 1.2"),
+        ("tokens<=450", "tokens <= 450"),
+    ],
+)
+def test_a_constraint_bound_may_be_set_from_the_baseline(spec, expected):
+    assert str(_optimize.parse_constraint(spec)) == expected
+
+
+def test_a_constraint_bound_may_be_the_baseline_itself():
+    assert str(_optimize.parse_constraint("tokens<=baseline")) == "tokens <= baseline + 0"
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ("tokens<=baseline/2", "must be a number, or baseline"),
+        ("tokens<=baseline*x", "must be a number, or baseline"),
+        ("tokens<=baseline*0", "--constraint 'tokens<=baseline\\*0': AtMost baseline_ratio must be > 0"),
+        ("tokens<=baseline-inf", "must be a number, or baseline"),
+        ("tokens<=baseline+nan", "must be a number, or baseline"),
+        ("tokens<=baseline--0.1", "must be a number, or baseline"),  # not read as baseline + 0.1
+        ("tokens<=baseline*+2", "must be a number, or baseline"),
+        ("tokens<=inf", "--constraint 'tokens<=inf': AtMost bound must be a finite"),
+    ],
+)
+def test_a_bad_baseline_bound_is_a_value_error_with_its_reason(spec, message):
+    with pytest.raises(ValueError, match=message):
+        _optimize.parse_constraint(spec)
+
+
+def test_resume_sets_a_baseline_bound_again_from_cli_json(experiment_path, tmp_path, capsys):
+    derived = (
+        "--derived",
+        f"{AGENTS}:cost",
+        "--objective",
+        "minimize:cost:weight=2:scale=0.1",
+        "--constraint",
+        "cost<=baseline+0.1",
+        "--constraint",
+        "cost<=baseline*1.5",
+    )
+    assert main(_run_args(experiment_path, tmp_path, "--constraint", "tokens<=baseline*1.5", *derived)) == 0
+    original = OptimizationResult.from_file(_only_run(tmp_path) / "result.json")
+    assert original.constraints[1].startswith("tokens <= ") and "(baseline " in original.constraints[1]
+    assert original.constraints[2].startswith("cost <= ") and "(baseline " in original.constraints[2]
+    run = json.loads((original.run_dir / "run.json").read_text())
+    assert run["objective"] == "WeightedSum(Maximize(Correct), Minimize(cost, weight=2, scale=0.1))"
+    assert run["constraints"][2:] == ["cost <= baseline + 0.1", "cost <= baseline * 1.5"]
+    killed = _killed_copy(original.run_dir, tmp_path)
+    capsys.readouterr()
+    assert main(["--json", "optimize", "resume", str(killed)]) == 0
+    resumed = OptimizationResult.from_dict(json.loads(capsys.readouterr().out))
+    assert resumed.constraints == original.constraints
+    assert resumed.best.id == original.best.id and resumed.rollouts_spent == original.rollouts_spent
+    assert json.loads((killed / "run.json").read_text())["constraint_bounds"] == original.constraints
+
+
+def test_a_constraint_table_may_set_its_bound_from_the_baseline(experiment_path, tmp_path, capsys):
+    body = RUN_FILE.replace('constraint = ["tokens<=450"]\n', "") + (
+        '[constraint.c]\nmetric = "tokens"\nat_most = "baseline*1.5"\n'
+    )
+    assert main(["--json", "optimize", "run", str(_write_run_file(tmp_path, body))]) == 0
+    root = _only_run(tmp_path)
+    assert json.loads((root / "cli.json").read_text())["constraints"] == ["tokens<=baseline*1.5"]
+    assert json.loads((root / "run.json").read_text())["constraints"] == ["tokens <= baseline * 1.5"]

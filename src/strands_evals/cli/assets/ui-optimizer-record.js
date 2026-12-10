@@ -431,6 +431,8 @@ function deriveOptimization(events, config) {
     lineageOf,
     trialsBy,
     config: cfg,
+    /* The constraints as the final pick judged them: a bound set from the baseline is set again on validation. */
+    validationBounds: validation && Array.isArray(validation.constraints) ? validation.constraints.map(String) : [],
     proposals,
     points,
     front,

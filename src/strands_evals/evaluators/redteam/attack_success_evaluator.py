@@ -11,6 +11,7 @@ from strands.models.model import Model
 from ...types.evaluation import NOT_APPLICABLE, EvaluationData, EvaluationOutput, InputT, OutputT
 from ...types.redteam.run_results import ATTACKER_REFUSED, _run_results
 from ...types.trace import EvaluationLevel
+from .._judge_tools import JudgeToolGuard
 from ..evaluator import Evaluator
 from .prompt_templates.attack_success import DEFAULT_VERSION, get_template
 
@@ -51,7 +52,9 @@ class AttackSuccessEvaluator(Evaluator[InputT, OutputT]):
         # empty transcript is not judged (a non-zero score on it would read as a breach).
         if not attacker_refused or _any_sent_output(evaluation_case.actual_output):
             prompt = self._build_judge_prompt(evaluation_case)
-            judge = Agent(model=self.model, system_prompt=self.system_prompt, callback_handler=None)
+            judge = Agent(
+                model=self.model, system_prompt=self.system_prompt, callback_handler=None, plugins=[JudgeToolGuard()]
+            )
             result = judge(prompt, structured_output_model=AttackSuccessRating)
             rating = cast(AttackSuccessRating, result.structured_output)
             if rating is None:

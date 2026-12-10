@@ -28,9 +28,11 @@ from strands_evals.evaluators import (
     ToolCalled,
     TrajectoryEvaluator,
 )
+from strands_evals.evaluators._judge_tools import JudgeToolCallError
 from strands_evals.evaluators.skill_selection_accuracy_evaluator import SkillSelectionScore
 from strands_evals.experiment import is_throttling_error
 from strands_evals.providers.trace_provider import TraceProvider
+from strands_evals.tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from strands_evals.types import COULD_NOT_EVALUATE, EvaluationData, EvaluationOutput
 from strands_evals.types.evaluation import NOT_APPLICABLE
 from strands_evals.types.trace import (
@@ -804,9 +806,10 @@ def test_experiment_from_dict_builtin_evaluators_round_trip(evaluator_type):
     assert isinstance(experiment.evaluators[0], cls)
 
 
-def test_experiment_to_file_round_trip_with_evaluator_tools(tmp_path):
-    """OutputEvaluator with tools survives to_file/from_file: string tools round-trip,
-    decorated-function tools are skipped instead of crashing serialization (issue #373)."""
+@pytest.mark.parametrize("evaluator_class", [OutputEvaluator, TrajectoryEvaluator])
+def test_experiment_to_file_round_trip_with_evaluator_tools(tmp_path, evaluator_class):
+    """An evaluator with tools survives to_file/from_file: string tools round-trip,
+    decorated-function tools are skipped instead of crashing serialization (issues #373, #381)."""
 
     @strands_tool
     def verify_claim(claim: str) -> str:
@@ -814,7 +817,7 @@ def test_experiment_to_file_round_trip_with_evaluator_tools(tmp_path):
         return "verified"
 
     cases = [Case(name="test", input="hello")]
-    evaluator = OutputEvaluator(rubric="rubric", tools=[verify_claim, "my_pkg.calculator"])
+    evaluator = evaluator_class(rubric="rubric", tools=[verify_claim, "my_pkg.calculator"])
     experiment = Experiment(cases=cases, evaluators=[evaluator])
     file_path = tmp_path / "experiment.json"
 
@@ -822,8 +825,15 @@ def test_experiment_to_file_round_trip_with_evaluator_tools(tmp_path):
     loaded = Experiment.from_file(str(file_path))
 
     assert len(loaded.evaluators) == 1
-    assert isinstance(loaded.evaluators[0], OutputEvaluator)
+    assert isinstance(loaded.evaluators[0], evaluator_class)
     assert loaded.evaluators[0].tools == ["my_pkg.calculator"]
+    if evaluator_class is TrajectoryEvaluator:  # the judge still gets the built-in scorers
+        assert loaded.evaluators[0]._tools == [
+            exact_match_scorer,
+            in_order_match_scorer,
+            any_order_match_scorer,
+            "my_pkg.calculator",
+        ]
 
 
 def test_experiment_to_file_rejects_nan_without_corrupting_existing_file(tmp_path):
@@ -1320,6 +1330,33 @@ def test_experiment_run_evaluations_wrapped_context_overflow_is_detected():
 
     assert report.detailed_results[0][0].could_not_evaluate is True
     assert report.test_passes[0] is False
+
+
+def test_experiment_run_evaluations_judge_stopped_for_missing_tools_is_not_applicable():
+    """A judge stopped for calling tools it doesn't have never judged, so its row is could-not-evaluate."""
+
+    class StrayingEvaluator(Evaluator[str, str]):
+        def evaluate(self, evaluation_case: EvaluationData[str, str]) -> list[EvaluationOutput]:
+            # As the judge agent raises it: Strands wraps the hook's error in EventLoopException.
+            try:
+                raise JudgeToolCallError("The judge called tools it doesn't have")
+            except JudgeToolCallError as e:
+                raise EventLoopException(e) from e
+
+    experiment = Experiment(
+        cases=[Case(name="t", input="x", expected_output="x")], evaluators=[MockEvaluator(), StrayingEvaluator()]
+    )
+
+    report = experiment.run_evaluations(lambda c: c.input)
+
+    rows_by_evaluator = {row["evaluator"]: i for i, row in enumerate(report.cases)}
+    straying = rows_by_evaluator["StrayingEvaluator"]
+    assert report.test_passes[straying] is False
+    assert "Could not evaluate: judge kept calling tools it doesn't have" in report.reasons[straying]
+    [row] = report.detailed_results[straying]
+    assert row.could_not_evaluate is True
+    assert row.metadata == {COULD_NOT_EVALUATE: "judge_called_missing_tools"}
+    assert report.overall_score == 1.0
 
 
 def test_experiment_run_evaluations_error_after_a_handled_overflow_is_still_a_failure():

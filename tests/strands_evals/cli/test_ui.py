@@ -1304,10 +1304,27 @@ def test_resolve_within_rejects_a_symlink_out_of_the_tree(tmp_path: Path):
 # ── writes ──
 
 
-def test_validate_experiment_payload_rejects_a_case_the_library_would_refuse():
-    # The rest of the message is pydantic's.
-    with pytest.raises(ValueError, match="^case 'no input' is not valid: "):
-        validate_experiment_payload({"cases": [{"name": "no input"}], "evaluators": []})
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ({"name": "no input"}, "case 'no input' was not saved: Input is required."),
+        (
+            {"name": "env", "input": "hi", "expected_environment_state": {"echo": "echo2"}},
+            "case 'env' was not saved: Expected environment state must be a list.",
+        ),
+        (
+            {"input": "hi", "expected_interactions": [{"node_name": 1}, {"node_name": "a", "messages": 2}]},
+            "case 'index 0' was not saved: Expected interactions item 1 field 'node_name' must be text. "
+            "Expected interactions item 2 field 'messages' must be a list.",
+        ),
+        ({"input": "hi", "session_id": 1}, "case 'index 0' was not saved: session_id must be text."),
+    ],
+)
+def test_validate_experiment_payload_names_what_is_wrong_with_a_case(case, message):
+    with pytest.raises(ValueError) as refused:
+        validate_experiment_payload({"cases": [case], "evaluators": []})
+
+    assert str(refused.value) == message
 
 
 def test_validate_experiment_payload_keeps_an_evaluator_it_cannot_resolve():

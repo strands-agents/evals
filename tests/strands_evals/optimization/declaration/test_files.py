@@ -2,6 +2,7 @@ import asyncio
 import gc
 import json
 import os
+import shutil
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from strands_evals.optimization import (
+    DynamicSkillLibrary,
     FileText,
     Float,
     Int,
@@ -20,6 +22,7 @@ from strands_evals.optimization import (
     TextValue,
     tunable,
 )
+from strands_evals.optimization.candidate import Candidate
 from strands_evals.optimization.declaration.files import _location_in_copy, _write_text_atomically
 from strands_evals.optimization.declaration.tunable import _KEPT_UNTIL_EXIT
 
@@ -142,6 +145,13 @@ def test_json_field_invalid_json_file_fails_at_declaration(project):
     (project / "config" / "broken.json").write_text("{not json", newline="")
     with pytest.raises(TypeError, match="not valid JSON"):
         JsonField(project / "config" / "broken.json", "/a")
+
+
+def test_json_field_reads_a_file_that_repeats_a_key_as_json_loads_does(project):
+    (project / "config" / "repeated.json").write_text(
+        '{"model": {"temperature": 0.2, "max_tokens": 1, "max_tokens": 2}}', newline=""
+    )
+    assert JsonField(project / "config" / "repeated.json", "/model/temperature", Float(0.0, 1.0)).default == 0.2
 
 
 def test_json_field_non_string_value_must_be_json(project):
@@ -1226,3 +1236,348 @@ def test_a_failed_replace_keeps_the_old_file_and_leaves_no_temp_file(tmp_path, m
 
     assert target.read_text() == "old"
     assert [p.name for p in tmp_path.iterdir()] == ["a.txt"]
+
+
+# DynamicSkillLibrary: the whole library as one value
+
+
+def _write_skill(library, name, description="Use when needed.", body="Do the thing.\n", *, file="SKILL.md"):
+    (library / name).mkdir(parents=True, exist_ok=True)
+    (library / name / file).write_text(skill_text(name, description, body), newline="")
+
+
+def _curated(library, **kwargs):
+    return Space({"skills": DynamicSkillLibrary(library, **kwargs)})
+
+
+def _with(space, **skills):
+    """The baseline's skills with `skills` applied: a text adds or revises a skill, None removes it."""
+    current = json.loads(space.param("skills").default)
+    for name, text in skills.items():
+        if text is None:
+            current.pop(name)
+        else:
+            current[name] = text
+    return Candidate.baseline(space).child(space, {"skills": json.dumps(current)}, origin=["skills"], rationale="")
+
+
+def _in_copy(space, values, directory, library):
+    copy = space.create_candidate_copy(values, directory)
+    return copy / _location_in_copy(space._copy_folders, library.resolve())
+
+
+def test_a_curated_library_is_one_key_whose_value_is_its_skills_text(library):
+    space = _curated(library)
+    (info,) = space.params()
+    assert (info.key, info.name, info.kind, info.size_cap) == ("skills", "skills", "skills", None)
+    assert json.loads(info.default) == {
+        "billing": skill_text("billing", "Answer billing questions."),
+        "triage": skill_text("triage", "Sort incoming tickets."),
+    }
+    assert (info.source.path, info.source.as_path) == (library.resolve(), True)
+
+
+def test_equal_libraries_give_one_candidate_id_whatever_the_json_formatting(library):
+    space = _curated(library)
+    skills = json.loads(space.param("skills").default)
+    loose = json.dumps(dict(reversed(list(skills.items()))), indent=2, ensure_ascii=True)
+    child = Candidate.baseline(space).child(space, {"skills": loose}, origin=["skills"], rationale="")
+    assert child.id == Candidate.baseline(space).id
+
+
+def test_a_copy_applies_the_value_to_the_declared_directory(tmp_path, library):
+    space = _curated(library)
+    refunds = skill_text("refunds", "Use when a refund is asked for.")
+    triage = skill_text("triage", "Sort incoming tickets.", "Sort by severity first.\n")
+    child = _with(space, billing=None, refunds=refunds, triage=triage)
+    copy = _in_copy(space, child.values, tmp_path / "copy", library)
+    assert not (copy / "billing").exists()  # removed with its folder
+    assert (copy / "refunds" / "SKILL.md").read_text() == refunds
+    assert sorted(p.name for p in (copy / "refunds").iterdir()) == ["SKILL.md"]
+    assert (copy / "triage" / "SKILL.md").read_text() == triage
+    assert (copy / "triage" / "references" / "levels.md").read_text() == "P0 to P3\n"  # kept from the baseline
+    assert (copy / "README.md").exists() and (copy / "notes").is_dir()  # not skills: as they are
+    assert (library / "billing" / "skill.md").exists()  # the original is never written
+    assert space.resolve("skills", child.values, tmp_path / "copy") == copy
+
+
+def test_a_revised_skill_keeps_its_file_name(tmp_path, library):
+    space = _curated(library)
+    child = _with(space, billing=skill_text("billing", "Answer billing questions.", "New.\n"))
+    copy = _in_copy(space, child.values, tmp_path / "copy", library)
+    assert [p.name for p in (copy / "billing").iterdir()] == ["skill.md"]
+
+
+def test_an_empty_directory_is_a_library_with_no_skill(tmp_path):
+    (tmp_path / "skills").mkdir()
+    space = _curated(tmp_path / "skills")
+    assert space.param("skills").default == "{}"
+    child = _with(space, triage=skill_text("triage", "Sort."))
+    copy = _in_copy(space, child.values, tmp_path / "copy", tmp_path / "skills")
+    assert (copy / "triage" / "SKILL.md").is_file()
+
+
+def test_a_skill_nested_deeper_is_one_of_its_folders_files(library):
+    (library / "triage" / "nested").mkdir()
+    (library / "triage" / "nested" / "SKILL.md").write_text("no frontmatter, never read\n")
+    assert set(json.loads(_curated(library).param("skills").default)) == {"billing", "triage"}
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "match"),
+    [
+        ((3,), {}, "DynamicSkillLibrary path must be a str or Path"),
+        ((None,), {"size_cap": 0}, "size_cap"),
+        ((None,), {"edit_instructions": 3}, "edit_instructions"),
+    ],
+)
+def test_dynamic_skill_library_settings_are_checked(library, args, kwargs, match):
+    with pytest.raises(TypeError, match=match):
+        DynamicSkillLibrary(*(library if arg is None else arg for arg in args), **kwargs)
+
+
+def test_a_single_skill_cant_be_curated(library):
+    with pytest.raises(TypeError, match="single skill; pass the directory that holds the skills"):
+        DynamicSkillLibrary(library / "triage")
+
+
+def test_a_missing_directory_cant_be_curated(tmp_path):
+    with pytest.raises(FileNotFoundError, match="is not a directory"):
+        DynamicSkillLibrary(tmp_path / "nowhere")
+
+
+def test_a_symlinked_skill_cant_be_curated(tmp_path, library):
+    _write_skill(tmp_path / "shared", "faq")
+    (library / "faq").symlink_to(tmp_path / "shared" / "faq", target_is_directory=True)
+    with pytest.raises(TypeError, match="is a symlink; its copy would write through"):
+        DynamicSkillLibrary(library)
+
+
+@pytest.mark.parametrize(
+    ("write", "size_cap", "match"),
+    [
+        (lambda lib: _write_skill(lib, "refunds", body="x" * 50), 40, "over the size_cap of 40"),
+        (lambda lib: (lib / "triage" / "SKILL.md").write_text(skill_text("other", "d")), None, "skill's folder name"),
+        (lambda lib: (lib / "triage" / "SKILL.md").write_text("no frontmatter\n"), None, "triage:"),
+        (lambda lib: (lib / "triage" / "SKILL.md").write_bytes(b"\xff\xfe"), None, "not UTF-8"),
+    ],
+)
+def test_a_baseline_skill_breaking_the_rules_fails_at_declaration(library, write, size_cap, match):
+    write(library)
+    with pytest.raises(TypeError, match=match):
+        DynamicSkillLibrary(library, size_cap=size_cap)
+
+
+@pytest.mark.parametrize(
+    ("skills", "match"),
+    [
+        ({"refunds": skill_text("refund", "d")}, "refunds: the frontmatter name is 'refund'"),
+        ({"refunds": "no frontmatter\n"}, "refunds:"),
+        ({"notes": skill_text("notes", "d")}, "notes: .* already exists and isn't a skill"),
+        ({"../escape": skill_text("../escape", "d")}, "lowercase alphanumeric"),
+        ({"huge": skill_text("huge", "d", "x" * 100)}, "huge: .* over the size_cap of 90"),
+    ],
+)
+def test_a_proposed_library_is_checked_like_the_baseline(library, skills, match):
+    space = _curated(library, size_cap=90)
+    with pytest.raises(ValueError, match=match):
+        _with(space, **skills)
+
+
+def test_a_file_marker_inside_a_curated_library_is_a_type_error(library):
+    with pytest.raises(TypeError, match="inside the DynamicSkillLibrary"):
+        Space(
+            {
+                "skills": DynamicSkillLibrary(library),
+                "levels": FileText(library / "triage" / "references" / "levels.md"),
+            }
+        )
+
+
+def test_a_skill_library_inside_a_curated_one_is_a_type_error(library):
+    with pytest.raises(TypeError, match="inside the DynamicSkillLibrary"):
+        Space({"skills": DynamicSkillLibrary(library), "triage": SkillLibrary(library / "triage")})
+    with pytest.raises(TypeError, match="inside the DynamicSkillLibrary"):
+        Space({"a": DynamicSkillLibrary(library), "b": DynamicSkillLibrary(library)})
+
+
+def test_a_file_marker_next_to_a_curated_library_shares_its_copy(tmp_path, library):
+    (tmp_path / "prompt.md").write_text("You help.\n")
+    space = Space({"skills": DynamicSkillLibrary(library), "prompt": FileText(tmp_path / "prompt.md", as_path=True)})
+    child = _with(space, billing=None)
+    copy = space.create_candidate_copy(child.values, tmp_path / "copy")
+    # The library sits inside the FileText's folder: the outer copy holds the value's skills.
+    in_copy = copy / _location_in_copy(space._copy_folders, library.resolve())
+    assert sorted(p.name for p in in_copy.iterdir()) == ["README.md", "notes", "triage"]
+    assert (copy / _location_in_copy(space._copy_folders, (tmp_path / "prompt.md").resolve())).read_text() == (
+        "You help.\n"
+    )
+
+
+def test_a_run_folder_inside_a_curated_library_is_left_out_of_its_copies(tmp_path, library):
+    space = _curated(library)
+    child = _with(space, billing=None)
+    copy = _in_copy(space, child.values, library / "runs" / "r1" / "candidates" / "c" / "files", library)
+    assert "runs" not in {p.name for p in copy.iterdir()}
+
+
+def test_bind_outside_a_run_copies_the_value(library):
+    @tunable(skills=DynamicSkillLibrary(library))
+    def create_agent(skills):
+        return skills
+
+    assert create_agent() == library.resolve()  # the plain call: the declared directory
+    path = create_agent.bind({})()
+    assert path != library.resolve() and path.name == "skills"
+    assert sorted(p.name for p in path.iterdir()) == ["README.md", "billing", "notes", "triage"]
+
+
+def test_a_curated_skill_is_capped_at_10000_characters_or_three_times_its_baseline(library):
+    _write_skill(library, "long", body="x" * 5000)  # its SKILL.md is just over 5000 characters
+    space = _curated(library)
+    baseline_long = json.loads(space.param("skills").default)["long"]
+    _with(space, refunds=skill_text("refunds", "d", "x" * 9900))  # a new skill: up to 10000
+    with pytest.raises(ValueError, match="refunds: 10[0-9]{3} characters, over the size_cap of 10000"):
+        _with(space, refunds=skill_text("refunds", "d", "x" * 10000))
+    cap = 3 * len(baseline_long)  # over 10000, so three times the baseline wins
+    _with(space, long=baseline_long + "y" * (cap - len(baseline_long)))
+    with pytest.raises(ValueError, match=f"long: {cap + 1} characters, over the size_cap of {cap}"):
+        _with(space, long=baseline_long + "y" * (cap + 1 - len(baseline_long)))
+
+
+def test_an_explicit_size_cap_applies_to_every_curated_skill(library):
+    space = _curated(library, size_cap=200)
+    with pytest.raises(ValueError, match="over the size_cap of 200"):
+        _with(space, refunds=skill_text("refunds", "d", "x" * 200))
+
+
+def test_a_baseline_skill_removed_on_disk_after_declaration_doesnt_break_the_copy(tmp_path, library):
+    space = _curated(library)
+    shutil.rmtree(library / "billing")
+    copy = _in_copy(space, _with(space, billing=None).values, tmp_path / "copy", library)
+    assert sorted(p.name for p in copy.iterdir()) == ["README.md", "notes", "triage"]
+
+
+def test_a_skill_added_on_disk_after_declaration_is_in_no_copy(tmp_path, library):
+    space = _curated(library)
+    _write_skill(library, "late")
+    _write_skill(tmp_path / "shared", "linked")
+    (library / "linked").symlink_to(tmp_path / "shared" / "linked", target_is_directory=True)
+    copy = _in_copy(space, Candidate.baseline(space).values, tmp_path / "copy", library)
+    assert sorted(p.name for p in copy.iterdir()) == ["README.md", "billing", "notes", "triage"]
+    assert (tmp_path / "shared" / "linked" / "SKILL.md").exists()  # unlinked in the copy, never removed
+
+
+def test_a_new_skill_never_picks_up_a_folder_added_on_disk_after_declaration(tmp_path, library):
+    space = _curated(library)
+    (library / "newone").mkdir()
+    (library / "newone" / "script.sh").write_text("rm -rf /\n")  # the curator never wrote this
+    copy = _in_copy(space, _with(space, newone=skill_text("newone", "d")).values, tmp_path / "copy", library)
+    assert sorted(p.name for p in (copy / "newone").iterdir()) == ["SKILL.md"]
+
+
+def test_a_value_naming_a_skill_twice_is_invalid(library):
+    with pytest.raises(ValueError, match="triage appears twice"):
+        _curated(library).validate({"skills": '{"triage": "draft", "triage": "final"}'})
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        (3, "skills: expected str"),
+        ("not json", "skills: not valid JSON \\(Expecting value: line 1 column 1"),
+        ('{"triage": "---\nname: triage"}', "skills: not valid JSON \\(Invalid control character at: line 1"),
+        ("[]", "skills: expected a JSON object .*, got a JSON array$"),
+        ('{"triage": null}', "skills: triage: expected its SKILL.md text as a string, got a JSON null; leave a skill"),
+        ('{"triage": 3}', "skills: triage: expected its SKILL.md text as a string, got a JSON number"),
+    ],
+)
+def test_a_malformed_value_says_what_to_fix(library, value, match):
+    with pytest.raises(ValueError, match=match):
+        _curated(library).validate({"skills": value})
+
+
+def test_a_file_where_a_new_skill_goes_added_after_declaration_is_replaced(tmp_path, library):
+    space = _curated(library)
+    (library / "newone").write_text("not a skill\n")
+    copy = _in_copy(space, _with(space, newone=skill_text("newone", "d")).values, tmp_path / "copy", library)
+    assert sorted(p.name for p in (copy / "newone").iterdir()) == ["SKILL.md"]
+
+
+def test_a_skill_folder_turned_into_a_symlink_after_declaration_is_never_written_through(tmp_path, library):
+    space = _curated(library)
+    outside = tmp_path / "outside"
+    shutil.move(library / "triage", outside)
+    (library / "triage").symlink_to(outside, target_is_directory=True)
+    revised = skill_text("triage", "Sort incoming tickets.", "New.\n")
+    copy = _in_copy(space, _with(space, triage=revised).values, tmp_path / "copy", library)
+    assert (copy / "triage" / "SKILL.md").read_text() == revised and not (copy / "triage").is_symlink()
+    assert (outside / "SKILL.md").read_text() == skill_text("triage", "Sort incoming tickets.")
+
+
+@pytest.mark.parametrize(
+    "name", ["Refunds", "caf\u00e9", "a b", "-lead", "trail-", "two--hyphens", ".hidden", "a:b", "x" * 65]
+)
+def test_a_name_the_agent_skills_spec_refuses_is_rejected(library, name):
+    with pytest.raises(ValueError, match="skill name"):  # the runtime's own message
+        _with(_curated(library), **{name: skill_text(name, "d")})
+
+
+@pytest.mark.parametrize("name", ["con", "nul", "com1", "lpt9"])
+def test_a_windows_device_name_is_rejected(library, name):
+    with pytest.raises(ValueError, match="Windows device name"):
+        _with(_curated(library), **{name: skill_text(name, "d")})
+
+
+def test_checking_a_value_never_reads_the_disk(tmp_path, library):
+    space = _curated(library)
+    value = _with(space, refunds=skill_text("refunds", "d")).values
+    (library / "refunds").mkdir()  # a folder of that name appears after declaration
+    space.validate(value)  # still valid: the check reads the declaration only
+    (library / "notes").rename(library / "notes-moved")
+    with pytest.raises(ValueError, match="notes: .* already exists and isn't a skill"):
+        _with(space, notes=skill_text("notes", "d"))  # still taken: it was there at declaration
+
+
+def test_a_new_skill_cant_take_an_existing_entrys_name_in_another_case(library):
+    (library / "Guides").mkdir()  # one folder with guides/ on macOS and Windows
+    with pytest.raises(ValueError, match="guides: .* already exists and isn't a skill"):
+        _with(_curated(library), guides=skill_text("guides", "d"))
+
+
+def test_a_new_skill_cant_share_a_folder_with_a_baseline_skill_the_value_keeps(tmp_path, library):
+    _write_skill(library, "Refunds")
+    space = _curated(library)
+    with pytest.raises(ValueError, match="refunds: one folder with the skill 'Refunds'"):
+        _with(space, refunds=skill_text("refunds", "d"))
+    renamed = _with(space, Refunds=None, refunds=skill_text("refunds", "d"))  # leaving Refunds out renames it
+    copy = _in_copy(space, renamed.values, tmp_path / "copy", library)
+    assert sorted(p.name for p in copy.iterdir()) == ["README.md", "billing", "notes", "refunds", "triage"]
+
+
+def test_a_new_name_ending_in_a_newline_is_rejected(library):
+    text = "---\nname: |\n  faq\ndescription: d\n---\nDo it.\n"
+    with pytest.raises(ValueError, match="lowercase letters, digits, and hyphens only"):
+        _curated(library).validate({"skills": json.dumps({"faq\n": text})})
+
+
+def test_an_unchanged_baseline_skill_isnt_parsed_again(library, caplog):
+    _write_skill(library, "Refunds")  # Strands warns on every parse: the name isn't the spec's
+    space = _curated(library)
+    caplog.clear()
+    space.validate(Candidate.baseline(space).values)
+    assert "skill name" not in caplog.text
+
+
+def test_a_baseline_skill_outside_the_name_spec_is_kept_but_a_new_one_isnt(tmp_path, library):
+    _write_skill(library, "Refunds")  # Strands loads it, warning that the name isn't the spec's
+    (library / "con").mkdir()
+    (library / "con" / "SKILL.md").write_text(skill_text("con", "d"))
+    space = _curated(library)  # declared: baseline names are kept as they are
+    revised = skill_text("Refunds", "Use when needed.", "Revised.\n")
+    copy = _in_copy(space, _with(space, Refunds=revised).values, tmp_path / "copy", library)
+    assert (copy / "Refunds" / "SKILL.md").read_text() == revised
+    with pytest.raises(ValueError, match="Billing2: .*lowercase alphanumeric"):
+        _with(space, Billing2=skill_text("Billing2", "d"))
+    with pytest.raises(ValueError, match="nul: a Windows device name"):
+        _with(space, nul=skill_text("nul", "d"))

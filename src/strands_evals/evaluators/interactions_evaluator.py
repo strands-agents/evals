@@ -5,6 +5,7 @@ from strands.context_manager import Offload
 from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
+from ._judge_tools import JudgeToolGuard
 from .evaluator import Evaluator
 from .prompt_templates.prompt_templates import judge_interactions_template as SYSTEM_PROMPT
 
@@ -192,6 +193,7 @@ class InteractionsEvaluator(Evaluator[InputT, OutputT]):
             model=self.model,
             system_prompt=self.system_prompt,
             callback_handler=None,
+            plugins=[JudgeToolGuard()],
             context_manager={
                 "strategies": [Offload.drop("*").when(preserve_recent=num_interactions)],
                 "archive": False,
@@ -237,6 +239,7 @@ class InteractionsEvaluator(Evaluator[InputT, OutputT]):
             model=self.model,
             system_prompt=self.system_prompt,
             callback_handler=None,
+            plugins=[JudgeToolGuard()],
             context_manager={
                 "strategies": [Offload.drop("*").when(preserve_recent=num_interactions)],
                 "archive": False,

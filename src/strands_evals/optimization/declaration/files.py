@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import uuid
 from collections.abc import Iterable, Sequence
@@ -25,6 +26,11 @@ from .markers import (
     _is_finite_number,
     _is_int,
     _Marker,
+)
+
+# Names Windows reserves for devices: the one kind of spec skill name no folder can have.
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 )
 
 
@@ -368,14 +374,7 @@ class SkillLibrary(_Marker):
         if only is not None and not only:
             raise TypeError("SkillLibrary only names no skill; pass None to tune every skill")
         selected = None if only is None else set(only)
-        self.path = Path(path).expanduser().resolve()
-        if not self.path.is_dir():
-            where = (
-                ""
-                if Path(path).is_absolute()
-                else f" (looked for {self.path}, from the working directory {Path.cwd()})"
-            )
-            raise FileNotFoundError(f"SkillLibrary: {path} is not a directory{where}")
+        self.path = _existing_directory(path, "SkillLibrary")
         self.size_cap = size_cap
         self.edit_instructions = edit_instructions
         root_file = _skill_file_in(self.path)
@@ -440,6 +439,211 @@ class SkillLibrary(_Marker):
                     f"SkillLibrary: {folders[name]} and {file.parent} both name their skill {name!r}; "
                     "the runtime keeps only one, so give each a unique name"
                 )
+
+
+class DynamicSkillLibrary(_Marker):
+    """A directory of skills tuned as a whole, so a proposal can also add and remove skills.
+
+    The path is the folder the agent loads its skills from; the declared name is the factory's
+    parameter, which receives the candidate's copy of that folder (the original in the plain call).
+    The factory is the one a `SkillLibrary` takes:
+
+        skills/                    # DynamicSkillLibrary("skills"): one key, skills
+          triage/SKILL.md
+          billing/SKILL.md
+
+        @tunable(skills=DynamicSkillLibrary("skills"))
+        def create_agent(skills: Path) -> Agent:
+            return Agent(plugins=[AgentSkills(skills=skills)])
+
+    A skill is a direct subdirectory holding a `SKILL.md` (or `skill.md`) in the Agent Skills format
+    (agentskills.io), read as the Strands runtime reads it; a folder nested deeper is one of its files.
+    The value is a JSON object of folder name -> `SKILL.md` text: a revised skill keeps its other
+    files, a new one holds only its `SKILL.md`, and a skill is renamed by moving its text to the new
+    name, which drops its other files. Every name must equal its folder's, and a new skill's must be
+    one the Agent Skills spec allows (lowercase letters, digits, and hyphens), as a strict
+    `AgentSkills` requires; a baseline skill keeps the name it has. Entries that aren't skills are
+    copied as they are, and no `FileText` or `JsonField` may declare a file inside the library, since
+    its value decides which skill folders it holds.
+    """
+
+    # To `Space` a file marker on the library's directory (`write`, `_canonical`, `_format_problem`), plus
+    # `_files_of` for the diff, since the value spans several files.
+
+    def __init__(self, path: str | Path, *, size_cap: int | None = None, edit_instructions: str | None = None):
+        """Declare the whole library, every skill's `SKILL.md` text, as one tunable value.
+
+        Args:
+            path: The directory that holds the skills (an empty one is accepted); a relative path is
+                taken from the current working directory.
+            size_cap: Max characters per `SKILL.md`; None means `max(10000, 3 * len(baseline))` for
+                each (10000 for a new skill).
+            edit_instructions: Shown to the proposer next to the library.
+
+        Raises:
+            FileNotFoundError: `path` is not a directory.
+            TypeError: `path` isn't a str or Path or is a single skill's directory, `size_cap` isn't a
+                positive integer, `edit_instructions` isn't a str, the directory or a folder in it can't
+                be read, a skill's folder or `SKILL.md` is a symlink (its copy would write through to
+                the original), or a skill's `SKILL.md` isn't UTF-8, lacks frontmatter with a `name`
+                and `description`, names another folder, or is over its size cap.
+        """
+        _check_positive_int("size_cap", size_cap)
+        _check_str("edit_instructions", edit_instructions)
+        path = _existing_directory(path, "DynamicSkillLibrary")
+        if _skill_file_in(path) is not None:
+            raise TypeError(f"DynamicSkillLibrary: {path} is a single skill; pass the directory that holds the skills")
+        self.path = path  # the library's directory, which the candidate's copy holds
+        self.copied = path
+        self.size_cap = size_cap
+        self.edit_instructions = edit_instructions
+        # A baseline skill's folder name -> its SKILL.md's name on disk (SKILL.md or skill.md).
+        self._skill_files: dict[str, str] = {}
+        skills: dict[str, str] = {}
+        others: set[str] = set()
+        for child in sorted(path.iterdir()):
+            skill_file = _skill_file_in(child) if child.is_dir() else None
+            if skill_file is None:
+                others.add(child.name.lower())
+                continue
+            if child.is_symlink() or skill_file.is_symlink():
+                raise TypeError(
+                    f"DynamicSkillLibrary: {child if child.is_symlink() else skill_file} is a symlink; its copy "
+                    "would write through to the original, so replace it with what it links to"
+                )
+            skills[child.name] = _read_text(skill_file, "DynamicSkillLibrary")
+            self._skill_files[child.name] = skill_file.name
+        self._baseline_skills = skills
+        # Every other entry's name, lowercased like a skill's: a new skill can't take one (one folder on a
+        # case-insensitive file system), and checking a value never reads the disk.
+        self._other_entries = frozenset(others)
+        self.default = _skills_json(skills)
+        problems = self._problems(skills)
+        if problems:
+            raise TypeError(f"DynamicSkillLibrary: {path}: " + "; ".join(problems))
+
+    def _parse(self, value: Any) -> dict[str, str]:
+        """The skills a value holds, folder name -> `SKILL.md` text.
+
+        Raises `ValueError` saying what is wrong, for the proposer to fix: JSON that doesn't parse
+        (with where), a skill named twice (`json.loads` would keep the last silently), something
+        other than an object, or a skill whose text isn't a string.
+        """
+        if not isinstance(value, str):
+            raise ValueError(f"expected JSON text, got {type(value).__name__}")
+        try:
+            skills = json.loads(value, parse_constant=_reject_constant, object_pairs_hook=_reject_duplicate_keys)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"not valid JSON ({error})") from None
+        if not isinstance(skills, dict):
+            raise ValueError(
+                "expected a JSON object mapping each skill's folder name to its SKILL.md text, "
+                f"got a JSON {_json_kind(skills)}"
+            )
+        for name, text in skills.items():
+            if not isinstance(text, str):
+                raise ValueError(
+                    f"{name}: expected its SKILL.md text as a string, got a JSON {_json_kind(text)}; "
+                    "leave a skill out to remove it"
+                )
+        return skills
+
+    def _canonical(self, value: Any) -> Any:
+        """The value as sorted, compact JSON, so equal libraries get one candidate id; anything else as is."""
+        try:
+            return _skills_json(self._parse(value))
+        except ValueError:
+            return value
+
+    def _format_problem(self, value: str) -> str | None:
+        """Every problem with the value's skills in one line, or None."""
+        try:
+            skills = self._parse(value)
+        except ValueError as error:
+            return str(error)
+        # A baseline skill holding its baseline text was checked at declaration.
+        changed = {name: text for name, text in skills.items() if text != self._baseline_skills.get(name)}
+        kept = {name.lower(): name for name in skills if name in self._skill_files}
+        return "; ".join(self._problems(changed, kept)) or None
+
+    def _problems(self, skills: dict[str, str], kept: dict[str, str] | None = None) -> list[str]:
+        """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none.
+
+        A new skill's `SKILL.md` must pass the Strands runtime's strict parse, and its whole name the
+        spec's rule (1-64 lowercase letters, digits, and hyphens), which also makes it a safe folder
+        name; it can't be a Windows device name, nor share a folder, on a case-insensitive file system,
+        with an entry that isn't a skill or with a baseline skill in `kept` (lowercased name -> name,
+        the baseline skills the value keeps). A baseline skill's folder already exists, so its name is
+        held only to the lenient parse the runtime loads it with. Either way the name must be the
+        folder's. Reads only the declaration, never the disk, so a value is valid or not for good.
+        """
+        problems: list[str] = []
+        for name, text in sorted(skills.items()):
+            new = name not in self._skill_files
+            try:
+                skill_name = _skill_name(text, strict=new)
+            except ValueError as error:
+                problems.append(f"{name}: {error}")
+                continue
+            if skill_name != name:
+                problems.append(f"{name}: the frontmatter name is {skill_name!r}; it must be the skill's folder name")
+                continue
+            # The runtime's pattern ends in `$`, which also matches before a final newline.
+            if new and not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", name):
+                problems.append(f"{name!r}: a skill name is lowercase letters, digits, and hyphens only")
+                continue
+            if new and kept and name in kept:
+                problems.append(
+                    f"{name}: one folder with the skill {kept[name]!r} on a case-insensitive file system; "
+                    f"keep one, or leave {kept[name]!r} out to rename it"
+                )
+                continue
+            if new and name.upper() in _WINDOWS_DEVICES:
+                problems.append(f"{name}: a Windows device name, which no folder can have; rename the skill")
+                continue
+            if new and name in self._other_entries:
+                problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
+                continue
+            cap = self._cap(name)
+            if len(text) > cap:
+                problems.append(f"{name}: {len(text)} characters, over the size_cap of {cap}")
+        return problems
+
+    def _cap(self, name: str) -> int:
+        """The most characters skill `name`'s `SKILL.md` may hold: `size_cap`, else `max(10000, 3 * baseline)`."""
+        if self.size_cap is not None:
+            return self.size_cap
+        return max(10000, 3 * len(self._baseline_skills.get(name, "")))
+
+    def write(self, value: str, target: Path) -> None:
+        """Make `target`, the library's folder in a candidate's copy, hold exactly `value`'s skills.
+
+        Other skill folders are removed (a symlink is unlinked, never written through); each skill gets
+        its `SKILL.md` written, a revised one keeping its other files, a new one in a fresh folder
+        (whatever appeared under its name since declaration is removed: the curator never wrote it).
+        """
+        skills = self._parse(value)
+        for child in sorted(target.iterdir()):
+            if child.name in skills or not child.is_dir() or _skill_file_in(child) is None:
+                continue
+            if child.is_symlink():
+                child.unlink()
+            else:
+                shutil.rmtree(child)
+        for name, text in skills.items():
+            folder = target / name
+            if folder.is_symlink() or folder.is_file():
+                folder.unlink()
+            elif name not in self._skill_files and folder.is_dir():
+                shutil.rmtree(folder)
+            file = folder / self._skill_files.get(name, "SKILL.md")
+            if file.is_file() and file.read_bytes() == text.encode("utf-8"):
+                continue
+            _write_text_atomically(file, text)
+
+    def _files_of(self, value: str) -> dict[str, str]:
+        """Each `SKILL.md` of `value`'s library: its path relative to the library -> its text."""
+        return {f"{name}/{self._skill_files.get(name, 'SKILL.md')}": text for name, text in self._parse(value).items()}
 
 
 class _SkillFile(_Marker):
@@ -507,13 +711,19 @@ def _skill_file_in(folder: Path) -> Path | None:
     return None
 
 
-def _skill_name(text: str) -> str:
+def _skill_name(text: str, *, strict: bool = False) -> str:
     """The `name` in a `SKILL.md`'s frontmatter, parsed as the Strands skills runtime parses it.
 
-    Raises `ValueError` saying what is wrong: no frontmatter block, YAML the runtime can't read, or
-    no `name` or `description`.
+    Raises `ValueError` saying what is wrong: no frontmatter block, YAML the runtime can't read, no
+    `name` or `description`, or with `strict=True` a name the Agent Skills spec refuses (which a strict
+    `AgentSkills` would skip).
     """
-    return Skill.from_content(text).name
+    return Skill.from_content(text, strict=strict).name
+
+
+def _skills_json(skills: dict[str, str]) -> str:
+    """A `DynamicSkillLibrary`'s value: its skills as sorted, compact JSON (non-ASCII kept)."""
+    return json.dumps(skills, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _outer_folders(folders: Iterable[Path]) -> tuple[Path, ...]:
@@ -560,6 +770,17 @@ def _ignore_containing(destinations: tuple[Path, ...]) -> Any:
     return ignore
 
 
+def _existing_directory(path: str | Path, marker: str) -> Path:
+    """`path` as an absolute, resolved path; raises `FileNotFoundError` unless it is a directory."""
+    if not isinstance(path, (str, Path)):
+        raise TypeError(f"{marker} path must be a str or Path, got {path!r}")
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_dir():
+        where = "" if Path(path).is_absolute() else f" (looked for {resolved}, from the working directory {Path.cwd()})"
+        raise FileNotFoundError(f"{marker}: {path} is not a directory{where}")
+    return resolved
+
+
 def _existing_file(path: str | Path, marker: str) -> Path:
     """`path` as an absolute, resolved path; raises `FileNotFoundError` unless it is a file."""
     if not isinstance(path, (str, Path)):
@@ -601,6 +822,15 @@ def _write_text_atomically(target: Path, text: str) -> None:
 
 def _reject_constant(name: str) -> Any:
     raise ValueError(f"{name} is not valid JSON")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"{key} appears twice")
+        result[key] = value
+    return result
 
 
 def _loads(text: str) -> Any:

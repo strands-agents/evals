@@ -330,10 +330,9 @@ class TrialRunner:
         `can_afford(pending(...))` first, so the first pass always fits, and the re-runs get what is left of
         it (`BudgetTracker.allowance(phase=...)` read before the call, so `max_rollouts` and the later
         phases' reserves hold). Trials left when it runs out stay `infrastructure_invalid`. A judge-only
-        re-run costs 0 rollouts. A record a
-        re-run replaces moves into the new record's `previous_attempts`. Each record's and attempt's
-        `rollouts` is set to what it cost (1 when a pass ran the agent; 0 for a judge-only re-run and for an
-        attempt `Experiment` retried on throttling).
+        re-run costs 0 rollouts. A record a re-run replaces moves into the new record's `previous_attempts`. Each
+        record's and attempt's `rollouts` is set to what it cost (1 when a pass ran the agent; 0 for a judge-only re-run
+        and for an attempt `Experiment` retried on throttling).
 
         Each cost stays with what it bought. After a judge-only re-run, the new record keeps the reused
         output's usage and the judge spend of every score it holds; the replaced attempt keeps its

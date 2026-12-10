@@ -962,6 +962,29 @@ const WRITTEN = configWith(c => {
   eq(['Goal metrics', 'Cases'].map(k => kv(expression, '#opt-setup-kv')[k]),
     ['Helpfulness, tokens', '8 train · 4 validation · 3 test'],
     'an objective over an expression names no goal, so the objective-role metrics are listed; no seed, none shown');
+
+  const relative = {
+    ...WRITTEN,
+    constraints: ['tokens <= baseline * 1.5'],
+    constraint_bounds: ['tokens <= 4500 (baseline 3000 * 1.5)'],
+  };
+  const bounds = await openFixture({ config: relative, tab: 'setup' });
+  eq(kv(bounds, '#opt-setup-kv').Constraints, 'tokens <= 4500 (baseline 3000 * 1.5) met by 0.9 of the cases to count',
+    'a bound set from the baseline shows as the run set it, not as declared');
+  ok(!('On validation' in kv(bounds, '#opt-setup-kv')), 'a pick that judged no constraints adds no validation row');
+
+  const withPick = report => eventsWith(e => (e.event === 'picked' ? { ...e, report: { ...e.report, ...report } } : e));
+  const repicked = await openFixture({
+    config: relative, tab: 'setup',
+    events: withPick({ constraints: ['tokens <= 4200 (baseline 2800 * 1.5)'] }),
+  });
+  eq(kv(repicked, '#opt-setup-kv')['On validation'],
+    'tokens <= 4200 (baseline 2800 * 1.5) set again from the baseline\'s validation mean for the final pick',
+    'a bound the final pick set again on validation shows next to the train bound');
+  const same = await openFixture({
+    config: relative, tab: 'setup', events: withPick({ constraints: ['tokens <= 4500 (baseline 3000 * 1.5)'] }),
+  });
+  ok(!('On validation' in kv(same, '#opt-setup-kv')), 'a validation bound equal to the train bound adds no row');
 }
 
 // ── Tunables: a space that does not cover the log, and a record with none ──

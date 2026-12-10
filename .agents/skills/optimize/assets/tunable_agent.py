@@ -1,5 +1,6 @@
 """A temporary tunable factory over AGENT_FILE, written by the optimize skill; the agent file isn't changed."""
 
+import asyncio
 import copy
 import runpy
 import shutil
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -25,6 +27,7 @@ if str(Path(AGENT_FILE).parent) not in sys.path:  # so the agent file's own impo
 _REAL = strands_harness.agent.create_harness
 _LOCK = threading.Lock()  # create_harness is swapped while the file runs
 _RUN = ContextVar("tunable_agent_run", default=None)  # (agents built so far, changes) while the file runs
+_IMPORT_MACHINERY = {"importlib._bootstrap", "importlib._bootstrap_external"}
 _UNSET = {  # what the harness uses for a list argument the call leaves out
     "skills": True,
     "builtin_tools": list(defaults.DEFAULT_BUILTIN_TOOLS),
@@ -93,10 +96,28 @@ def _fresh(kwargs, folder):
     return kwargs
 
 
+def _importing():
+    """Whether the caller's caller runs while the agent file imports a module.
+
+    Only the frames between the call and `_run_file` count: an import further up (one that loads this copy, or a
+    module-level build of it, ex. `_described`'s) is not the agent file's.
+    """
+    frame = sys._getframe(2)
+    while frame is not None and frame.f_code is not _run_file.__code__:
+        if frame.f_globals.get("__name__") in _IMPORT_MACHINERY:
+            return True
+        frame = frame.f_back
+    return False
+
+
 def _create_harness(**kwargs):
-    """create_harness while the file runs; the real one for any other call (ex. a subagent's child agent)."""
+    """create_harness with the candidate's changes, for the calls made while the agent file runs.
+
+    A call made while a module is imported goes to the real one: the module runs only on the first build (then it's
+    cached), so counting its calls would shift CALL between builds. A call in a function the file calls is counted.
+    """
     run = _RUN.get()
-    if run is None:
+    if run is None or _importing():
         return _REAL(**kwargs)
     built, changes = run
     if len(built) == CALL:
@@ -114,7 +135,21 @@ def _create_harness(**kwargs):
 
 
 def _build(changes):
-    """Run the agent file again with `changes` on its agent's create_harness call; return its `agent`."""
+    """Run the agent file again with `changes` on its agent's create_harness call; return its `agent`.
+
+    In a running event loop (a trial's rollout, the optimizer's check that a candidate builds) the file runs in a
+    thread of its own, so a file that calls `asyncio.run` itself (ex. to load an MCP client's tools) still works.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _run_file(changes)
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(_run_file, changes).result()
+
+
+def _run_file(changes):
+    """`_build`'s work, in the thread that runs the file."""
     built = []
     with _LOCK:
         token = _RUN.set((built, changes))

@@ -43,7 +43,7 @@ from ..types.optimization import (
     Values,
 )
 from .candidate import Candidate
-from .declaration.files import FileText, JsonField, SkillLibrary
+from .declaration.files import DynamicSkillLibrary, FileText, JsonField, SkillLibrary
 from .declaration.markers import Choice, Component, Float, Int, JsonChoice, OneOf, TextValue, choice, component
 from .declaration.space import FileSource, Marker, ParamInfo, ParamKind, Space
 from .declaration.tools import ToolDescriptions, tool_descriptions
@@ -58,7 +58,7 @@ from .score_model.design import design
 from .score_model.effects import effects
 from .score_model.protocols import Fit, FitData, MetricModel, ScoreModel
 from .score_model.ranking import Assessment, LowerBound, Mean, PickRule, p_met
-from .scoring.metrics import MetricRegistry
+from .scoring.metrics import Derived, MetricRegistry
 from .scoring.objectives import (
     AtLeast,
     AtMost,
@@ -101,6 +101,8 @@ __all__ = [
     "Component",
     "Constraint",
     "Criteria",
+    "Derived",
+    "DynamicSkillLibrary",
     "EnvironmentFn",
     "Estimate",
     "Evidence",
