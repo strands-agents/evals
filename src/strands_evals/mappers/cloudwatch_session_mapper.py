@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..mappers.session_mapper import SessionMapper
-from ..mappers.utils import get_body, join_tool_result_content
+from ..mappers.utils import get_body, iter_assistant_content_blocks, join_tool_result_content
 from ..types.trace import (
     AgentInvocationSpan,
     AssistantMessage,
@@ -243,7 +243,11 @@ class CloudWatchSessionMapper(SessionMapper):
 
         parsed = self._parse_message_content(raw)
         if parsed:
-            texts = [item["text"] for item in parsed if isinstance(item, dict) and "text" in item]
+            texts = [
+                item["text"]
+                for item in parsed
+                if isinstance(item, dict) and item.get("type") != "reasoning" and "text" in item
+            ]
             return " ".join(texts) if texts else None
 
         return raw if isinstance(raw, str) else None
@@ -366,9 +370,9 @@ class CloudWatchSessionMapper(SessionMapper):
         return [TextContent(text=item["text"]) for item in content_list if "text" in item]
 
     @staticmethod
-    def _process_assistant_content(content_list: list[dict[str, Any]]) -> list[TextContent | ToolCallContent]:
+    def _process_assistant_content(content_list: object) -> list[TextContent | ToolCallContent]:
         result: list[TextContent | ToolCallContent] = []
-        for item in content_list:
+        for item in iter_assistant_content_blocks(content_list):
             if "text" in item:
                 result.append(TextContent(text=item["text"]))
             elif "toolUse" in item:

@@ -423,9 +423,8 @@ def ingest(spans: Iterable[Mapping[str, Any]]) -> None:
 
     Each span is JSON as `node/runner.mjs` writes it: hex ids (its own trace's, so a span of a registered trial
     trace joins it), attributes, events and how many the worker's span event limit dropped, status, kind, and times
-    in nanoseconds. Rebuilt as a `ReadableSpan` and
-    given to the trial span filter of the current tracer provider, which keeps it only when its trace is
-    registered. Does nothing outside a run (no filter).
+    in nanoseconds. Rebuilt as a `ReadableSpan` and given to the trial span filter of the current tracer provider, which
+    keeps it only when its trace is registered. Does nothing outside a run (no filter).
     """
     span_filter = _FILTERS.get(trace_api.get_tracer_provider())  # type: ignore[call-overload]
     if span_filter is None:
