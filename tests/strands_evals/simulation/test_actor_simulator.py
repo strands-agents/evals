@@ -148,32 +148,48 @@ def test_generate_profile_from_case(mock_agent_class, sample_case):
 
 
 @pytest.mark.parametrize("custom_model", ["custom-model-id", MagicMock(spec=Model)], ids=["str", "instance"])
-@patch("strands_evals.simulation.tools.goal_completion.Agent")
 @patch("strands_evals.simulation.actor_simulator.Agent")
-def test_actor_simulator_forwards_custom_model_across_agents_and_tools(
-    mock_agent_cls, mock_goal_cls, sample_case, sample_actor_profile, custom_model
+def test_from_case_forwards_model_to_profile_generation(
+    mock_agent_cls, sample_case, sample_actor_profile, custom_model
 ):
-    """Custom str or Model instance is forwarded to profile generation, simulator agent, and goal tool."""
+    """Custom str or Model instance is forwarded to both profile generation and the actor agent."""
     mock_profile_agent = MagicMock(return_value=MagicMock(structured_output=sample_actor_profile))
     mock_agent_cls.side_effect = [mock_profile_agent, MagicMock()]
+
     sim = ActorSimulator.from_case_for_user_simulator(case=sample_case, model=custom_model)
-    assert sim.model_id == custom_model and [c.kwargs["model"] for c in mock_agent_cls.call_args_list] == [
-        custom_model,
-        custom_model,
-    ]
 
-    mock_agent_cls.reset_mock(side_effect=True)
+    assert sim.model_id == custom_model
+    assert [c.kwargs["model"] for c in mock_agent_cls.call_args_list] == [custom_model, custom_model]
+
+
+@pytest.mark.parametrize("custom_model", ["custom-model-id", MagicMock(spec=Model)], ids=["str", "instance"])
+@patch("strands_evals.simulation.actor_simulator.Agent")
+def test_from_case_with_metadata_profile_forwards_model(mock_agent_cls, sample_actor_profile, custom_model):
+    """Custom str or Model instance is forwarded to the actor agent when actor_profile is supplied."""
     case_with_profile = Case(input="Trip", metadata={"actor_profile": sample_actor_profile.model_dump()})
-    sim2 = ActorSimulator.from_case_for_user_simulator(case=case_with_profile, model=custom_model)
-    assert sim2.model_id == custom_model and mock_agent_cls.call_args.kwargs["model"] == custom_model
 
+    sim = ActorSimulator.from_case_for_user_simulator(case=case_with_profile, model=custom_model)
+
+    assert sim.model_id == custom_model
+    assert mock_agent_cls.call_args.kwargs["model"] == custom_model
+
+
+@pytest.mark.parametrize("custom_model", ["custom-model-id", MagicMock(spec=Model)], ids=["str", "instance"])
+@patch("strands_evals.simulation.tools.goal_completion.Agent")
+@patch("strands_evals.simulation.actor_simulator.Agent")
+def test_goal_tool_uses_simulator_model(mock_agent_cls, mock_goal_cls, sample_actor_profile, custom_model):
+    """ActorSimulator's default goal-completion tool runs with the simulator's custom model."""
     mock_goal_cls.return_value = MagicMock(return_value=MagicMock(__str__=MagicMock(return_value="Score: 3")))
+    case_with_profile = Case(input="Trip", metadata={"actor_profile": sample_actor_profile.model_dump()})
+
+    ActorSimulator.from_case_for_user_simulator(case=case_with_profile, model=custom_model)
     goal_tool = next(
         t
         for t in mock_agent_cls.call_args.kwargs["tools"]
         if getattr(t, "tool_name", None) == "get_conversation_goal_completion"
     )
     goal_tool(initial_goal="Book flight", conversation=[{"role": "user", "content": "Hello"}])
+
     assert mock_goal_cls.call_args.kwargs["model"] == custom_model
 
 
