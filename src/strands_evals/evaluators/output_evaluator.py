@@ -1,16 +1,13 @@
-import json
-import logging
 from typing import Any, cast
 
 from strands import Agent
 from strands.models.model import Model
 
 from ..types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
+from ._judge_tools import JudgeToolGuard, serializable_tools
 from .evaluator import Evaluator
 from .prompt_templates.case_prompt_template import compose_test_prompt
 from .prompt_templates.prompt_templates import judge_output_template as SYSTEM_PROMPT
-
-logger = logging.getLogger(__name__)
 
 
 class OutputEvaluator(Evaluator[InputT, OutputT]):
@@ -74,32 +71,8 @@ class OutputEvaluator(Evaluator[InputT, OutputT]):
             with a warning and must be re-attached after `from_dict()`.
         """
         _dict = super().to_dict()
-        if self._tools:
-            serializable_tools = []
-            for tool in self._tools:
-                try:
-                    # Check each tool with the same settings Experiment.to_file() uses.
-                    # The utf-8 encode rejects unpaired surrogates. allow_nan=False
-                    # rejects NaN and Infinity, which are not allowed in valid JSON.
-                    # UnicodeEncodeError is a subclass of ValueError.
-                    json.dumps(tool, ensure_ascii=False, allow_nan=False).encode("utf-8")
-                except (TypeError, ValueError):
-                    tool_name = getattr(tool, "tool_name", None) or getattr(tool, "__name__", None)
-                    if not isinstance(tool_name, str):
-                        # The tool may be a plain string or a dict with no name attribute.
-                        # A short ascii() preview identifies it better than a type name.
-                        tool_name = ascii(tool)
-                        if len(tool_name) > 80:
-                            tool_name = tool_name[:77] + "..."
-                    logger.warning(
-                        "tool_name=<%s> | skipping tool that cannot be written as valid utf-8 JSON, "
-                        "re-attach it via the `tools` attribute after loading",
-                        tool_name,
-                    )
-                else:
-                    serializable_tools.append(tool)
-            if serializable_tools:
-                _dict["tools"] = serializable_tools
+        if kept := serializable_tools(self._tools):
+            _dict["tools"] = kept
         return _dict
 
     def _build_prompt(self, evaluation_case: EvaluationData[InputT, OutputT]) -> str | list:
@@ -131,7 +104,11 @@ class OutputEvaluator(Evaluator[InputT, OutputT]):
             The results of the evaluation as EvaluationOutput.
         """
         evaluator_agent = Agent(
-            model=self.model, tools=self.tools, system_prompt=self.system_prompt, callback_handler=None
+            model=self.model,
+            tools=self.tools,
+            system_prompt=self.system_prompt,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         evaluation_prompt = self._build_prompt(evaluation_case)
         result = evaluator_agent(evaluation_prompt, structured_output_model=EvaluationOutput)
@@ -148,7 +125,11 @@ class OutputEvaluator(Evaluator[InputT, OutputT]):
             The results of the evaluation as EvaluationOutput.
         """
         evaluator_agent = Agent(
-            model=self.model, tools=self.tools, system_prompt=self.system_prompt, callback_handler=None
+            model=self.model,
+            tools=self.tools,
+            system_prompt=self.system_prompt,
+            callback_handler=None,
+            plugins=[JudgeToolGuard()],
         )
         evaluation_prompt = self._build_prompt(evaluation_case)
         result = await evaluator_agent.invoke_async(evaluation_prompt, structured_output_model=EvaluationOutput)

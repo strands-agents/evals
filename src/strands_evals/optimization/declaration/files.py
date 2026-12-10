@@ -5,15 +5,33 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import uuid
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from strands import Skill
 
-from .markers import _check_positive_int, _check_str, _Marker
+from ...types.optimization import Value
+from .markers import (
+    Float,
+    Int,
+    JsonChoice,
+    OneOf,
+    _check_positive_int,
+    _check_str,
+    _fill_default,
+    _is_finite_number,
+    _is_int,
+    _Marker,
+)
+
+# Names Windows reserves for devices: the one kind of spec skill name no folder can have.
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
 
 
 class FileText(_Marker):
@@ -88,16 +106,26 @@ class FileText(_Marker):
 class JsonField(_Marker):
     """One field of a JSON file, addressed by JSON pointer (RFC 6901).
 
-    A string field's value is its text. Any other field's value is its JSON text (2-space indent),
-    and a proposed value must parse as JSON; `Space.complete` rewrites it in that form, so "0.50" and
-    "0.5" are one candidate. Writing a changed field rewrites the whole file as JSON
-    with a 2-space indent.
+    The field's value in the file is the baseline, and its kind decides the key's:
+
+    - a number needs the `Int` or `Float` to search it with, which holds its bounds:
+      `JsonField("agent.json", "/temperature", Float(0.0, 1.0))`.
+    - a boolean is a `OneOf(False, True)`.
+    - a string is a text value, its text.
+    - an array, an object, or null is a text value holding its JSON text (2-space indent). A proposed
+      value must parse as JSON of the baseline's kind (a null baseline takes any kind);
+      `Space.complete` rewrites it in that form, so "[1,2]" and "[1, 2]" are one candidate.
+
+    A `OneOf` may also be given for a string, a number, a boolean, or null, to search it among those
+    options. The factory receives the key's value: the number, the boolean, the text, or the JSON
+    text. Writing a changed field rewrites the whole file as JSON with a 2-space indent.
     """
 
     def __init__(
         self,
         path: str | Path,
         pointer: str,
+        marker: Int | Float | OneOf | None = None,
         *,
         size_cap: int | None = None,
         edit_instructions: str | None = None,
@@ -107,13 +135,20 @@ class JsonField(_Marker):
         Args:
             path: The JSON file; a relative path is taken from the current working directory.
             pointer: JSON pointer to the field, e.g. "/agent/system_prompt".
-            size_cap: Max characters; None means `max(2000, 3 * len(baseline))`.
-            edit_instructions: Shown to the proposer next to this value.
+            marker: The `Int`, `Float`, or `OneOf` to search the field with, without `default=` (the
+                file's value is the baseline); required for a number. None for a boolean is
+                `OneOf(False, True)`, and for any other field a text value.
+            size_cap: Max characters of a text value; None means `max(2000, 3 * len(baseline))`.
+            edit_instructions: Shown to the proposer next to a text value.
 
         Raises:
             FileNotFoundError: `path` is not a file.
             TypeError: `size_cap` isn't a positive integer, `edit_instructions` isn't a str, the
-                file isn't UTF-8 JSON, or `pointer` isn't a JSON pointer to an existing field.
+                file isn't UTF-8 JSON, `pointer` isn't a JSON pointer to an existing field, a number
+                has no marker, `marker` isn't an `Int`, `Float`, or `OneOf` or is a `JsonChoice`, has a
+                `default=`, is given for an array or object, or doesn't fit the file's value (a `Float`
+                takes an integer only up to 2**53, which it holds exactly), or `size_cap` or
+                `edit_instructions` is given for a key that isn't text.
         """
         _check_positive_int("size_cap", size_cap)
         _check_str("edit_instructions", edit_instructions)
@@ -128,18 +163,51 @@ class JsonField(_Marker):
         field = _get(document, self._tokens, pointer, self.path)
         self._is_text = isinstance(field, str)
         self._kind = _json_kind(field)
-        self.default: str = field if isinstance(field, str) else _dumps(field)
+        where = f"JsonField: {pointer!r} in {self.path}"
+        if marker is None and self._kind == "number":
+            raise TypeError(
+                f"{where} is a number ({field!r}); pass the Int or Float to search it with, "
+                "e.g. JsonField(path, pointer, Float(0.0, 1.0))"
+            )
+        if marker is None and self._kind == "boolean":
+            marker = OneOf(False, True)
+        # The marker the key is checked and searched as; None for a text value.
+        self._typed: Int | Float | OneOf | None = None
+        if marker is not None:
+            if not isinstance(marker, (Int, Float, OneOf)):
+                raise TypeError(f"{where}: marker must be an Int, Float, or OneOf, got {type(marker).__name__}")
+            if isinstance(marker, JsonChoice):  # its options are JSON text, which would be written as strings
+                raise TypeError(f"{where}: marker must be a OneOf of the field's values, not a JsonChoice")
+            if marker._has_default():
+                raise TypeError(f"{where}: the file's value is the baseline; pass the marker without default=")
+            if size_cap is not None or edit_instructions is not None:
+                raise TypeError(f"{where}: size_cap and edit_instructions apply only to a text value")
+            if self._kind in ("array", "object"):
+                raise TypeError(
+                    f"{where} is a JSON {self._kind}; a marker applies to a string, number, boolean, or null"
+                )
+            if field is None and not isinstance(marker, OneOf):
+                raise TypeError(f"{where} is null, which only a OneOf listing None can hold")
+            if isinstance(marker, Float) and _is_int(field) and abs(field) > 2**53:
+                raise TypeError(
+                    f"{where} holds {field}, beyond 2**53, where a float stops holding every integer; use an Int"
+                )
+            self._typed = _fill_default(marker, field, where=where, source="the file's value")
+        self.default: Value = (
+            self._typed.default if self._typed is not None else field if self._is_text else _dumps(field)
+        )
         self.size_cap = size_cap
         self.edit_instructions = edit_instructions
 
-    def write(self, value: str, target: Path) -> None:
-        """Set the field at the pointer; a non-string baseline means `value` is parsed as JSON.
+    def write(self, value: Value, target: Path) -> None:
+        """Set the field at the pointer to `value`; JSON text is parsed, any other value set as is.
 
         A `target` whose field already equals `value` is left untouched, so its bytes (formatting
         included) stay the original's.
 
         Args:
-            value: The field's new value as text.
+            value: The key's value: a text, number, boolean, or `OneOf` option as is, or the JSON text
+                of an array, an object, or null without a marker.
             target: The JSON file inside the copy.
 
         Raises:
@@ -159,52 +227,76 @@ class JsonField(_Marker):
             return
         _write_text_atomically(target, self._render(value, text))
 
-    def _holds(self, value: str, text: str) -> bool:
-        """Whether the field at the pointer in `text` already equals `value` (same JSON, same type)."""
+    def _holds(self, value: Value, text: str) -> bool:
+        """Whether the field at the pointer in `text` already equals `value` (same JSON, same type).
+
+        A `float` key also matches an integer in the file, e.g. 1.0 and the 1 of `{"temperature": 1}`.
+        """
         try:
             field = _get(_loads(text), self._tokens, self.pointer, self.path)
         except (TypeError, ValueError):
             return False
+        # A marker first: a `OneOf` on a string field may also list numbers, booleans, or None.
+        if self._typed is not None:
+            same_type = type(field) is type(value) or (isinstance(self._typed, Float) and _is_finite_number(field))
+            return same_type and field == value
         if self._is_text:
             return isinstance(field, str) and field == value
-        return not isinstance(field, str) and _dumps(field) == _dumps(_loads(value))
+        new = self._json(value)
+        return not isinstance(field, str) and _dumps(field) == _dumps(new)
+
+    def _json(self, value: Value) -> Any:
+        """The value to set at the pointer: a JSON-text value parsed, any other value as is.
+
+        Raises:
+            ValueError: A JSON-text value that isn't valid JSON.
+        """
+        if self._is_text or self._typed is not None:
+            return value
+        return _loads(cast(str, value))
 
     def _original(self) -> str:
         """The whole file's text at declaration."""
         return self._text
 
-    def _render(self, value: str, text: str) -> str:
-        """The whole file's text with the field at the pointer set to `value`."""
+    def _render(self, value: Value, text: str) -> str:
+        """The whole file's text with the field at the pointer set to `value`.
+
+        A field already holding `value` is left as it is, so a `float` key equal to the file's integer
+        keeps the integer, as `write` keeps it in the copy.
+        """
         document = _loads(text)
         # Only to raise when the file lost the field since declaration.
         _get(document, self._tokens, self.pointer, self.path)
-        _set(document, self._tokens, value if self._is_text else _loads(value))
+        if not self._holds(value, text):
+            _set(document, self._tokens, self._json(value))
         return _dumps(document) + "\n"
 
     def _canonical(self, value: Any) -> Any:
-        """A non-string field's value as `_dumps` writes it, so equal JSON gives one candidate id.
+        """A JSON-text value as `_dumps` writes it, so equal JSON gives one candidate id.
 
-        E.g. "0.50", " 0.5" and "5e-1" all become "0.5". Object key order is kept, as written to the
-        file. A string field's text, and a value that isn't valid JSON (left for `_format_problem`), are
+        E.g. "[1,2]" and " [1, 2]" become one text. Object key order is kept, as written to the file.
+        A text, number, or boolean, and a value that isn't valid JSON (left for `_format_problem`), are
         returned as is.
         """
-        if self._is_text or not isinstance(value, str):
+        if self._is_text or self._typed is not None or not isinstance(value, str):
             return value
         try:
             return _dumps(_loads(value))
         except ValueError:
             return value
 
-    def _format_problem(self, value: str) -> str | None:
+    def _format_problem(self, value: Value) -> str | None:
         """A one-line format problem with `value`, or None.
 
-        A non-string field must get JSON of its baseline's kind (a number for a number, int or
-        float); a `null` baseline takes any kind.
+        A JSON-text value must parse as JSON of its baseline's kind (an array for an array, an object
+        for an object); a `null` baseline takes any kind. A number or boolean is checked by `Space`
+        against its bounds or options instead.
         """
-        if self._is_text:
+        if self._is_text or self._typed is not None:
             return None
         try:
-            parsed = _loads(value)
+            parsed = _loads(cast(str, value))
             _dumps(parsed)  # e.g. 1e400 parses as infinity, which no JSON file can hold
         except ValueError as error:
             return f"not valid JSON ({error})"
@@ -282,14 +374,7 @@ class SkillLibrary(_Marker):
         if only is not None and not only:
             raise TypeError("SkillLibrary only names no skill; pass None to tune every skill")
         selected = None if only is None else set(only)
-        self.path = Path(path).expanduser().resolve()
-        if not self.path.is_dir():
-            where = (
-                ""
-                if Path(path).is_absolute()
-                else f" (looked for {self.path}, from the working directory {Path.cwd()})"
-            )
-            raise FileNotFoundError(f"SkillLibrary: {path} is not a directory{where}")
+        self.path = _existing_directory(path, "SkillLibrary")
         self.size_cap = size_cap
         self.edit_instructions = edit_instructions
         root_file = _skill_file_in(self.path)
@@ -354,6 +439,211 @@ class SkillLibrary(_Marker):
                     f"SkillLibrary: {folders[name]} and {file.parent} both name their skill {name!r}; "
                     "the runtime keeps only one, so give each a unique name"
                 )
+
+
+class DynamicSkillLibrary(_Marker):
+    """A directory of skills tuned as a whole, so a proposal can also add and remove skills.
+
+    The path is the folder the agent loads its skills from; the declared name is the factory's
+    parameter, which receives the candidate's copy of that folder (the original in the plain call).
+    The factory is the one a `SkillLibrary` takes:
+
+        skills/                    # DynamicSkillLibrary("skills"): one key, skills
+          triage/SKILL.md
+          billing/SKILL.md
+
+        @tunable(skills=DynamicSkillLibrary("skills"))
+        def create_agent(skills: Path) -> Agent:
+            return Agent(plugins=[AgentSkills(skills=skills)])
+
+    A skill is a direct subdirectory holding a `SKILL.md` (or `skill.md`) in the Agent Skills format
+    (agentskills.io), read as the Strands runtime reads it; a folder nested deeper is one of its files.
+    The value is a JSON object of folder name -> `SKILL.md` text: a revised skill keeps its other
+    files, a new one holds only its `SKILL.md`, and a skill is renamed by moving its text to the new
+    name, which drops its other files. Every name must equal its folder's, and a new skill's must be
+    one the Agent Skills spec allows (lowercase letters, digits, and hyphens), as a strict
+    `AgentSkills` requires; a baseline skill keeps the name it has. Entries that aren't skills are
+    copied as they are, and no `FileText` or `JsonField` may declare a file inside the library, since
+    its value decides which skill folders it holds.
+    """
+
+    # To `Space` a file marker on the library's directory (`write`, `_canonical`, `_format_problem`), plus
+    # `_files_of` for the diff, since the value spans several files.
+
+    def __init__(self, path: str | Path, *, size_cap: int | None = None, edit_instructions: str | None = None):
+        """Declare the whole library, every skill's `SKILL.md` text, as one tunable value.
+
+        Args:
+            path: The directory that holds the skills (an empty one is accepted); a relative path is
+                taken from the current working directory.
+            size_cap: Max characters per `SKILL.md`; None means `max(10000, 3 * len(baseline))` for
+                each (10000 for a new skill).
+            edit_instructions: Shown to the proposer next to the library.
+
+        Raises:
+            FileNotFoundError: `path` is not a directory.
+            TypeError: `path` isn't a str or Path or is a single skill's directory, `size_cap` isn't a
+                positive integer, `edit_instructions` isn't a str, the directory or a folder in it can't
+                be read, a skill's folder or `SKILL.md` is a symlink (its copy would write through to
+                the original), or a skill's `SKILL.md` isn't UTF-8, lacks frontmatter with a `name`
+                and `description`, names another folder, or is over its size cap.
+        """
+        _check_positive_int("size_cap", size_cap)
+        _check_str("edit_instructions", edit_instructions)
+        path = _existing_directory(path, "DynamicSkillLibrary")
+        if _skill_file_in(path) is not None:
+            raise TypeError(f"DynamicSkillLibrary: {path} is a single skill; pass the directory that holds the skills")
+        self.path = path  # the library's directory, which the candidate's copy holds
+        self.copied = path
+        self.size_cap = size_cap
+        self.edit_instructions = edit_instructions
+        # A baseline skill's folder name -> its SKILL.md's name on disk (SKILL.md or skill.md).
+        self._skill_files: dict[str, str] = {}
+        skills: dict[str, str] = {}
+        others: set[str] = set()
+        for child in sorted(path.iterdir()):
+            skill_file = _skill_file_in(child) if child.is_dir() else None
+            if skill_file is None:
+                others.add(child.name.lower())
+                continue
+            if child.is_symlink() or skill_file.is_symlink():
+                raise TypeError(
+                    f"DynamicSkillLibrary: {child if child.is_symlink() else skill_file} is a symlink; its copy "
+                    "would write through to the original, so replace it with what it links to"
+                )
+            skills[child.name] = _read_text(skill_file, "DynamicSkillLibrary")
+            self._skill_files[child.name] = skill_file.name
+        self._baseline_skills = skills
+        # Every other entry's name, lowercased like a skill's: a new skill can't take one (one folder on a
+        # case-insensitive file system), and checking a value never reads the disk.
+        self._other_entries = frozenset(others)
+        self.default = _skills_json(skills)
+        problems = self._problems(skills)
+        if problems:
+            raise TypeError(f"DynamicSkillLibrary: {path}: " + "; ".join(problems))
+
+    def _parse(self, value: Any) -> dict[str, str]:
+        """The skills a value holds, folder name -> `SKILL.md` text.
+
+        Raises `ValueError` saying what is wrong, for the proposer to fix: JSON that doesn't parse
+        (with where), a skill named twice (`json.loads` would keep the last silently), something
+        other than an object, or a skill whose text isn't a string.
+        """
+        if not isinstance(value, str):
+            raise ValueError(f"expected JSON text, got {type(value).__name__}")
+        try:
+            skills = json.loads(value, parse_constant=_reject_constant, object_pairs_hook=_reject_duplicate_keys)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"not valid JSON ({error})") from None
+        if not isinstance(skills, dict):
+            raise ValueError(
+                "expected a JSON object mapping each skill's folder name to its SKILL.md text, "
+                f"got a JSON {_json_kind(skills)}"
+            )
+        for name, text in skills.items():
+            if not isinstance(text, str):
+                raise ValueError(
+                    f"{name}: expected its SKILL.md text as a string, got a JSON {_json_kind(text)}; "
+                    "leave a skill out to remove it"
+                )
+        return skills
+
+    def _canonical(self, value: Any) -> Any:
+        """The value as sorted, compact JSON, so equal libraries get one candidate id; anything else as is."""
+        try:
+            return _skills_json(self._parse(value))
+        except ValueError:
+            return value
+
+    def _format_problem(self, value: str) -> str | None:
+        """Every problem with the value's skills in one line, or None."""
+        try:
+            skills = self._parse(value)
+        except ValueError as error:
+            return str(error)
+        # A baseline skill holding its baseline text was checked at declaration.
+        changed = {name: text for name, text in skills.items() if text != self._baseline_skills.get(name)}
+        kept = {name.lower(): name for name in skills if name in self._skill_files}
+        return "; ".join(self._problems(changed, kept)) or None
+
+    def _problems(self, skills: dict[str, str], kept: dict[str, str] | None = None) -> list[str]:
+        """What keeps `skills` from being a library a candidate can hold, one sentence per skill; [] if none.
+
+        A new skill's `SKILL.md` must pass the Strands runtime's strict parse, and its whole name the
+        spec's rule (1-64 lowercase letters, digits, and hyphens), which also makes it a safe folder
+        name; it can't be a Windows device name, nor share a folder, on a case-insensitive file system,
+        with an entry that isn't a skill or with a baseline skill in `kept` (lowercased name -> name,
+        the baseline skills the value keeps). A baseline skill's folder already exists, so its name is
+        held only to the lenient parse the runtime loads it with. Either way the name must be the
+        folder's. Reads only the declaration, never the disk, so a value is valid or not for good.
+        """
+        problems: list[str] = []
+        for name, text in sorted(skills.items()):
+            new = name not in self._skill_files
+            try:
+                skill_name = _skill_name(text, strict=new)
+            except ValueError as error:
+                problems.append(f"{name}: {error}")
+                continue
+            if skill_name != name:
+                problems.append(f"{name}: the frontmatter name is {skill_name!r}; it must be the skill's folder name")
+                continue
+            # The runtime's pattern ends in `$`, which also matches before a final newline.
+            if new and not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", name):
+                problems.append(f"{name!r}: a skill name is lowercase letters, digits, and hyphens only")
+                continue
+            if new and kept and name in kept:
+                problems.append(
+                    f"{name}: one folder with the skill {kept[name]!r} on a case-insensitive file system; "
+                    f"keep one, or leave {kept[name]!r} out to rename it"
+                )
+                continue
+            if new and name.upper() in _WINDOWS_DEVICES:
+                problems.append(f"{name}: a Windows device name, which no folder can have; rename the skill")
+                continue
+            if new and name in self._other_entries:
+                problems.append(f"{name}: {self.path / name} already exists and isn't a skill")
+                continue
+            cap = self._cap(name)
+            if len(text) > cap:
+                problems.append(f"{name}: {len(text)} characters, over the size_cap of {cap}")
+        return problems
+
+    def _cap(self, name: str) -> int:
+        """The most characters skill `name`'s `SKILL.md` may hold: `size_cap`, else `max(10000, 3 * baseline)`."""
+        if self.size_cap is not None:
+            return self.size_cap
+        return max(10000, 3 * len(self._baseline_skills.get(name, "")))
+
+    def write(self, value: str, target: Path) -> None:
+        """Make `target`, the library's folder in a candidate's copy, hold exactly `value`'s skills.
+
+        Other skill folders are removed (a symlink is unlinked, never written through); each skill gets
+        its `SKILL.md` written, a revised one keeping its other files, a new one in a fresh folder
+        (whatever appeared under its name since declaration is removed: the curator never wrote it).
+        """
+        skills = self._parse(value)
+        for child in sorted(target.iterdir()):
+            if child.name in skills or not child.is_dir() or _skill_file_in(child) is None:
+                continue
+            if child.is_symlink():
+                child.unlink()
+            else:
+                shutil.rmtree(child)
+        for name, text in skills.items():
+            folder = target / name
+            if folder.is_symlink() or folder.is_file():
+                folder.unlink()
+            elif name not in self._skill_files and folder.is_dir():
+                shutil.rmtree(folder)
+            file = folder / self._skill_files.get(name, "SKILL.md")
+            if file.is_file() and file.read_bytes() == text.encode("utf-8"):
+                continue
+            _write_text_atomically(file, text)
+
+    def _files_of(self, value: str) -> dict[str, str]:
+        """Each `SKILL.md` of `value`'s library: its path relative to the library -> its text."""
+        return {f"{name}/{self._skill_files.get(name, 'SKILL.md')}": text for name, text in self._parse(value).items()}
 
 
 class _SkillFile(_Marker):
@@ -421,13 +711,19 @@ def _skill_file_in(folder: Path) -> Path | None:
     return None
 
 
-def _skill_name(text: str) -> str:
+def _skill_name(text: str, *, strict: bool = False) -> str:
     """The `name` in a `SKILL.md`'s frontmatter, parsed as the Strands skills runtime parses it.
 
-    Raises `ValueError` saying what is wrong: no frontmatter block, YAML the runtime can't read, or
-    no `name` or `description`.
+    Raises `ValueError` saying what is wrong: no frontmatter block, YAML the runtime can't read, no
+    `name` or `description`, or with `strict=True` a name the Agent Skills spec refuses (which a strict
+    `AgentSkills` would skip).
     """
-    return Skill.from_content(text).name
+    return Skill.from_content(text, strict=strict).name
+
+
+def _skills_json(skills: dict[str, str]) -> str:
+    """A `DynamicSkillLibrary`'s value: its skills as sorted, compact JSON (non-ASCII kept)."""
+    return json.dumps(skills, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _outer_folders(folders: Iterable[Path]) -> tuple[Path, ...]:
@@ -474,6 +770,17 @@ def _ignore_containing(destinations: tuple[Path, ...]) -> Any:
     return ignore
 
 
+def _existing_directory(path: str | Path, marker: str) -> Path:
+    """`path` as an absolute, resolved path; raises `FileNotFoundError` unless it is a directory."""
+    if not isinstance(path, (str, Path)):
+        raise TypeError(f"{marker} path must be a str or Path, got {path!r}")
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_dir():
+        where = "" if Path(path).is_absolute() else f" (looked for {resolved}, from the working directory {Path.cwd()})"
+        raise FileNotFoundError(f"{marker}: {path} is not a directory{where}")
+    return resolved
+
+
 def _existing_file(path: str | Path, marker: str) -> Path:
     """`path` as an absolute, resolved path; raises `FileNotFoundError` unless it is a file."""
     if not isinstance(path, (str, Path)):
@@ -515,6 +822,15 @@ def _write_text_atomically(target: Path, text: str) -> None:
 
 def _reject_constant(name: str) -> Any:
     raise ValueError(f"{name} is not valid JSON")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"{key} appears twice")
+        result[key] = value
+    return result
 
 
 def _loads(text: str) -> Any:

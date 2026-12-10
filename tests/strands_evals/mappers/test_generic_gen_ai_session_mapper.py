@@ -8,7 +8,10 @@ import pytest
 from strands_evals.mappers import GenericGenAISessionMapper, detect_otel_mapper
 from strands_evals.types.trace import (
     AgentInvocationSpan,
+    AssistantMessage,
     InferenceSpan,
+    TextContent,
+    ToolCallContent,
     ToolExecutionSpan,
 )
 
@@ -314,6 +317,41 @@ class TestAgentInvocationSpan:
 class TestInferenceSpan:
     def setup_method(self):
         self.mapper = GenericGenAISessionMapper()
+
+    @pytest.mark.parametrize("unsupported_message", [{"role": "assistant", "content": "hi"}, ["metadata"], None])
+    def test_legacy_event_excludes_typed_reasoning(self, unsupported_message: object) -> None:
+        blocks = [
+            "metadata",
+            {"type": "reasoning", "text": "internal reasoning"},
+            {"text": "391"},
+            {"toolUse": {"name": "calculator", "input": {"expression": "17*23"}, "toolUseId": "call-1"}},
+        ]
+        span = make_span(
+            operation_name="chat",
+            span_events=[
+                {
+                    "event_name": "gen_ai.choice",
+                    "timestamp": 0,
+                    "attributes": {"message": json.dumps(unsupported_message)},
+                },
+                {
+                    "event_name": "gen_ai.choice",
+                    "timestamp": 0,
+                    "attributes": {"message": json.dumps(blocks)},
+                },
+            ],
+        )
+        inference = self.mapper.map_to_session([span], "sess-1").traces[0].spans[0]
+
+        assert isinstance(inference, InferenceSpan)
+        assert inference.messages == [
+            AssistantMessage(
+                content=[
+                    TextContent(text="391"),
+                    ToolCallContent(name="calculator", arguments={"expression": "17*23"}, tool_call_id="call-1"),
+                ]
+            )
+        ]
 
     def test_inference_span_with_events(self):
         """Inference span extracts messages from events."""
@@ -1589,3 +1627,24 @@ class TestUnconvertedSpanReparenting:
         spans = session.traces[0].spans
         assert len(spans) == 1
         assert spans[0].span_info.parent_span_id is None
+
+
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [
+        ('{"order_id": "4001"}', {"order_id": "4001"}),
+        ("not json", {"input": "not json"}),
+        ('["a"]', {"input": ["a"]}),
+        ("null", {}),
+        (None, {}),
+        ("0", {"input": 0}),
+    ],
+)
+def test_tool_call_arguments_written_as_a_string_are_read(arguments, expected):
+    messages = GenericGenAISessionMapper()._convert_message_list(
+        [{"role": "assistant", "parts": [{"type": "tool_call", "id": "t1", "name": "lookup", "arguments": arguments}]}]
+    )
+
+    assert messages == [
+        AssistantMessage(content=[ToolCallContent(name="lookup", arguments=expected, tool_call_id="t1")])
+    ]
