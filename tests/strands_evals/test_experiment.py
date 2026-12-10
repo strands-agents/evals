@@ -940,14 +940,35 @@ def test_write_bytes_atomically_symlinks_and_permissions(tmp_path, monkeypatch, 
 
     link, real = tmp_path / "latest.json", tmp_path / "real.json"
     real.write_bytes(b"old")
+    link.write_bytes(b"old")  # stands for what the mocked link points to, so each mode replaces a file
     monkeypatch.setattr(Path, "is_symlink", lambda self: self == link)
     monkeypatch.setattr(Path, "resolve", lambda self: real if self == link else self)
     copied, real_copymode = [], shutil.copymode
     monkeypatch.setattr(shutil, "copymode", lambda s, d: (copied.append((s, d)), real_copymode(s, d))[1])
 
     write_bytes_atomically(link, b"new", follow_symlinks=follow_symlinks)
-    assert (real if follow_symlinks else link).read_bytes() == b"new"
-    assert (len(copied) == 1 and copied[0][0] == real) if follow_symlinks else copied == []
+    written, untouched = (real, link) if follow_symlinks else (link, real)
+    assert written.read_bytes() == b"new" and untouched.read_bytes() == b"old"
+    # The mode comes from the file that is replaced: the link's target when followed, else the link's own path.
+    assert [source for source, _ in copied] == [written]
+
+
+def test_experiment_to_file_rejects_readonly_destination(tmp_path):
+    """Writing to an existing read-only file raises PermissionError and leaves it intact."""
+    if getattr(os, "geteuid", lambda: 1)() == 0:
+        pytest.skip("root bypasses read-only permissions")
+
+    file_path = tmp_path / "experiment.json"
+    Experiment(cases=[Case(name="orig", input="hello")]).to_file(str(file_path))
+    original = file_path.read_bytes()
+    file_path.chmod(0o444)
+    try:
+        with pytest.raises(PermissionError):
+            Experiment(cases=[Case(name="new", input="world")]).to_file(str(file_path))
+        assert file_path.read_bytes() == original
+        assert [p.name for p in tmp_path.iterdir()] == ["experiment.json"]
+    finally:
+        file_path.chmod(0o644)
 
 
 @pytest.mark.asyncio

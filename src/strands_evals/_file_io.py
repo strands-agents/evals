@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -13,19 +14,23 @@ from typing import Any
 def write_bytes_atomically(target: Path, data: bytes, *, follow_symlinks: bool = False) -> None:
     """Write `data` to `target` via a same-directory temp file and atomic rename.
 
-    Creates missing parent directories, preserves existing file permission bits when
-    overwriting an existing regular file, and removes any temporary file on failure.
-    When `follow_symlinks` is True and `target` is a symlink, writes to the resolved
-    target path so the symlink itself remains intact.
+    Creates missing parent directories, keeps the permission bits of the file that is
+    replaced, raises `PermissionError` when overwriting an existing read-only regular
+    file, and removes any temporary file on failure. When `follow_symlinks` is True
+    and `target` is a symlink, writes to the resolved target path so the symlink
+    itself remains intact. Otherwise a symlink is replaced by a regular file that
+    keeps the permission bits of the file it pointed to (e.g. a script's executable bit).
     """
     dest = target.resolve() if follow_symlinks and target.is_symlink() else target
+    if not dest.is_symlink() and dest.exists() and not os.access(dest, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(dest))
     dest.parent.mkdir(parents=True, exist_ok=True)
     temp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
     try:
         with temp.open("xb") as file:
             file.write(data)
             file.flush()
-        if not dest.is_symlink() and dest.exists():
+        if dest.exists():
             shutil.copymode(dest, temp)
         os.replace(temp, dest)
     except BaseException:

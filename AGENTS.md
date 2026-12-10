@@ -70,6 +70,7 @@ strands-evals/
 │   ├── evaluation_data_store.py              # EvaluationDataStore
 │   ├── local_file_task_result_store.py       # LocalFileTaskResultStore
 │   ├── _async.py                             # Async helpers
+│   ├── _file_io.py                           # Atomic file writes (temp file + os.replace)
 │   ├── utils.py                              # Shared utilities
 │   │
 │   ├── evaluators/                           # Evaluator implementations
