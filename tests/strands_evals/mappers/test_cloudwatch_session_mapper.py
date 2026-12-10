@@ -9,6 +9,7 @@ from strands_evals.mappers.cloudwatch_session_mapper import CloudWatchSessionMap
 from strands_evals.types.trace import (
     AgentInvocationSpan,
     InferenceSpan,
+    TextContent,
     ToolExecutionSpan,
 )
 from tests.strands_evals.cloudwatch_helpers import make_assistant_text_message, make_log_record, make_user_message
@@ -47,6 +48,27 @@ def _make_tool_result_message(tool_use_id, result_text):
 
 
 class TestSpanConversion:
+    @pytest.mark.parametrize(
+        "reasoning",
+        [
+            {"reasoningContent": {"reasoningText": {"text": "internal reasoning", "signature": "sig"}}},
+            {"type": "reasoning", "text": "internal reasoning"},
+        ],
+        ids=["legacy", "typed"],
+    )
+    def test_reasoning_is_excluded_from_assistant_output(self, mapper, reasoning) -> None:
+        blocks = ["metadata", reasoning, None, {"text": "391"}]
+        record = make_log_record(
+            input_messages=[make_user_message("What is 17 times 23?")],
+            output_messages=[{"role": "assistant", "content": {"message": json.dumps(blocks)}}],
+        )
+        spans = mapper.map_to_session([record], "sess-1").traces[0].spans
+        inference = next(span for span in spans if isinstance(span, InferenceSpan))
+        agent = next(span for span in spans if isinstance(span, AgentInvocationSpan))
+
+        assert inference.messages[-1].content == [TextContent(text="391")]
+        assert agent.agent_response == "391"
+
     def test_single_record_produces_inference_span(self, mapper):
         """One log record produces an InferenceSpan with input/output messages."""
         record = make_log_record(
