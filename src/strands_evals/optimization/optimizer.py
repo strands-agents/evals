@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import inspect
 import json
-import logging
 import math
 import random
 import shutil
@@ -58,7 +57,7 @@ from .end_phase import (
     paired_ratio,
     pick,
 )
-from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn, default_rollout, make_task
+from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn, _close_built, default_rollout, make_task
 from .execution.status import classify
 from .execution.traces import TraceCapture
 from .execution.trials import TrialRunner
@@ -98,8 +97,6 @@ from .selection.top_ranked import TopRanked
 from .setup.budget import Budget, BudgetTracker, end_phase_reserve
 from .setup.splits import Split
 
-logger = logging.getLogger(__name__)
-
 _DEFAULT_BASE_DIR = Path("optimization/runs")
 _UNREADABLE = object()  # `_loop_executor_threads`: the loop has no readable default executor
 _BINDING = threading.Lock()  # one optimizer at a time checks and binds proposers, across threads
@@ -107,9 +104,6 @@ _BINDING = threading.Lock()  # one optimizer at a time checks and binds proposer
 _SLOW_STEP_RATIO = 10
 # The warning suggests at most this many workers, and setup doesn't warn when `max_workers` is this or more.
 _SUGGESTED_MAX_WORKERS = 32
-
-# The build check closes what the factory built with the first of these methods that its type defines.
-_CLOSE_METHODS = ("aclose", "close", "cleanup")
 
 
 class Optimizer:
@@ -177,11 +171,11 @@ class Optimizer:
         Args:
             experiment: Supplies the cases and evaluators; it is never run itself.
             factory: The `@tunable` agent factory. Pass this or `build_task`. It is also called once for each new
-                candidate before its trials, to check that the agent builds; what that call returns is then
-                closed with its `aclose()`, `close()` or `cleanup()` method, if it has one, so return a new object
-                from every call.
-            rollout_fn: Runs one case with a fresh agent; defaults to building the agent and invoking it
-                on `case.input`.
+                candidate before its trials, to check that the agent builds. What that call returns, and the
+                agent the default rollout builds for each trial, is then closed with its `aclose()`, `close()` or
+                `cleanup()` method, if it has one, so return a new object from every call.
+            rollout_fn: Runs one case with a fresh agent; defaults to building the agent, invoking it on
+                `case.input`, and then closing it as the build check does.
             build_task: Returns the task for one candidate, from a `BuildContext`; needs `space`.
             space: Declared name -> marker, for `build_task`.
             objective: What to maximize or minimize.
@@ -2073,7 +2067,7 @@ class Optimizer:
             return f"the agent can't be built: {type(error).__name__}: {error}"
         finally:
             try:
-                await _close_built(built, candidate.id)
+                await _close_built(built, f"candidate_id=<{candidate.id}>")
             finally:
                 if root is not None:
                     await _to_thread_shielded(shutil.rmtree, root, ignore_errors=True)
@@ -2532,32 +2526,6 @@ async def _to_thread_shielded(fn: Callable[..., Any], /, *args: Any, **kwargs: A
         with suppress(Exception):
             await asyncio.shield(running)
         raise
-
-
-async def _close_built(built: Any, candidate_id: str) -> None:
-    """Close what the build check built, with the first of `_CLOSE_METHODS` that its type defines.
-
-    Of these, a Strands `Agent` defines only `cleanup()`, which removes the agent from its tool providers (an MCP
-    client stops when its last consumer is removed). Only a method the type defines counts, so a `__getattr__`
-    proxy such as a `MagicMock`, or an attribute set on the instance alone, is never called. The method runs on
-    the event loop, where the factory ran, and an awaitable it returns is awaited. A dict, list or tuple defines
-    none of these methods, so nothing in it is closed, since its values may be resources the factory shares
-    across agents. An error while closing is logged as a warning and doesn't change the result of the check.
-    """
-    method = next((name for name in _CLOSE_METHODS if callable(getattr(type(built), name, None))), None)
-    if method is None:
-        return
-    try:
-        result = getattr(built, method)()
-        if inspect.isawaitable(result):
-            await result
-    except Exception as error:  # noqa: BLE001 - a failed close doesn't make the candidate invalid
-        logger.warning(
-            "candidate_id=<%s>, method=<%s>, error=<%s> | failed to close the agent built by the build check",
-            candidate_id,
-            method,
-            error,
-        )
 
 
 def _executor_threads(max_workers: int) -> int:

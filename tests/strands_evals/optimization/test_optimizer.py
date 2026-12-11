@@ -65,8 +65,8 @@ from strands_evals.optimization import (
 )
 from strands_evals.optimization.candidate import Candidate
 from strands_evals.optimization.declaration.space import Space
+from strands_evals.optimization.execution.rollout import _close_built
 from strands_evals.optimization.optimizer import (
-    _close_built,
     _executor_threads,
     _loop_executor_threads,
     _same_name,
@@ -1106,7 +1106,7 @@ async def test_the_build_check_calls_only_a_close_method_the_type_defines(caplog
     plain = SimpleNamespace(close=lambda: called.append("close"))
     with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.optimizer"):
         for built in (proxy, plain, _Closes):  # a class's unbound close() would raise if it were called
-            await _close_built(built, "c0ffee")
+            await _close_built(built, "candidate_id=<c0ffee>")
     assert proxy.mock_calls == [] and called == [] and caplog.records == []
 
 
@@ -1238,7 +1238,7 @@ async def test_a_build_check_close_that_raises_only_warns(tmp_path, caplog):
     optimizer = _checking(make, tmp_path)
     with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.optimizer"):
         assert await optimizer._build_error(_candidate(optimizer)) is None
-    assert "failed to close the agent built by the build check" in caplog.text
+    assert "failed to close the agent the factory built" in caplog.text
     assert "connection already closed" in caplog.text
 
 
