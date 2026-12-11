@@ -1,4 +1,5 @@
 import copy
+import logging
 import os
 import random
 import warnings
@@ -11,9 +12,11 @@ from strands_evals.optimization import (
     TPE,
     Alternate,
     Block,
+    DynamicSkillLibrary,
     Float,
     Int,
     Joint,
+    JsonField,
     Nested,
     OneOf,
     Proposer,
@@ -59,6 +62,10 @@ class Fake(Proposer):
 
     def observe(self, observation):
         pass
+
+
+class Numbers(Fake):
+    kinds = frozenset({"int", "float"})
 
 
 def manager():
@@ -153,6 +160,48 @@ def test_default_search_assigns_every_key_by_kind():
     assert resolved[0][0].proposer.n_startup_trials == 2
     assert resolved[1][0].proposer.n_startup_trials == 4
     assert shape(schedule) == ("nested", "structure", "alternate")
+
+
+def test_json_numbers_and_booleans_go_to_the_numbers_block_and_json_text_to_text(tmp_path):
+    path = tmp_path / "agent.json"
+    path.write_text('{"temperature": 0.7, "max_turns": 2, "stream": false, "prompt": "Hi.", "stop": ["END"]}')
+    space = Space(
+        {
+            "temperature": JsonField(path, "/temperature", Float(0.0, 1.0)),
+            "max_turns": JsonField(path, "/max_turns", Int(1, 20)),
+            "stream": JsonField(path, "/stream"),
+            "prompt": JsonField(path, "/prompt"),
+            "stop": JsonField(path, "/stop"),
+        }
+    )
+
+    resolved, _ = Search().resolve(space)
+
+    assert names(resolved) == [
+        ("numbers", "TPE", ["temperature", "max_turns", "stream"]),
+        ("text", "Reflection", ["prompt", "stop"]),
+    ]
+
+
+class Curator(Fake):
+    kinds = frozenset({"skills"})
+
+
+def _curated_space(tmp_path):
+    (tmp_path / "skills").mkdir(exist_ok=True)
+    return Space({"skills": DynamicSkillLibrary(tmp_path / "skills"), "temperature": Float(0.0, 1.0, default=0.5)})
+
+
+def test_a_curated_library_has_no_default_block(tmp_path):
+    with pytest.raises(ValueError, match="skills is a DynamicSkillLibrary, which no default block proposes"):
+        Search().resolve(_curated_space(tmp_path))
+
+
+def test_a_block_of_curated_libraries_is_named_skills(tmp_path):
+    resolved, _ = Search([Block(Curator(), "skills")]).resolve(_curated_space(tmp_path))
+    assert names(resolved) == [("skills", "Curator", ["skills"]), ("numbers", "TPE", ["temperature"])]
+    with pytest.raises(ValueError, match="can't propose"):
+        Search([Block(Fake(), "skills")]).resolve(_curated_space(tmp_path))
 
 
 def test_a_bare_component_goes_to_no_block():
@@ -280,6 +329,53 @@ def test_a_declared_name_takes_only_the_keys_its_proposer_can_propose():
         Search([Block(TPE(), "tools", name="b")]).resolve(Space({"tools": tool_descriptions(lookup)}))
     with pytest.raises(ValueError, match=r"manager.Window.size \(int\), which Thompson can't propose"):
         Search([Block(Thompson(), "manager", "manager.Window.size")]).resolve(full_space())
+
+
+def test_a_choices_name_leaves_its_selector_when_the_proposer_cant_propose_choices(caplog):
+    resolved, schedule = Search([Block(Numbers(), "manager")]).resolve(full_space())
+
+    assert names(resolved) == [
+        ("numbers", "Numbers", ["manager.Window.size", "manager.Summary.ratio"]),
+        ("structure", "TPE", ["manager"]),
+        ("numbers 2", "TPE", ["temperature", "effort"]),
+        ("text", "Reflection", ["prompt"]),
+    ]
+    assert shape(schedule) == ("nested", "structure", "alternate")
+    # a bare component's selector has one option, so it goes to no block
+    resolved, _ = Search([Block(Numbers(), "router")]).resolve(Space({"router": component(Router, k=Int(1, 5))}))
+    assert names(resolved) == [("numbers", "Numbers", ["router.Router.k"])]
+    with pytest.raises(ValueError, match=r"'b' holds no variable Reflection can propose \(manager \(choice\), "):
+        Search([Block(Reflection(), "manager", name="b")]).resolve(full_space())
+    # next to a key the proposer can propose, the choice's keys go to the default blocks, and a log says so
+    with caplog.at_level(logging.INFO, logger="strands_evals.optimization.search.blocks"):
+        resolved, _ = Search([Block(Reflection(), "prompt", "manager")]).resolve(full_space())
+    assert names(resolved) == [
+        ("text", "Reflection", ["prompt"]),
+        ("structure", "TPE", ["manager"]),
+        ("numbers", "TPE", ["manager.Window.size", "manager.Summary.ratio", "temperature", "effort"]),
+    ]
+    assert (
+        "block=<text>, proposer=<Reflection>, keys=<['manager', 'manager.Window.size', 'manager.Summary.ratio']> | "
+        "left to another block or their kind's default block"
+    ) in caplog.text
+    # a choice with nothing under it has only its own key, so naming it names that key directly
+    space = Space({"mode": choice(fast="a", slow="b"), "prompt": TextValue(default="You help.", size_cap=50)})
+    with pytest.raises(ValueError, match=r"'b' holds mode \(choice\), which Reflection can't propose"):
+        Search([Block(Reflection(), "prompt", "mode", name="b")]).resolve(space)
+
+
+def test_two_blocks_naming_one_choice_split_it_by_what_their_proposers_can_propose():
+    blocks = [Block(Thompson(), "manager", name="s"), Block(Numbers(), "manager", name="n")]
+
+    resolved, schedule = Search(blocks).resolve(full_space())
+
+    assert names(resolved) == [
+        ("s", "Thompson", ["manager"]),
+        ("n", "Numbers", ["manager.Window.size", "manager.Summary.ratio"]),
+        ("numbers", "TPE", ["temperature", "effort"]),
+        ("text", "Reflection", ["prompt"]),
+    ]
+    assert shape(schedule) == ("nested", "s", "alternate")
 
 
 def test_a_key_named_directly_wins_over_a_declared_name():

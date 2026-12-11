@@ -1,6 +1,6 @@
 import json
 import logging
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
@@ -73,7 +73,7 @@ def test_output_evaluator_evaluate_with_inputs(mock_agent_class, evaluation_data
 
     # Verify Agent was created with correct parameters
     mock_agent_class.assert_called_once_with(
-        model=None, tools=None, system_prompt=evaluator.system_prompt, callback_handler=None
+        model=None, tools=None, system_prompt=evaluator.system_prompt, callback_handler=None, plugins=[ANY]
     )
 
     # Verify agent was called
@@ -153,7 +153,7 @@ async def test_output_evaluator_evaluate_async_with_inputs(mock_agent_class, eva
 
     # Verify Agent was created with correct parameters
     mock_agent_class.assert_called_once_with(
-        model=None, tools=None, system_prompt=evaluator.system_prompt, callback_handler=None
+        model=None, tools=None, system_prompt=evaluator.system_prompt, callback_handler=None, plugins=[ANY]
     )
 
     assert len(result) == 1
@@ -383,7 +383,7 @@ def test_output_evaluator_evaluate_passes_tools_to_agent(mock_agent_class, evalu
     result = evaluator.evaluate(evaluation_data)
 
     mock_agent_class.assert_called_once_with(
-        model=None, tools=[verify_claim], system_prompt=evaluator.system_prompt, callback_handler=None
+        model=None, tools=[verify_claim], system_prompt=evaluator.system_prompt, callback_handler=None, plugins=[ANY]
     )
     assert result[0].score == 0.8
 
@@ -404,6 +404,6 @@ async def test_output_evaluator_evaluate_async_passes_tools_to_agent(
     result = await evaluator.evaluate_async(evaluation_data)
 
     mock_agent_class.assert_called_once_with(
-        model=None, tools=[verify_claim], system_prompt=evaluator.system_prompt, callback_handler=None
+        model=None, tools=[verify_claim], system_prompt=evaluator.system_prompt, callback_handler=None, plugins=[ANY]
     )
     assert result[0].score == 0.8

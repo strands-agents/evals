@@ -6,7 +6,13 @@ from opentelemetry.trace import SpanContext, SpanKind, TraceFlags
 
 from strands_evals.extractors import parse_available_skills
 from strands_evals.mappers import GenAIConventionVersion, StrandsInMemorySessionMapper
-from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, ToolExecutionSpan
+from strands_evals.types.trace import (
+    AgentInvocationSpan,
+    InferenceSpan,
+    TextContent,
+    ToolCallContent,
+    ToolExecutionSpan,
+)
 
 
 @pytest.fixture
@@ -53,6 +59,36 @@ def test_inference_span(provider):
     assert isinstance(inference, InferenceSpan)
     assert inference.messages[0].content[0].text == "hello"
     assert inference.messages[1].content[0].text == "hi"
+
+
+@pytest.mark.parametrize(
+    ("event_name", "attribute"),
+    [("gen_ai.assistant.message", "content"), ("gen_ai.choice", "message")],
+)
+def test_inference_excludes_reasoning_from_assistant_text(provider, event_name, attribute) -> None:
+    blocks = [
+        "metadata",
+        {"reasoningContent": {"reasoningText": {"text": "legacy reasoning", "signature": "sig"}}},
+        {"type": "reasoning", "text": "typed reasoning"},
+        {"text": "391"},
+        {"toolUse": {"name": "calculator", "input": {"expression": "17*23"}, "toolUseId": "call-1"}},
+    ]
+    span = make_span(
+        provider,
+        0xAAA,
+        0xBBB,
+        0xCCC,
+        "chat",
+        {"gen_ai.operation.name": "chat"},
+        lambda s: s.add_event(event_name, {attribute: json.dumps(blocks)}),
+    )
+    inference = StrandsInMemorySessionMapper().map_to_session([span], "sid").traces[0].spans[0]
+
+    assert isinstance(inference, InferenceSpan)
+    assert inference.messages[0].content == [
+        TextContent(text="391"),
+        ToolCallContent(name="calculator", arguments={"expression": "17*23"}, tool_call_id="call-1"),
+    ]
 
 
 def test_agent_span(provider):
@@ -832,3 +868,50 @@ def test_latest_convention_tool_execution_multi_text(provider):
     tool = session.traces[0].spans[0]
     assert isinstance(tool, ToolExecutionSpan)
     assert tool.tool_result.content == "part1\npart2"
+
+
+def test_legacy_tool_execution_span_joins_every_block(provider):
+    """Legacy _convert_tool_execution_span joins all blocks of gen_ai.choice, not just a first text block."""
+    span = make_span(
+        provider,
+        0xAAA,
+        0xBBB,
+        0xCCC,
+        "execute_tool",
+        {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "lookup",
+            "gen_ai.tool.call.id": "t1",
+            "gen_ai.tool.status": "success",
+        },
+        lambda s: s.add_event("gen_ai.choice", {"message": json.dumps([{"json": {"value": 42}}, {"text": "done"}])}),
+    )
+
+    session = StrandsInMemorySessionMapper().map_to_session([span], "sid")
+    tool = session.traces[0].spans[0]
+    assert isinstance(tool, ToolExecutionSpan)
+    assert tool.tool_result.content == '{"value": 42}\ndone'
+
+
+@pytest.mark.parametrize(
+    "extra, error",
+    [({"status": "error"}, "error"), ({"status": "success"}, None), ({"status": "error", "error": "x"}, "x")],
+)
+def test_legacy_process_tool_results_reads_the_status(provider, extra, error):
+    """Strands marks a failed tool result with `status: "error"`; a tool that returns its own `error` key keeps it."""
+    payload = json.dumps([{"toolResult": {"toolUseId": "t1", "content": [{"text": "boom"}], **extra}}])
+    span = make_span(
+        provider,
+        0xAAA,
+        0xBBB,
+        0xCCC,
+        "chat",
+        {"gen_ai.operation.name": "chat"},
+        lambda s: (
+            s.add_event("gen_ai.tool.message", {"content": payload}),
+            s.add_event("gen_ai.choice", {"message": '[{"text": "ok"}]'}),
+        ),
+    )
+
+    session = StrandsInMemorySessionMapper().map_to_session([span], "sid")
+    assert session.traces[0].spans[0].messages[0].content[0].error == error
