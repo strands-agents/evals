@@ -1104,7 +1104,7 @@ async def test_the_build_check_removes_a_strands_agent_from_its_tool_providers(t
 async def test_the_build_check_calls_only_a_close_method_the_type_defines(caplog):
     proxy, called = MagicMock(), []
     plain = SimpleNamespace(close=lambda: called.append("close"))
-    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.optimizer"):
+    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.execution.rollout"):
         for built in (proxy, plain, _Closes):  # a class's unbound close() would raise if it were called
             await _close_built(built, "candidate_id=<c0ffee>")
     assert proxy.mock_calls == [] and called == [] and caplog.records == []
@@ -1236,10 +1236,12 @@ async def test_a_build_check_close_that_raises_only_warns(tmp_path, caplog):
         return Breaks()
 
     optimizer = _checking(make, tmp_path)
-    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.optimizer"):
-        assert await optimizer._build_error(_candidate(optimizer)) is None
+    candidate = _candidate(optimizer)
+    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.execution.rollout"):
+        assert await optimizer._build_error(candidate) is None
     assert "failed to close the agent the factory built" in caplog.text
     assert "connection already closed" in caplog.text
+    assert f"candidate_id=<{candidate.id}>" in caplog.text
 
 
 async def test_a_proposer_that_raises_stops_the_search_before_the_end_phase(tmp_path):
