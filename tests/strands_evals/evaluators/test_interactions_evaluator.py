@@ -433,3 +433,36 @@ def test_the_judge_keeps_the_first_prompt_and_the_newest_messages(run_async):
     assert "[Dropped" in last[1]
     assert "message 3" in last[-1]
     assert not any("message 1" in message for message in last)  # an older interaction left the window
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+def test_interactions_evaluator_empty_interactions_returns_zero_without_agent(run_async):
+    evaluator = InteractionsEvaluator(rubric="Test rubric")
+    data = EvaluationData(input="test", actual_interactions=[])
+
+    with patch("strands_evals.evaluators.interactions_evaluator.Agent") as mock_agent_class:
+        results = asyncio.run(evaluator.evaluate_async(data)) if run_async else evaluator.evaluate(data)
+
+    mock_agent_class.assert_not_called()
+    assert results == [
+        EvaluationOutput(
+            score=0.0,
+            test_pass=False,
+            reason="No interactions were evaluated. Ensure actual_interactions is not empty.",
+        )
+    ]
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+def test_interactions_evaluator_none_interactions_raises_key_error(run_async):
+    evaluator = InteractionsEvaluator(rubric="Test rubric")
+    data = EvaluationData(input="test", actual_interactions=None)
+
+    with pytest.raises(
+        KeyError,
+        match="Please make sure the task function returns a dictionary with the key 'interactions'",
+    ):
+        if run_async:
+            asyncio.run(evaluator.evaluate_async(data))
+        else:
+            evaluator.evaluate(data)
