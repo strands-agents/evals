@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -157,8 +159,9 @@ def load_state(run: RunDirectory, *, config: Mapping[str, Any]) -> ResumeState:
             "objective changed: 'Helpfulness' -> 'WeightedSum(...)'".
     """
     given = json.loads(json.dumps({field: config.get(field) for field in _COMPARED}, default=_encode, allow_nan=False))
+    saved = _with_hashed_texts_matched(run.config, given)
     for field in _COMPARED:
-        changed = _difference(run.config.get(field), given.get(field), field)
+        changed = _difference(saved.get(field), given.get(field), field)
         if changed is not None:
             raise ValueError(f"{changed}; pass the run's {field} to resume it, or start a new run to change it")
 
@@ -269,10 +272,54 @@ def load_state(run: RunDirectory, *, config: Mapping[str, Any]) -> ResumeState:
     return state
 
 
+def _with_hashed_texts_matched(saved: Mapping[str, Any], given: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of `saved` (the `run.json` config) where a text stored only as a hash, by a run written before
+    the texts were stored, is replaced by the matching text in `given`, so that run can still resume.
+
+    Runs written by strands-agents-evals 1.13.2 and earlier stored a text parameter's `edit_instructions` as
+    `{"sha256", "length"}` and a Reflection block's `system_prompt` as `system_prompt_sha256`, never the text,
+    so the text can't be recovered from them; it can only be checked. A text whose sha256 (and length) matches
+    is the same text and is put in place of the hash. One that doesn't match keeps the hash, so the comparison
+    reports the change (a Reflection prompt's hash under the `system_prompt` key, to name the field it differs in).
+    """
+    matched = copy.deepcopy(dict(saved))
+
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    given_space = {p.get("key"): p for p in given.get("space") or [] if isinstance(p, dict)}
+    for param in matched.get("space") or []:
+        hashed, text = param.get("edit_instructions"), given_space.get(param.get("key"), {}).get("edit_instructions")
+        if isinstance(hashed, dict) and isinstance(text, str):
+            if hashed == {"sha256": digest(text), "length": len(text)}:
+                param["edit_instructions"] = text
+
+    given_blocks = (given.get("search") or {}).get("blocks") or []
+    for block, given_block in zip((matched.get("search") or {}).get("blocks") or [], given_blocks, strict=False):
+        config, given_config = block.get("config"), given_block.get("config")
+        # Only a config that dropped the old key is translated: a proposer whose config() still returns
+        # `system_prompt_sha256` (a custom one) is compared as it is.
+        if not (
+            isinstance(config, dict)
+            and isinstance(given_config, dict)
+            and "system_prompt_sha256" in config
+            and "system_prompt_sha256" not in given_config
+        ):
+            continue
+        hashed, text = config.pop("system_prompt_sha256"), given_config.get("system_prompt")
+        if hashed == (digest(text) if isinstance(text, str) else text):
+            config["system_prompt"] = text
+        else:
+            config["system_prompt"] = None if hashed is None else {"sha256": hashed}
+    return matched
+
+
 def _difference(old: Any, new: Any, path: str) -> str | None:
     """Where `old` and `new` first differ, as `"<path> changed: <old> -> <new>"`; None when they are equal.
 
-    Lists of `{"key": ...}` records (the space) are matched by key, so the message names the parameter.
+    Lists of `{"key": ...}` records (the space) are matched by key, so the message names the parameter. Each
+    side is its repr cut to 200 characters; two texts that differ only past what that shows are shown from
+    shortly before the index of their first difference, as `"<path> changed at index <i>: ..."`.
     """
     if isinstance(old, list) and isinstance(new, list):
         if all(isinstance(item, dict) and "key" in item for item in [*old, *new]):
@@ -293,5 +340,17 @@ def _difference(old: Any, new: Any, path: str) -> str | None:
         return next((found for at, a, b in pairs if (found := _difference(a, b, at)) is not None), None)
     if old == new:
         return None
-    shown = [text if len(text := repr(value)) <= 200 else text[:197] + "..." for value in (old, new)]
-    return f"{path} changed: {shown[0]} -> {shown[1]}"
+    if isinstance(old, str) and isinstance(new, str):
+        first = next((i for i, (a, b) in enumerate(zip(old, new, strict=False)) if a != b), min(len(old), len(new)))
+        # The shared start alone fills what `_shown` keeps, or escaped quotes push the difference past it.
+        if len(repr(old[:first])) > 197 or _shown(old) == _shown(new):
+            start = max(first - 20, 0)
+            cut = "..." if start else ""
+            return f"{path} changed at index {first}: {cut}{_shown(old[start:])} -> {cut}{_shown(new[start:])}"
+    return f"{path} changed: {_shown(old)} -> {_shown(new)}"
+
+
+def _shown(value: Any) -> str:
+    """`repr(value)`, cut to 200 characters."""
+    text = repr(value)
+    return text if len(text) <= 200 else text[:197] + "..."

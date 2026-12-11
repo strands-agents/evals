@@ -1,4 +1,5 @@
 import copy
+import hashlib
 
 import pytest
 
@@ -387,6 +388,102 @@ def test_a_changed_field_fails_resume_naming_it(run, change, message):
 
     with pytest.raises(ValueError, match=message):
         load_state(RunDirectory.open(run.root), config=config)
+
+
+def test_two_long_texts_that_differ_late_are_shown_from_where_they_differ(tmp_path):
+    shared = "Keep the answer to one paragraph. " * 8  # 272 characters, past what a message shows
+    config = copy.deepcopy(CONFIG)
+    config["space"][2]["edit_instructions"] = shared + "Cite the policy."
+    run = RunDirectory.create(tmp_path, config)
+    config["space"][2]["edit_instructions"] = shared + "Cite the manual."
+
+    with pytest.raises(ValueError) as raised:
+        load_state(RunDirectory.open(run.root), config=config)
+    assert str(raised.value).startswith(
+        "space['rules'].edit_instructions changed at index 281: "
+        "...'paragraph. Cite the policy.' -> ...'paragraph. Cite the manual.'; pass the run's space"
+    )
+    # A sentence added at the end: they differ where the shorter one ends.
+    config["space"][2]["edit_instructions"] = shared + "Cite the policy. Be brief."
+    with pytest.raises(ValueError) as raised:
+        load_state(RunDirectory.open(run.root), config=config)
+    assert str(raised.value).startswith(
+        "space['rules'].edit_instructions changed at index 288: "
+        "...'ph. Cite the policy.' -> ...'ph. Cite the policy. Be brief.'; pass the run's space"
+    )
+    # An apostrophe added late switches the repr's quotes, so the two cut reprs differ from their first character.
+    config["space"][2]["edit_instructions"] = shared + "Don't cite the policy."
+    with pytest.raises(ValueError) as raised:
+        load_state(RunDirectory.open(run.root), config=config)
+    assert str(raised.value).startswith(
+        "space['rules'].edit_instructions changed at index 272: "
+        "...'r to one paragraph. Cite the policy.' -> ...\"r to one paragraph. Don't cite the policy.\"; pass"
+    )
+
+
+def test_a_late_difference_that_escaped_quotes_hide_is_shown_from_where_it_is(tmp_path):
+    # 195 characters fit what a message shows, but each text holds ' and ", so its repr escapes every apostrophe.
+    shared = "Don't guess. " * 15
+    config = copy.deepcopy(CONFIG)
+    config["space"][2]["edit_instructions"] = shared + 'Answer "yes".'
+    run = RunDirectory.create(tmp_path, config)
+    config["space"][2]["edit_instructions"] = shared + 'Reply "yes".'
+
+    with pytest.raises(ValueError) as raised:
+        load_state(RunDirectory.open(run.root), config=config)
+    assert str(raised.value).startswith(
+        "space['rules'].edit_instructions changed at index 195: "
+        r"""...'guess. Don\'t guess. Answer "yes".' -> ...'guess. Don\'t guess. Reply "yes".'; pass"""
+    )
+
+
+def _older_run(tmp_path, instructions, prompt):
+    """A run.json as runs written by 1.13.2 and earlier stored them: both texts as hashes only."""
+    config = copy.deepcopy(CONFIG)
+    config["space"][2]["edit_instructions"] = {
+        "sha256": hashlib.sha256(instructions.encode()).hexdigest(),
+        "length": len(instructions),
+    }
+    prompt_sha256 = None if prompt is None else hashlib.sha256(prompt.encode()).hexdigest()
+    config["search"]["blocks"][0]["config"] = {"model": "m", "system_prompt_sha256": prompt_sha256}
+    return RunDirectory.open(RunDirectory.create(tmp_path, config).root)
+
+
+def _current(instructions, prompt):
+    config = copy.deepcopy(CONFIG)
+    config["space"][2]["edit_instructions"] = instructions
+    config["search"]["blocks"][0]["config"] = {"model": "m", "system_prompt": prompt}
+    return config
+
+
+@pytest.mark.parametrize("prompt", ["Rewrite the rules.", None])
+def test_a_run_that_stored_its_texts_as_hashes_resumes_with_the_same_texts(tmp_path, prompt):
+    run = _older_run(tmp_path, "Cite the policy.", prompt)
+    load_state(run, config=_current("Cite the policy.", prompt))  # same texts: nothing differs
+    assert run.config["space"][2]["edit_instructions"]["length"] == 16  # run.json itself is left as it was
+
+
+def test_a_run_that_stored_its_texts_as_hashes_still_fails_on_a_changed_text(tmp_path):
+    run = _older_run(tmp_path, "Cite the policy.", "Rewrite the rules.")
+    with pytest.raises(ValueError, match=r"^space\['rules'\]\.edit_instructions changed: \{'sha256'"):
+        load_state(run, config=_current("Cite the manual.", "Rewrite the rules."))
+    with pytest.raises(ValueError, match=r"^search\.blocks\[0\]\.config\.system_prompt changed: \{'sha256'.*-> None"):
+        load_state(run, config=_current("Cite the policy.", None))
+    with pytest.raises(
+        ValueError, match=r"^search\.blocks\[0\]\.config\.system_prompt changed: \{'sha256'.*-> 'Rewrite"
+    ):
+        load_state(run, config=_current("Cite the policy.", "Rewrite the rules!"))
+
+
+def test_a_proposer_whose_config_still_has_system_prompt_sha256_resumes_unchanged(tmp_path):
+    config = copy.deepcopy(CONFIG)
+    config["search"]["blocks"][0]["config"] = {"system_prompt_sha256": "deadbeef" * 8}
+    run = RunDirectory.open(RunDirectory.create(tmp_path, config).root)
+    load_state(run, config=copy.deepcopy(config))  # its own key, compared as it is
+    changed = copy.deepcopy(config)
+    changed["search"]["blocks"][0]["config"]["system_prompt_sha256"] = "cafef00d" * 8
+    with pytest.raises(ValueError, match=r"^search\.blocks\[0\]\.config\.system_prompt_sha256 changed"):
+        load_state(run, config=changed)
 
 
 def test_budget_and_max_workers_may_change(run):
