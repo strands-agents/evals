@@ -115,10 +115,8 @@ async def default_rollout(agent_factory: Callable[..., Any], case: Case) -> dict
 
     The factory runs once per attempt, so models it builds should share one `boto3.Session` rather than
     each make their own (see `Optimizer`). The agent is closed (`_close_built`) whether or not the invocation
-    raised, so a Strands `Agent` is removed from its tool providers. An MCP client stops when its last
-    consumer is removed, so a client shared across trials disconnects whenever no other trial holds it, and
-    the next trial connects again; a custom `rollout_fn` that doesn't close its agent keeps it connected.
-    Evaluators read the trial's spans and the returned output, never the agent.
+    raised, so a Strands `Agent` is removed from its tool providers (an MCP client stops when its last
+    consumer is removed). Evaluators read the trial's spans and the returned output, never the agent.
 
     Args:
         agent_factory: Builds a fresh agent; called with no arguments.
@@ -137,19 +135,16 @@ async def _close_built(built: Any, context: str) -> None:
     Called by the build check and by `default_rollout`. Of these, a Strands `Agent` defines only `cleanup()`,
     which removes the agent from its tool providers (an MCP client stops when its last consumer is removed).
     Only a method the type defines counts, so a `__getattr__` proxy such as a `MagicMock`, or an attribute set
-    on the instance alone, is never called. An `async def` method is awaited on the event loop. A sync one runs
-    in a worker thread (`_to_thread_shielded`), since stopping an MCP client waits for its thread with no
-    timeout, and an awaitable it returns is then awaited on the loop. A dict, list or tuple defines none of
-    these methods, so nothing in it is closed, since its values may be resources the factory shares across
-    agents. An error while closing is logged as a warning, with `context` (log fields such as `case=<name>`),
-    and never raised.
+    on the instance alone, is never called. The method runs on the event loop, and an awaitable it returns is
+    awaited. A dict, list or tuple defines none of these methods, so nothing in it is closed, since its values
+    may be resources the factory shares across agents. An error while closing is logged as a warning, with
+    `context` (log fields such as `case=<name>`), and never raised.
     """
     method = next((name for name in _CLOSE_METHODS if callable(getattr(type(built), name, None))), None)
     if method is None:
         return
-    close = getattr(built, method)
     try:
-        result = await close() if inspect.iscoroutinefunction(close) else await _to_thread_shielded(close)
+        result = getattr(built, method)()
         if inspect.isawaitable(result):
             await result
     except Exception as error:  # noqa: BLE001 - a failed close changes no result
@@ -313,22 +308,6 @@ async def _in_thread(fn: Callable[..., Any], *args: Any) -> Any:
         return await asyncio.to_thread(fn, *args)
     call = functools.partial(contextvars.copy_context().run, fn, *args)
     return await asyncio.get_running_loop().run_in_executor(pool, call)
-
-
-async def _to_thread_shielded(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-    """`_in_thread(fn, *args, **kwargs)`, but a cancellation waits for `fn` to return before it propagates.
-
-    A worker thread can't be stopped, so this keeps the caller's cleanup (removing a folder `fn` writes into or
-    reads) from starting before `fn` returns, and a call still queued for a thread is never dropped. A second
-    cancellation during that wait propagates at once, so the caller's cleanup may then start before `fn` returns.
-    """
-    running = asyncio.ensure_future(_in_thread(functools.partial(fn, *args, **kwargs)))
-    try:
-        return await asyncio.shield(running)
-    except asyncio.CancelledError:
-        with suppress(Exception):
-            await asyncio.shield(running)
-        raise
 
 
 def instrument(task: TaskFn, log: TrialLog, traces: TraceCapture) -> TaskFn:
