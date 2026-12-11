@@ -335,7 +335,8 @@ def _difference(old: Any, new: Any, path: str) -> str | None:
         return None
     if isinstance(old, str) and isinstance(new, str):
         first = next((i for i, (a, b) in enumerate(zip(old, new, strict=False)) if a != b), min(len(old), len(new)))
-        if len(repr(old[:first])) > 197:  # the shared start alone fills what `_shown` keeps
+        # The shared start alone fills what `_shown` keeps, or escaped quotes push the difference past it.
+        if len(repr(old[:first])) > 197 or _shown(old) == _shown(new):
             start = max(first - 20, 0)
             cut = "..." if start else ""
             return f"{path} changed at index {first}: {cut}{_shown(old[start:])} -> {cut}{_shown(new[start:])}"

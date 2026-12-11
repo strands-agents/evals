@@ -421,6 +421,22 @@ def test_two_long_texts_that_differ_late_are_shown_from_where_they_differ(tmp_pa
     )
 
 
+def test_a_late_difference_that_escaped_quotes_hide_is_shown_from_where_it_is(tmp_path):
+    # 195 characters fit what a message shows, but each text holds ' and ", so its repr escapes every apostrophe.
+    shared = "Don't guess. " * 15
+    config = copy.deepcopy(CONFIG)
+    config["space"][2]["edit_instructions"] = shared + 'Answer "yes".'
+    run = RunDirectory.create(tmp_path, config)
+    config["space"][2]["edit_instructions"] = shared + 'Reply "yes".'
+
+    with pytest.raises(ValueError) as raised:
+        load_state(RunDirectory.open(run.root), config=config)
+    assert str(raised.value).startswith(
+        "space['rules'].edit_instructions changed at index 195: "
+        r"""...'guess. Don\'t guess. Answer "yes".' -> ...'guess. Don\'t guess. Reply "yes".'; pass"""
+    )
+
+
 def _older_run(tmp_path, instructions, prompt):
     """A run.json as runs written by 1.13.2 and earlier stored them: both texts as hashes only."""
     config = copy.deepcopy(CONFIG)
