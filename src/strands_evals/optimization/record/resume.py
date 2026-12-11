@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -157,8 +159,9 @@ def load_state(run: RunDirectory, *, config: Mapping[str, Any]) -> ResumeState:
             "objective changed: 'Helpfulness' -> 'WeightedSum(...)'".
     """
     given = json.loads(json.dumps({field: config.get(field) for field in _COMPARED}, default=_encode, allow_nan=False))
+    saved = _with_hashed_texts_matched(run.config, given)
     for field in _COMPARED:
-        changed = _difference(run.config.get(field), given.get(field), field)
+        changed = _difference(saved.get(field), given.get(field), field)
         if changed is not None:
             raise ValueError(f"{changed}; pass the run's {field} to resume it, or start a new run to change it")
 
@@ -267,6 +270,41 @@ def load_state(run: RunDirectory, *, config: Mapping[str, Any]) -> ResumeState:
                     [[{b: Patch.model_validate(p) for b, p in d.items()} for d in redraw] for redraw in event["draws"]],
                 )
     return state
+
+
+def _with_hashed_texts_matched(saved: Mapping[str, Any], given: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of `saved` (the `run.json` config) where a text stored only as a hash, by a run written before
+    the texts were stored, is replaced by the matching text in `given`, so that run can still resume.
+
+    Runs written by strands-agents-evals 1.13.2 and earlier stored a text parameter's `edit_instructions` as
+    `{"sha256", "length"}` and a Reflection block's `system_prompt` as `system_prompt_sha256`, never the text,
+    so the text can't be recovered from them; it can only be checked. A text whose sha256 (and length) matches
+    is the same text and is put in place of the hash. One that doesn't match keeps the hash, so the comparison
+    reports the change (a Reflection prompt's hash under the `system_prompt` key, to name the field it differs in).
+    """
+    matched = copy.deepcopy(dict(saved))
+
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    given_space = {p.get("key"): p for p in given.get("space") or [] if isinstance(p, dict)}
+    for param in matched.get("space") or []:
+        hashed, text = param.get("edit_instructions"), given_space.get(param.get("key"), {}).get("edit_instructions")
+        if isinstance(hashed, dict) and isinstance(text, str):
+            if hashed == {"sha256": digest(text), "length": len(text)}:
+                param["edit_instructions"] = text
+
+    given_blocks = (given.get("search") or {}).get("blocks") or []
+    for block, given_block in zip((matched.get("search") or {}).get("blocks") or [], given_blocks, strict=False):
+        config, given_config = block.get("config"), given_block.get("config")
+        if not (isinstance(config, dict) and isinstance(given_config, dict) and "system_prompt_sha256" in config):
+            continue
+        hashed, text = config.pop("system_prompt_sha256"), given_config.get("system_prompt")
+        if hashed == (digest(text) if isinstance(text, str) else text):
+            config["system_prompt"] = text
+        else:
+            config["system_prompt"] = None if hashed is None else {"sha256": hashed}
+    return matched
 
 
 def _difference(old: Any, new: Any, path: str) -> str | None:

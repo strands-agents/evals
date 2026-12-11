@@ -1,4 +1,5 @@
 import copy
+import hashlib
 
 import pytest
 
@@ -418,6 +419,44 @@ def test_two_long_texts_that_differ_late_are_shown_from_where_they_differ(tmp_pa
         "space['rules'].edit_instructions changed at index 272: "
         "...'r to one paragraph. Cite the policy.' -> ...\"r to one paragraph. Don't cite the policy.\"; pass"
     )
+
+
+def _older_run(tmp_path, instructions, prompt):
+    """A run.json as runs written by 1.13.2 and earlier stored them: both texts as hashes only."""
+    config = copy.deepcopy(CONFIG)
+    config["space"][2]["edit_instructions"] = {
+        "sha256": hashlib.sha256(instructions.encode()).hexdigest(),
+        "length": len(instructions),
+    }
+    prompt_sha256 = None if prompt is None else hashlib.sha256(prompt.encode()).hexdigest()
+    config["search"]["blocks"][0]["config"] = {"model": "m", "system_prompt_sha256": prompt_sha256}
+    return RunDirectory.open(RunDirectory.create(tmp_path, config).root)
+
+
+def _current(instructions, prompt):
+    config = copy.deepcopy(CONFIG)
+    config["space"][2]["edit_instructions"] = instructions
+    config["search"]["blocks"][0]["config"] = {"model": "m", "system_prompt": prompt}
+    return config
+
+
+@pytest.mark.parametrize("prompt", ["Rewrite the rules.", None])
+def test_a_run_that_stored_its_texts_as_hashes_resumes_with_the_same_texts(tmp_path, prompt):
+    run = _older_run(tmp_path, "Cite the policy.", prompt)
+    load_state(run, config=_current("Cite the policy.", prompt))  # same texts: nothing differs
+    assert run.config["space"][2]["edit_instructions"]["length"] == 16  # run.json itself is left as it was
+
+
+def test_a_run_that_stored_its_texts_as_hashes_still_fails_on_a_changed_text(tmp_path):
+    run = _older_run(tmp_path, "Cite the policy.", "Rewrite the rules.")
+    with pytest.raises(ValueError, match=r"^space\['rules'\]\.edit_instructions changed: \{'sha256'"):
+        load_state(run, config=_current("Cite the manual.", "Rewrite the rules."))
+    with pytest.raises(ValueError, match=r"^search\.blocks\[0\]\.config\.system_prompt changed: \{'sha256'.*-> None"):
+        load_state(run, config=_current("Cite the policy.", None))
+    with pytest.raises(
+        ValueError, match=r"^search\.blocks\[0\]\.config\.system_prompt changed: \{'sha256'.*-> 'Rewrite"
+    ):
+        load_state(run, config=_current("Cite the policy.", "Rewrite the rules!"))
 
 
 def test_budget_and_max_workers_may_change(run):
