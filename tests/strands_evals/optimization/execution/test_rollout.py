@@ -116,6 +116,20 @@ async def test_default_rollout_removes_its_agent_from_its_tool_providers():
     assert provider.consumers == set()
 
 
+async def test_default_rollout_runs_a_sync_close_off_the_event_loop():
+    loop_thread, closed_in = threading.get_ident(), []
+
+    class Closes:
+        async def invoke_async(self, prompt):
+            return "answer"
+
+        def cleanup(self):
+            closed_in.append(threading.get_ident())
+
+    assert await default_rollout(Closes, _case()) == {"output": "answer"}
+    assert len(closed_in) == 1 and closed_in[0] != loop_thread
+
+
 async def test_default_rollout_closes_its_agent_when_the_invocation_raises():
     closed = []
 

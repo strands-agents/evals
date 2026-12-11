@@ -1104,7 +1104,7 @@ async def test_the_build_check_removes_a_strands_agent_from_its_tool_providers(t
 async def test_the_build_check_calls_only_a_close_method_the_type_defines(caplog):
     proxy, called = MagicMock(), []
     plain = SimpleNamespace(close=lambda: called.append("close"))
-    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.optimizer"):
+    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.execution.rollout"):
         for built in (proxy, plain, _Closes):  # a class's unbound close() would raise if it were called
             await _close_built(built, "candidate_id=<c0ffee>")
     assert proxy.mock_calls == [] and called == [] and caplog.records == []
@@ -1226,6 +1226,52 @@ async def test_a_build_check_cancelled_while_closing_still_removes_its_copy(tmp_
     assert list(scratch.iterdir()) == []
 
 
+async def test_a_sync_close_runs_off_the_event_loop(tmp_path):
+    loop_thread, closed_in = threading.get_ident(), []
+
+    class Closes:
+        def close(self):
+            closed_in.append(threading.get_ident())
+
+    @tunable(temperature=OneOf(0.0, 0.5, 1.0))
+    def make(temperature):
+        return Closes()
+
+    optimizer = _checking(make, tmp_path)
+    assert await optimizer._build_error(_candidate(optimizer)) is None
+    assert len(closed_in) == 1 and closed_in[0] != loop_thread  # a slow close doesn't stall other trials
+
+
+async def test_a_build_check_cancelled_during_a_sync_close_waits_for_it_before_removing_its_copy(tmp_path, monkeypatch):
+    scratch = _scratch_tempdir(tmp_path, monkeypatch)
+    closing, release, read = threading.Event(), threading.Event(), []
+
+    class SlowClose:
+        def __init__(self, prompt):
+            self.prompt = prompt
+
+        def close(self):
+            closing.set()
+            release.wait(10)
+            read.append(self.prompt.read_text())  # the copy must still exist while it closes
+
+    @tunable(prompt=FileText(_prompt_file(tmp_path), as_path=True))
+    def make(prompt):
+        return SlowClose(prompt)
+
+    optimizer = _checking(make, tmp_path)
+    check = asyncio.ensure_future(optimizer._build_error(_candidate(optimizer)))
+    assert await asyncio.to_thread(closing.wait, 10)
+    check.cancel()
+    finished, _ = await asyncio.wait({check}, timeout=0.1)
+    assert not finished  # the worker thread can't be stopped, so the check waits for the close
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await check
+    assert read == ["Be brief.\n"]
+    assert list(scratch.iterdir()) == []
+
+
 async def test_a_build_check_close_that_raises_only_warns(tmp_path, caplog):
     class Breaks:
         def close(self):
@@ -1236,9 +1282,11 @@ async def test_a_build_check_close_that_raises_only_warns(tmp_path, caplog):
         return Breaks()
 
     optimizer = _checking(make, tmp_path)
-    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.optimizer"):
-        assert await optimizer._build_error(_candidate(optimizer)) is None
+    candidate = _candidate(optimizer)
+    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.execution.rollout"):
+        assert await optimizer._build_error(candidate) is None
     assert "failed to close the agent the factory built" in caplog.text
+    assert f"candidate_id=<{candidate.id}>" in caplog.text
     assert "connection already closed" in caplog.text
 
 

@@ -16,7 +16,6 @@ import warnings
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -57,7 +56,15 @@ from .end_phase import (
     paired_ratio,
     pick,
 )
-from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn, _close_built, default_rollout, make_task
+from .execution.rollout import (
+    EnvironmentFn,
+    RolloutFn,
+    TaskFn,
+    _close_built,
+    _to_thread_shielded,
+    default_rollout,
+    make_task,
+)
 from .execution.status import classify
 from .execution.traces import TraceCapture
 from .execution.trials import TrialRunner
@@ -175,7 +182,9 @@ class Optimizer:
                 agent the default rollout builds for each trial, is then closed with its `aclose()`, `close()` or
                 `cleanup()` method, if it has one, so return a new object from every call.
             rollout_fn: Runs one case with a fresh agent; defaults to building the agent, invoking it on
-                `case.input`, and then closing it as the build check does.
+                `case.input`, and then closing it as the build check does. Closing a Strands `Agent` stops an
+                MCP client whose last consumer it was, so the next trial connects again; a custom `rollout_fn`
+                that doesn't close its agent keeps a shared client connected.
             build_task: Returns the task for one candidate, from a `BuildContext`; needs `space`.
             space: Declared name -> marker, for `build_task`.
             objective: What to maximize or minimize.
@@ -2509,22 +2518,6 @@ async def _gather_or_cancel(awaitables: Sequence[Any]) -> list[Any]:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-
-
-async def _to_thread_shielded(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-    """`asyncio.to_thread(fn, *args, **kwargs)`, but a cancellation waits for `fn` to return before it propagates.
-
-    A worker thread can't be stopped, so this keeps the caller's cleanup (removing a folder `fn` writes into)
-    from starting before `fn` returns, and a call still queued for a thread is never dropped. A second
-    cancellation during that wait propagates at once, so the caller's cleanup may then start before `fn` returns.
-    """
-    running = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
-    try:
-        return await asyncio.shield(running)
-    except asyncio.CancelledError:
-        with suppress(Exception):
-            await asyncio.shield(running)
         raise
 
 
