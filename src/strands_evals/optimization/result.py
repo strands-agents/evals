@@ -243,9 +243,10 @@ class OptimizationResult(BaseModel):
         rollouts_spent: Rollouts counted against the budget, the end phase's included.
         max_rollouts: The budget's `max_rollouts` the run ended under.
         stop_reason: Why the search stopped: `budget` (what's left after the end-phase reserves can't score
-            one more candidate), `iterations` (the cap), or `exhausted` (the schedule had nothing left). The end
-            phase runs after any of them. Never `setup`: a setup stop raises instead of returning, and so does a
-            proposer that raises (`ProposerError`, before the end phase).
+            one more candidate), `iterations` (the cap), `patience` (the best hasn't changed for
+            `Budget.patience` steps), or `exhausted` (the schedule had nothing left). The end phase runs after any
+            of them. Never `setup`: a setup stop raises instead of returning, and so does a proposer that raises
+            (`ProposerError`, before the end phase).
         cost: What the run spent: the agent's, the judges', and the rollouts' other agents' usage per split, every
             attempt included, and each proposer block's, with their failed attempts.
         reports: Candidate id -> split -> the `EvaluationReport` `Experiment` would have returned for those
