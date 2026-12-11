@@ -498,3 +498,44 @@ class TestMessageRoleRoundTrip:
     def test_message_rejects_mismatched_role(self, message_cls, wrong_role):
         with pytest.raises(ValidationError):
             message_cls(role=wrong_role, content=[TextContent(text="x")])
+
+
+@pytest.mark.parametrize(
+    ("start_time", "end_time", "expected_start", "expected_end"),
+    [
+        (
+            datetime.max.replace(tzinfo=timezone(timedelta(hours=-5))),
+            datetime(2024, 1, 1, tzinfo=timezone.utc),
+            "9999-12-31T23:59:59.999999-05:00",
+            "2024-01-01T00:00:00.000000Z",
+        ),
+        (
+            datetime.min.replace(tzinfo=timezone(timedelta(hours=5))),
+            datetime(2024, 6, 15, 17, 0, tzinfo=timezone(timedelta(hours=5))),
+            "0001-01-01T00:00:00.000000+05:00",
+            "2024-06-15T12:00:00.000000Z",
+        ),
+    ],
+)
+def test_span_info_serializes_boundary_instants_without_overflow(
+    start_time: datetime,
+    end_time: datetime,
+    expected_start: str,
+    expected_end: str,
+):
+    """SpanInfo.model_dump(mode='json') must preserve exact instant without OverflowError."""
+    span_info = SpanInfo(
+        trace_id="t",
+        span_id="s",
+        session_id="sess",
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+    dumped = span_info.model_dump(mode="json")
+    restored = SpanInfo.model_validate_json(span_info.model_dump_json())
+
+    assert dumped["start_time"] == expected_start
+    assert dumped["end_time"] == expected_end
+    assert restored.start_time == start_time
+    assert restored.end_time == end_time
