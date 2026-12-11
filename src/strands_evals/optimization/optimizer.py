@@ -649,9 +649,8 @@ class Optimizer:
         self._set_baseline_bounds(scores)
         self._candidates[self._baseline.id] = self._baseline
         self._train[self._baseline.id] = scores
-        self._refit(scored=True)
+        _, assessments = self._refit(scored=True) or self._rank()
         assert self._run is not None
-        _, assessments = self._rank()
         assessment = assessments.get(self._baseline.id)
         label = label_candidate(scores, assessment, criteria=self._criteria)
         baseline_bounds = [str(c) for c in self._criteria.constraints if c.is_relative]
@@ -1271,7 +1270,7 @@ class Optimizer:
         )
         return rank(assessments, eligible, is_pareto=self._criteria.is_pareto), assessments
 
-    def _refit(self, *, scored: bool) -> None:
+    def _refit(self, *, scored: bool) -> tuple[list[str], dict[str, Assessment]] | None:
         """Refit on every eligible candidate and write the `fit` event, with each candidate's estimates as the
         ranking takes them from the new fit; with nothing new scored, or when the model returns None, keep the fit
         in use.
@@ -1279,6 +1278,9 @@ class Optimizer:
         A refit that raises is caught: the error goes in the event (a warning once per distinct error) and
         measured means are used until a later refit succeeds, which still gets the last successful fit as
         `previous`.
+
+        Returns:
+            `_rank()` under the new fit, which the event's estimates are read from; None without a new fit.
         """
         assert self._run is not None
         eligible = [c for c in self._candidates if self._train[c].is_eligible]
@@ -1291,7 +1293,7 @@ class Optimizer:
         }
         if not scored:
             self._run.events.append("fit", **event, is_fitted=False, error=None)
-            return
+            return None
         data = self._fit_data(eligible, "train", self._train)
         try:
             fit = self._score_model.fit(data, previous=self._last_fit)
@@ -1306,20 +1308,21 @@ class Optimizer:
                 )
             self._fit, self._fit_error = None, text
             self._run.events.append("fit", **event, is_fitted=False, error=text)
-            return
+            return None
         if fit is None:  # the model declined to fit: the fit in use stays (as a step that scored nothing)
             self._run.events.append("fit", **event, is_fitted=False, error=None)
-            return
+            return None
         self._fit = self._last_fit = fit
         self._fit_error = None
         # `assess` decides which estimates the ranking takes from the fit, so they are read from its assessments.
-        _, assessments = self._rank()
+        ranking, assessments = self._rank()
         event.update(
             flagged=list(fit.flagged),
             diagnostics=dict(fit.diagnostics),
             estimates={c: a.estimates for c, a in assessments.items() if a.estimates},
         )
         self._run.events.append("fit", **event, is_fitted=True, error=None)
+        return ranking, assessments
 
     def _fit_data(self, ids: Sequence[str], split: SplitName, scores: Mapping[str, CandidateScores]) -> FitData:
         """What the score model fits: `ids` (the baseline first, when among them) with their scores on `split`."""
@@ -1554,8 +1557,7 @@ class Optimizer:
         for (candidate, _, _), scores in zip(to_score, results, strict=True):
             self._candidates.setdefault(candidate.id, candidate)
             self._train[candidate.id] = scores
-        self._refit(scored=bool(to_score))
-        ranking, assessments = self._rank()
+        ranking, assessments = self._refit(scored=bool(to_score)) or self._rank()
 
         # Label each scored candidate, then tell each patch's proposer (an opener's waits for its round's end).
         labels = {}

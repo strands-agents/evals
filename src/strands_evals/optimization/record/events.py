@@ -70,9 +70,9 @@ class EventLog:
       `Assessment.estimates`, what the ranking takes from the new fit: a flagged goal metric is left out of each
       candidate's estimates, since the ranking judges it by its adjusted mean, and a candidate the ranking
       assesses by measured means alone is left out, which is every candidate while every goal metric is
-      flagged; `{}` when `is_fitted` is false); one per step, `is_fitted=false` also when the step scored
-      nothing new. An unfitted event without an `error` keeps the earlier fit in use; one with an `error`
-      leaves none in use until the next fitted event.
+      flagged or a flagged name isn't a goal metric; `{}` when `is_fitted` is false); one per step,
+      `is_fitted=false` also when the step scored nothing new. An unfitted event without an `error` keeps the
+      earlier fit in use; one with an `error` leaves none in use until the next fitted event.
     - `select`: `parent_id`, `strategy`.
     - `label`: `candidate_id`, `label` (`CandidateLabel`).
     - `invalid`: `block`, `redraw`, `updates`, `reason` (no candidate).
