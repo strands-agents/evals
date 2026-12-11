@@ -1,8 +1,12 @@
+import errno
 import json
 import os
 import re
 import stat
-from datetime import datetime
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -11,7 +15,22 @@ from strands_evals.optimization.record import run_directory as run_directory_mod
 from strands_evals.optimization.record.run_directory import SCHEMA_VERSION, RunDirectory
 from strands_evals.types.evaluation import EvaluationOutput
 from strands_evals.types.optimization import AttemptRecord, TrialRecord, TrialStatus, Usage
-from strands_evals.types.trace import Session
+from strands_evals.types.trace import (
+    AgentInvocationSpan,
+    AssistantMessage,
+    InferenceSpan,
+    Session,
+    SpanInfo,
+    TextContent,
+    ToolCall,
+    ToolCallContent,
+    ToolConfig,
+    ToolExecutionSpan,
+    ToolResult,
+    ToolResultContent,
+    Trace,
+    UserMessage,
+)
 
 CONFIG = {"cases": ["a", "b"], "seed": 0}
 
@@ -196,10 +215,10 @@ def test_a_trial_round_trips_with_its_session_transcript(tmp_path):
 def test_trial_status_reads_the_index_without_the_transcript(tmp_path):
     run = RunDirectory.create(tmp_path, CONFIG)
     run.save_trial(_trial("c1", trajectory=["read", "answer"]))
+    reopened = RunDirectory.open(run.root)
     for path in (run.root / "transcripts").iterdir():
         path.unlink()
 
-    reopened = RunDirectory.open(run.root)
     assert reopened.trial_status("c1", 0, "a") is TrialStatus.COMPLETED
     assert reopened.trial_status("c1", 1, "a") is None
 
@@ -213,6 +232,147 @@ def test_an_identical_transcript_is_stored_once(tmp_path):
     assert len(list((run.root / "transcripts").iterdir())) == 1
     assert RunDirectory.open(run.root).load_trial("c1", 0, "b").trajectory == ["read", "answer"]
     assert run.load_trial("c1", 0, "c").trajectory is None
+
+
+def _conversation(turns, *, result="x" * 200):
+    """One agent invocation of `turns` tool calls, as captured: each model call's span repeats the conversation so
+    far, then its reply."""
+    start = datetime(2026, 11, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    def info(span_id, parent="agent"):
+        return SpanInfo(
+            trace_id="t", span_id=span_id, session_id="s", parent_span_id=parent, start_time=start, end_time=start
+        )
+
+    spans = [
+        AgentInvocationSpan(
+            span_info=info("agent", None),
+            user_prompt="help me",
+            agent_response="done",
+            available_tools=[ToolConfig(name="search")],
+        )
+    ]
+    history = [UserMessage(content=[TextContent(text="help me")])]
+    for turn in range(turns):
+        call = ToolCallContent(name="search", arguments={"query": f"q{turn}"}, tool_call_id=f"call{turn}")
+        reply = AssistantMessage(content=[call])
+        spans.append(InferenceSpan(span_info=info(f"chat{turn}"), messages=[*history, reply]))
+        spans.append(
+            ToolExecutionSpan(
+                span_info=info(f"tool{turn}"),
+                tool_call=ToolCall(name="search", arguments=call.arguments, tool_call_id=call.tool_call_id),
+                tool_result=ToolResult(content=result, tool_call_id=call.tool_call_id),
+            )
+        )
+        history += [reply, UserMessage(content=[ToolResultContent(content=result, tool_call_id=call.tool_call_id)])]
+    answer = AssistantMessage(content=[TextContent(text="done")])
+    spans.append(InferenceSpan(span_info=info("chat-last"), messages=[*history, answer]))
+    return Session(session_id="s", traces=[Trace(trace_id="t", session_id="s", spans=spans)])
+
+
+def _transcript_file(run):
+    (path,) = (run.root / "transcripts").iterdir()
+    return path
+
+
+def test_a_session_transcript_stores_each_message_once(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    session = _conversation(3)
+    run.save_trial(_trial("c1", trajectory=session))
+
+    saved = json.loads(_transcript_file(run).read_text())
+    assert len(saved["messages"]) == 8  # the prompt, 3 tool calls and their results, the answer
+    chats = [s for s in saved["session"]["traces"][0]["spans"] if s["span_type"] == "inference"]
+    assert [s["messages"] for s in chats] == [[[0, 2]], [[0, 4]], [[0, 6]], [[0, 8]]]
+
+    loaded = RunDirectory.open(run.root).load_trial("c1", 0, "a").trajectory
+    # What reading the plain dump gives: every span, field, and message, in order.
+    assert loaded == Session.model_validate(json.loads(session.model_dump_json()))
+    first, *_, last = [s for s in loaded.traces[0].spans if isinstance(s, InferenceSpan)]
+    assert all(a is b for a, b in zip(first.messages, last.messages[:2], strict=True))  # one object per message
+    # Saving the loaded session again (as a judge-only re-run does) writes the same file.
+    run.save_trial(_trial("c1", "b", trajectory=loaded))
+    assert run.transcript("c1", 0, "b") == run.transcript("c1", 0, "a")
+    assert len(list((run.root / "transcripts").iterdir())) == 1
+
+
+def test_a_session_transcript_grows_with_the_conversation_not_its_square(tmp_path):
+    sizes = {}
+    for turns in (40, 80):
+        run = RunDirectory.create(tmp_path / str(turns), CONFIG)
+        run.save_trial(_trial("c1", trajectory=_conversation(turns)))
+        sizes[turns] = _transcript_file(run).stat().st_size
+    assert sizes[80] / sizes[40] < 2.1  # every model call repeating the whole conversation would be about 4
+
+
+def test_a_message_repeated_within_a_span_round_trips_in_place(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    start = datetime(2026, 11, 10, 12, 0, 0, tzinfo=timezone.utc)
+    again = UserMessage(content=[TextContent(text="again")])
+    other = AssistantMessage(content=[ToolCallContent(name="search", arguments={}, tool_call_id="1")])
+    span = InferenceSpan(
+        span_info=SpanInfo(session_id="s", start_time=start, end_time=start), messages=[again, other, again]
+    )
+    session = Session(session_id="s", traces=[Trace(trace_id="t", session_id="s", spans=[span])])
+    run.save_trial(_trial("c1", trajectory=session))
+
+    saved = json.loads(_transcript_file(run).read_text())
+    assert len(saved["messages"]) == 2
+    assert saved["session"]["traces"][0]["spans"][0]["messages"] == [[0, 2], [0, 1]]
+    assert run.load_trial("c1", 0, "a").trajectory == Session.model_validate(json.loads(session.model_dump_json()))
+
+
+def test_a_record_reads_back_without_its_trajectory_and_the_transcript_on_its_own(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    record = _trial("c1", trajectory=_conversation(2))
+    run.save_trial(record)
+    run.save_trial(_trial("c1", "b"))
+    reopened = RunDirectory.open(run.root)
+
+    transcript = reopened.transcript("c1", 0, "a")
+    assert transcript == {"hash": _transcript_file(run).stem, "format": "packed_session"}
+    assert reopened.transcript("c1", 0, "b") is None
+    with pytest.raises(KeyError):
+        reopened.transcript("c1", 1, "a")
+    assert reopened.load_transcript(transcript) == reopened.load_trial("c1", 0, "a").trajectory
+
+    _transcript_file(run).unlink()
+    saved = next(e["record"] for e in reopened.events.read() if e["event"] == "trial")
+    stripped = reopened.record_from(saved, load_trajectory=False)  # reads no transcript
+    assert stripped == record.model_copy(update={"trajectory": None})
+
+
+def test_a_session_saved_whole_still_loads_and_an_unknown_format_raises(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    dump = _conversation(2).model_dump(mode="json")
+    (run.root / "transcripts").mkdir()
+    (run.root / "transcripts" / "0123456789abcdef.json").write_text(json.dumps(dump))
+
+    assert run.load_transcript({"hash": "0123456789abcdef", "format": "session"}) == Session.model_validate(dump)
+    with pytest.raises(ValueError, match="unknown format 'tree'"):
+        run.load_transcript({"hash": "0123456789abcdef", "format": "tree"})
+
+
+def test_a_transcript_reads_the_same_by_its_format_or_its_shape(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    run.save_trial(_trial("c1", "a", trajectory=_conversation(2)))
+    run.save_trial(_trial("c1", "b", trajectory=["read", "x"]))
+    dump = _conversation(1).model_dump(mode="json")
+    (run.root / "transcripts" / "0123456789abcdef.json").write_text(json.dumps(dump))
+
+    for transcript in (run.transcript("c1", 0, "a"), run.transcript("c1", 0, "b")):
+        by_shape = run_directory_module.read_transcript(run.root, transcript["hash"])
+        assert by_shape == run.load_transcript(transcript)
+    assert run_directory_module.read_transcript(run.root, "0123456789abcdef") == Session.model_validate(dump)
+
+
+@pytest.mark.parametrize("digest", ["../../x", "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0", ""])
+def test_a_transcript_hash_not_in_the_saved_form_raises(tmp_path, digest):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    with pytest.raises(ValueError, match="not a transcript hash"):
+        run.load_transcript({"hash": digest, "format": "list"})
+    with pytest.raises(ValueError, match="not a transcript hash"):
+        run_directory_module.read_transcript(run.root, digest)
 
 
 def test_a_later_trial_event_replaces_the_earlier_one_on_reload(tmp_path):
@@ -235,6 +395,20 @@ def test_a_later_trial_event_replaces_the_earlier_one_on_reload(tmp_path):
     assert loaded.attempts == 2
 
 
+def test_open_fails_when_a_transcript_any_trial_event_refers_to_is_missing(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    run.save_trial(_trial("c1", "a", trajectory=["first"]))
+    first = run.transcript("c1", 0, "a")
+    run.save_trial(_trial("c1", "a", trajectory=["second"]))  # replaces it in the index, not in the log
+    run.save_trial(_trial("c1", "b", trajectory=None))
+    RunDirectory.open(run.root)  # every file present
+
+    (run.root / "transcripts" / f"{first['hash']}.json").unlink()
+
+    with pytest.raises(FileNotFoundError, match=rf"1 transcript file.*{first['hash']}\.json"):
+        RunDirectory.open(run.root)
+
+
 def test_a_trial_event_cut_off_mid_write_counts_as_not_run(tmp_path):
     run = RunDirectory.create(tmp_path, CONFIG)
     run.save_trial(_trial("c1", "a"))
@@ -247,6 +421,116 @@ def test_a_trial_event_cut_off_mid_write_counts_as_not_run(tmp_path):
     assert reopened.load_trial("c1", 0, "b") is None
 
 
+def test_open_writes_nothing_even_to_a_log_cut_off_mid_write(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    run.save_trial(_trial("c1", "a"))
+    run.save_trial(_trial("c1", "b"))
+    path = run.root / "events.jsonl"
+    path.write_bytes(path.read_bytes()[:-40])  # the writer may still be finishing that line
+    cut = path.read_bytes()
+
+    RunDirectory.open(run.root)
+
+    assert path.read_bytes() == cut
+
+
+def test_one_writer_at_a_time_holds_the_lock(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    run.lock()
+    run.lock()  # already held: a no-op
+    other = RunDirectory.open(run.root)  # reading a run being written is fine
+
+    with pytest.raises(RuntimeError, match="is open for writing in another process"):
+        other.lock()
+
+    run.unlock()
+    run.unlock()  # not held: a no-op
+    other.lock()
+    with pytest.raises(RuntimeError, match="is open for writing"):
+        run.lock()
+    other.unlock()
+
+
+def test_lock_refuses_a_run_another_writer_changed_after_it_was_read(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    reader = RunDirectory.open(run.root)
+    run.save_candidate(_baseline())  # another writer appends after `reader` read the log
+
+    with pytest.raises(RuntimeError, match="events.jsonl changed after it was read"):
+        reader.lock()
+
+    run.lock()  # the refused lock() didn't keep the lock
+    run.save_candidate(_child(_baseline()))  # this object's own appends never make its log look changed
+    run.unlock()
+    run.lock()
+    run.unlock()
+
+
+def _wait_until(condition, seconds):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.1)
+
+
+def _locks(run):
+    try:
+        run.lock()
+    except RuntimeError:
+        return False
+    return True
+
+
+def test_the_lock_of_a_killed_process_is_released(tmp_path):
+    run = RunDirectory.create(tmp_path, CONFIG)
+    ready = tmp_path / "ready"
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from pathlib import Path\n"
+            "from strands_evals.optimization.record.run_directory import RunDirectory\n"
+            "run = RunDirectory.open(Path(sys.argv[1]))\n"
+            "run.lock()\n"
+            "Path(sys.argv[2]).touch()\n"
+            "sys.stdin.read()",
+            str(run.root),
+            str(ready),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        _wait_until(lambda: ready.exists() or child.poll() is not None, seconds=60)
+        assert child.poll() is None, f"the child exited with {child.returncode}"
+        with pytest.raises(RuntimeError, match="is open for writing in another process"):
+            run.lock()
+    finally:
+        child.kill()
+        child.wait()
+        child.stdin.close()
+
+    _wait_until(lambda: _locks(run), seconds=10)  # the OS may release a dead process's lock a moment later
+    run.unlock()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fallback is tested through fcntl.flock")
+def test_a_filesystem_that_cannot_lock_runs_unlocked_with_a_warning(tmp_path, monkeypatch, caplog):
+    def flock(fd, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(run_directory_module.fcntl, "flock", flock)
+    run = RunDirectory.create(tmp_path, CONFIG)
+    reader = RunDirectory.open(run.root)
+
+    run.lock()
+    run.save_candidate(_baseline())
+    run.unlock()
+
+    assert "the filesystem can't lock the run" in caplog.text
+    with pytest.raises(RuntimeError, match="events.jsonl changed after it was read"):
+        reader.lock()  # the stale check still holds
+
+
 def test_effects_diffs_and_the_result_are_written(tmp_path):
     run = RunDirectory.create(tmp_path, CONFIG)
 
@@ -256,7 +540,8 @@ def test_effects_diffs_and_the_result_are_written(tmp_path):
     run.save_result({"run_id": run.run_id, "split": ("train",)})
     run.save_result({"run_id": run.run_id, "split": ("train", "test")})  # a resumed finished run rewrites it
 
-    assert json.loads((run.root / "result.json").read_text()) == {"run_id": run.run_id, "split": ["train", "test"]}
+    # Compact: no indentation, no spaces after separators.
+    assert (run.root / "result.json").read_text() == f'{{"run_id":"{run.run_id}","split":["train","test"]}}\n'
 
     assert json.loads((run.root / "effects.json").read_text()) == {"effects": [], "reason": "no fit"}
     assert (run.root / "best.diff").read_text() == "--- prompt\n"

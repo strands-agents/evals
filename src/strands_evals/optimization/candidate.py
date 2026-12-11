@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..types.optimization import Value, Values
-from .declaration.space import Space
+from .declaration.space import TEXT_LIKE_KINDS, Space
 
 # A key a candidate doesn't have; None is a valid value, so absence needs its own marker.
 _ABSENT: Any = object()
@@ -131,13 +131,16 @@ class Candidate:
 
 
 def diff(space: Space, base: Candidate, other: Candidate, *, root: Path) -> str:
-    """A valid unified diff of every changed text value, for review.
+    """A valid unified diff of every changed file and text value, for review.
 
     File-backed values are hunks on their real files, headed `--- a/<path>` / `+++ b/<path>` with the
     path relative to `root` (a file outside it is headed by its absolute path, without `a/` / `b/`); a
-    `JsonField`'s hunk is on its whole file. Each changed non-file text value follows as a hunk headed
-    `--- <key>` / `+++ <key>`. Not promised to apply with `git apply`: the CLI applies a candidate from its
-    values. Numbers and choices never appear (see `changed_values`).
+    `JsonField`'s hunk is on its whole file. A `DynamicSkillLibrary`'s `SKILL.md` files follow, each that
+    differs on its path in the declared directory: a created skill's is headed `--- /dev/null`, a removed
+    skill's `+++ /dev/null` (its folder's other files go with it, unshown). Each changed non-file text
+    value follows as a hunk headed `--- <key>` / `+++ <key>`. Not promised to apply with `git apply`:
+    the CLI applies a candidate from its values. Numbers and choices are in `changed_values`; one in a
+    JSON file (a `JsonField`) also shows in that file's hunk.
 
     Args:
         space: Maps file-backed keys to their real paths.
@@ -146,18 +149,21 @@ def diff(space: Space, base: Candidate, other: Candidate, *, root: Path) -> str:
         root: The run's working directory (`run.json` `workdir`); paths are shown relative to it.
 
     Returns:
-        The diff, or "" when no text changed.
+        The diff, or "" when no file or text value changed.
     """
     before_files, after_files = space._render_files(base.values), space._render_files(other.values)
     root = root.resolve()
     hunks: list[str] = []
     for path in dict.fromkeys([*before_files, *after_files]):
-        before, after = before_files.get(path, ""), after_files.get(path, "")
+        before, after = before_files.get(path), after_files.get(path)
         if path.is_relative_to(root):
             relative = path.relative_to(root).as_posix()
-            hunks.extend(_unified(before, after, f"a/{relative}", f"b/{relative}"))
+            from_label, to_label = f"a/{relative}", f"b/{relative}"
         else:
-            hunks.extend(_unified(before, after, path.as_posix(), path.as_posix()))
+            from_label = to_label = path.as_posix()
+        from_label = "/dev/null" if before is None else from_label
+        to_label = "/dev/null" if after is None else to_label
+        hunks.extend(_unified(before or "", after or "", from_label, to_label))
     for info in space.params():
         if info.kind != "text" or info.source is not None:
             continue
@@ -171,7 +177,7 @@ def changed_values(space: Space, base: Candidate, other: Candidate) -> dict[str,
 
     Each changed key maps to `{"old": base value, "new": other value}`; a key active on one side only
     (a sub-key of a switched `choice()`) has only that side's entry, since None is a valid value.
-    Text never appears (see `diff`). Keys in declaration order.
+    Text and dynamic skill libraries never appear (see `diff`). Keys in declaration order.
 
     Args:
         space: Tells numbers and choices apart from text.
@@ -183,7 +189,7 @@ def changed_values(space: Space, base: Candidate, other: Candidate) -> dict[str,
     """
     changed: dict[str, dict[str, Value]] = {}
     for info in space.params():
-        if info.kind == "text":
+        if info.kind in TEXT_LIKE_KINDS:
             continue
         before, after = base.values.get(info.key, _ABSENT), other.values.get(info.key, _ABSENT)
         if _same(before, after):
@@ -197,15 +203,15 @@ def changed_values(space: Space, base: Candidate, other: Candidate) -> dict[str,
     return changed
 
 
-def changed_keys(base: Candidate, other: Candidate) -> list[str]:
-    """Every key whose value differs, including keys present in only one of them.
+def changed_keys(base: Mapping[str, Value], other: Mapping[str, Value]) -> list[str]:
+    """Every key whose value differs, including keys present in only one of them, sorted.
 
     Args:
-        base: The candidate compared against, e.g. the parent.
-        other: The candidate shown.
+        base: The values compared against, e.g. the parent's.
+        other: The values shown.
     """
-    keys = sorted(set(base.values) | set(other.values))
-    return [key for key in keys if not _same(base.values.get(key, _ABSENT), other.values.get(key, _ABSENT))]
+    keys = sorted(set(base) | set(other))
+    return [key for key in keys if not _same(base.get(key, _ABSENT), other.get(key, _ABSENT))]
 
 
 def _same(a: Any, b: Any) -> bool:

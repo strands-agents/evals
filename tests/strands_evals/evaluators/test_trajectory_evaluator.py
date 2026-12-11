@@ -1,8 +1,11 @@
-from unittest.mock import Mock, patch
+import json
+import logging
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 
 from strands_evals.evaluators import TrajectoryEvaluator
+from strands_evals.tools.evaluation_tools import any_order_match_scorer, exact_match_scorer, in_order_match_scorer
 from strands_evals.types import EvaluationData, EvaluationOutput
 
 
@@ -81,7 +84,7 @@ def test_trajectory_evaluator_evaluate_with_full_data(mock_agent_class, evaluati
 
     # Verify Agent creation
     mock_agent_class.assert_called_once_with(
-        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None
+        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None, plugins=[ANY]
     )
 
     # Verify agent call
@@ -200,7 +203,7 @@ async def test_trajectory_evaluator_evaluate_async_with_full_data(mock_agent_cla
 
     # Verify Agent creation
     mock_agent_class.assert_called_once_with(
-        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None
+        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None, plugins=[ANY]
     )
 
     assert len(result) == 1
@@ -220,7 +223,7 @@ async def test_trajectory_evaluator_evaluate_async_without_inputs(mock_agent_cla
 
     # Verify Agent creation
     mock_agent_class.assert_called_once_with(
-        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None
+        model=None, system_prompt=evaluator.system_prompt, tools=evaluator._tools, callback_handler=None, plugins=[ANY]
     )
 
     assert len(result) == 1
@@ -257,13 +260,35 @@ def test_trajectory_evaluator_update_trajectory_description():
     assert evaluator.trajectory_description == new_description
 
 
+@patch("strands_evals.evaluators.trajectory_evaluator.Agent")
+def test_trajectory_evaluator_evaluate_includes_trajectory_description(mock_agent_class, evaluation_data, mock_agent):
+    """Test that trajectory_description is passed to the judge prompt"""
+    mock_agent_class.return_value = mock_agent
+    evaluator = TrajectoryEvaluator(rubric="Test rubric", trajectory_description={"calculator": "Performs arithmetic"})
+
+    evaluator.evaluate(evaluation_data)
+
+    prompt = mock_agent.call_args[0][0]
+    assert "<TrajectoryDescription>{'calculator': 'Performs arithmetic'}</TrajectoryDescription>" in prompt
+
+
+@pytest.mark.asyncio
+@patch("strands_evals.evaluators.trajectory_evaluator.Agent")
+async def test_trajectory_evaluator_evaluate_async_includes_trajectory_description(mock_agent_class, evaluation_data):
+    """Test that trajectory_description is passed to the judge prompt in async evaluation"""
+    mock_result = Mock()
+    mock_result.structured_output = EvaluationOutput(score=0.9, test_pass=True, reason="Mock async evaluation")
+    mock_agent_class.return_value.invoke_async = AsyncMock(return_value=mock_result)
+    evaluator = TrajectoryEvaluator(rubric="Test rubric", trajectory_description={"calculator": "Performs arithmetic"})
+
+    await evaluator.evaluate_async(evaluation_data)
+
+    prompt = mock_agent_class.return_value.invoke_async.call_args[0][0]
+    assert "<TrajectoryDescription>{'calculator': 'Performs arithmetic'}</TrajectoryDescription>" in prompt
+
+
 def test_trajectory_evaluator_init_with_tools_merges_with_defaults():
     """Test that custom tools are appended after the default scoring tools"""
-    from strands_evals.tools.evaluation_tools import (
-        any_order_match_scorer,
-        exact_match_scorer,
-        in_order_match_scorer,
-    )
 
     def verify_step(step: str) -> str:
         return "valid"
@@ -275,12 +300,6 @@ def test_trajectory_evaluator_init_with_tools_merges_with_defaults():
 
 def test_trajectory_evaluator_init_without_tools_keeps_default_scorers():
     """Test that default scoring tools are unchanged when no custom tools are provided"""
-    from strands_evals.tools.evaluation_tools import (
-        any_order_match_scorer,
-        exact_match_scorer,
-        in_order_match_scorer,
-    )
-
     evaluator = TrajectoryEvaluator(rubric="Test rubric")
 
     assert evaluator._tools == [exact_match_scorer, in_order_match_scorer, any_order_match_scorer]
@@ -289,12 +308,6 @@ def test_trajectory_evaluator_init_without_tools_keeps_default_scorers():
 @patch("strands_evals.evaluators.trajectory_evaluator.Agent")
 def test_trajectory_evaluator_evaluate_passes_custom_tools_to_agent(mock_agent_class, evaluation_data, mock_agent):
     """Test that merged tools (defaults + custom) reach the evaluator agent"""
-    from strands_evals.tools.evaluation_tools import (
-        any_order_match_scorer,
-        exact_match_scorer,
-        in_order_match_scorer,
-    )
-
     mock_agent_class.return_value = mock_agent
 
     def verify_step(step: str) -> str:
@@ -309,5 +322,81 @@ def test_trajectory_evaluator_evaluate_passes_custom_tools_to_agent(mock_agent_c
         system_prompt=evaluator.system_prompt,
         tools=[exact_match_scorer, in_order_match_scorer, any_order_match_scorer, verify_step],
         callback_handler=None,
+        plugins=[ANY],
     )
     assert result[0].score == 0.9
+
+
+def test_trajectory_evaluator_tools_property_excludes_default_scorers():
+    """Test that the public tools attribute exposes only user-supplied tools, not the
+    built-in exact/in-order/any-order scorers that _tools always carries (issue #381)"""
+
+    def verify_step(step: str) -> str:
+        return "valid"
+
+    evaluator = TrajectoryEvaluator(rubric="Test rubric", tools=[verify_step])
+
+    assert evaluator.tools == [verify_step]
+
+
+def test_trajectory_evaluator_init_without_tools_defaults_to_none():
+    """Test TrajectoryEvaluator has no user tools by default"""
+    evaluator = TrajectoryEvaluator(rubric="Test rubric")
+
+    assert evaluator.tools is None
+    assert "tools" not in evaluator.to_dict()
+
+
+def test_trajectory_evaluator_to_dict_keeps_serializable_tools(caplog):
+    """Test that a serializable user tool round-trips through to_dict() while the
+    built-in scorers are never included (issue #381)"""
+
+    def verify_step(step: str) -> str:
+        return "valid"
+
+    evaluator = TrajectoryEvaluator(rubric="Test rubric", tools=["my_pkg.calculator", verify_step])
+    with caplog.at_level(logging.WARNING):
+        evaluator_dict = evaluator.to_dict()
+
+    assert evaluator_dict["tools"] == ["my_pkg.calculator"]
+    json.dumps(evaluator_dict)
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1  # the serializable tool and the default scorers must not warn
+    assert "verify_step" in warnings[0].getMessage()
+
+
+def test_trajectory_evaluator_tools_setter_stays_in_sync_with_tools():
+    """Test that reassigning tools updates both the public attribute and the merged
+    list the evaluator agent actually runs with"""
+
+    def verify_step(step: str) -> str:
+        return "valid"
+
+    evaluator = TrajectoryEvaluator(rubric="Test rubric")
+    evaluator.tools = [verify_step]
+
+    assert evaluator.tools == [verify_step]
+    assert evaluator._tools == [exact_match_scorer, in_order_match_scorer, any_order_match_scorer, verify_step]
+
+
+@patch("strands_evals.evaluators.trajectory_evaluator.Agent")
+def test_trajectory_evaluator_tools_appended_in_place_reach_the_agent(mock_agent_class, evaluation_data, mock_agent):
+    """Test that a tool appended to `tools` after construction, as when re-attaching after loading, reaches the
+    evaluator agent and not only to_dict()"""
+    mock_agent_class.return_value = mock_agent
+
+    def verify_step(step: str) -> str:
+        return "valid"
+
+    evaluator = TrajectoryEvaluator(rubric="Test rubric", tools=["my_pkg.calculator"])
+    evaluator.tools.append(verify_step)
+    evaluator.evaluate(evaluation_data)
+
+    tools = mock_agent_class.call_args.kwargs["tools"]
+    assert tools == [
+        exact_match_scorer,
+        in_order_match_scorer,
+        any_order_match_scorer,
+        "my_pkg.calculator",
+        verify_step,
+    ]
