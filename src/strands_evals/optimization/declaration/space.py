@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import shutil
 import stat
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +19,7 @@ from typing_extensions import TypeAlias
 
 from ...types.optimization import Value, Values
 from .files import (
+    DynamicSkillLibrary,
     FileText,
     JsonField,
     SkillLibrary,
@@ -26,19 +29,45 @@ from .files import (
     _outer_folders,
     _SkillFile,
 )
-from .markers import _UNSET, Choice, Component, Float, Int, OneOf, TextValue, _default_size_cap, _is_option, choice
+from .markers import (
+    _UNSET,
+    Choice,
+    Component,
+    Float,
+    Int,
+    JsonChoice,
+    OneOf,
+    TextValue,
+    _default_size_cap,
+    _is_option,
+    choice,
+)
 from .tools import ToolDescriptions
 
 Marker: TypeAlias = (
-    Int | Float | OneOf | TextValue | Component | Choice | FileText | JsonField | SkillLibrary | ToolDescriptions
+    Int
+    | Float
+    | OneOf
+    | TextValue
+    | Component
+    | Choice
+    | FileText
+    | JsonField
+    | SkillLibrary
+    | DynamicSkillLibrary
+    | ToolDescriptions
 )
 
-ParamKind = Literal["int", "float", "one_of", "choice", "text"]
+ParamKind = Literal["int", "float", "one_of", "choice", "text", "skills"]
+# Kinds whose value is text a proposer rewrites: the score model's "rewritten" factor, the diff, run.json's hashes.
+TEXT_LIKE_KINDS: frozenset[ParamKind] = frozenset({"text", "skills"})
+# A file-backed key's marker: one file's text, or a dynamic library's directory.
+_FileMarker: TypeAlias = FileText | JsonField | _SkillFile | DynamicSkillLibrary
 
 
 @dataclass(frozen=True)
 class FileSource:
-    """Where a file-backed text value lives."""
+    """Where a file-backed value lives."""
 
     path: Path
     pointer: str | None
@@ -50,17 +79,19 @@ class ParamInfo:
     """One flat key of the space.
 
     `active_when` is `(choice key, label)` when the key exists only under one alternative of a
-    `choice()`, else None. E.g. `cm=choice(window=component(SlidingWindowConversationManager,
-    window_size=Int(4, 40)), summary=component(...))` gives `cm` (always active) and
-    `cm.window.window_size` with `active_when=("cm", "window")`. When a proposal switches `cm` to
-    `summary`, `Space.complete` drops `cm.window.window_size` (if it were kept, it would change the
-    candidate id without changing the agent) and fills the keys `summary` brings in. Validation,
-    TPE, the score model's design, and `Nested` read it too. Conditions are one level deep, since
-    `component()` takes no nested markers. Text keys can't sit under a `choice()`, so theirs is
-    always None.
+    `choice()`, else None. E.g. `cm=choice(recent=component(keep_recent, preserve_recent=Int(2, 20)),
+    summary=component(...))` gives `cm` (always active) and `cm.recent.preserve_recent` with
+    `active_when=("cm", "recent")`. When a proposal switches `cm` to `summary`, `Space.complete`
+    drops `cm.recent.preserve_recent` (if it were kept, it would change the candidate id without
+    changing the agent) and fills the keys `summary` brings in. Validation, TPE, the score model's
+    design, and `Nested` read it too. Conditions are one level deep, since `component()` takes no nested markers. Text
+    keys can't sit under a `choice()`, so theirs is always None.
 
-    `min_value` / `max_value` are the inclusive bounds of an `Int` / `Float`. Fields after `default`
-    default to None (`log` to False), so each kind sets only its own.
+    `min_value` / `max_value` are the inclusive bounds of an `Int` / `Float`. `size_cap` depends on
+    the kind: for `"text"` it caps the whole value's length in characters; for `"skills"` it
+    caps each skill's `SKILL.md`, not the JSON value, and is None unless given explicitly. With none,
+    each skill's cap is `max(10000, 3 * len(its baseline text))` (10000 for a new skill). Fields after
+    `default` default to None (`log` to False), so each kind sets only its own.
     """
 
     key: str
@@ -93,15 +124,16 @@ class Space:
         Raises:
             TypeError: No markers, a name that is empty or contains `.` or `/`, an unknown marker
                 type, a marker with no default, a default that fails `validate` (e.g. a text
-                default over its size cap), or two file markers on the same text (a `FileText`'s
+                default over its size cap), two file markers on the same text (a `FileText`'s
                 or a skill's file declared again, or two `JsonField`s on one field or one inside
-                the other).
+                the other), or a file marker or a skill library inside a `DynamicSkillLibrary` (its
+                value decides which skill folders the directory holds).
         """
         if not markers:
             raise TypeError("nothing to optimize: declare at least one marker")
         self._markers: dict[str, Marker] = {}
         self._params: dict[str, ParamInfo] = {}
-        self._files: dict[str, FileText | JsonField | _SkillFile] = {}  # file-backed key -> its marker
+        self._files: dict[str, _FileMarker] = {}  # file-backed key -> its marker
         for name, marker in markers.items():
             if not isinstance(name, str) or not name or "." in name or "/" in name:
                 raise TypeError(f"declared name {name!r} must be a non-empty string without '.' or '/'")
@@ -110,8 +142,10 @@ class Space:
             if not isinstance(marker, Marker):
                 raise TypeError(f"{name}: {type(marker).__name__} is not a marker")
             self._markers[name] = marker
-            files: dict[str, FileText | JsonField | _SkillFile]
-            if isinstance(marker, SkillLibrary):
+            files: dict[str, _FileMarker]
+            if isinstance(marker, DynamicSkillLibrary):
+                files = {name: marker}
+            elif isinstance(marker, SkillLibrary):
                 files = {f"{name}/{relative}": member for relative, member in marker._members.items()}
             else:
                 files = {name: marker} if isinstance(marker, (FileText, JsonField)) else {}
@@ -123,13 +157,24 @@ class Space:
                 if problem is not None:
                     raise TypeError(f"invalid default: {problem}")
                 self._params[info.key] = info
+        for key, library in self._files.items():
+            if not isinstance(library, DynamicSkillLibrary):
+                continue
+            inside = [k for k, m in self._files.items() if k != key and m.path.is_relative_to(library.path)]
+            if inside:
+                raise TypeError(
+                    f"{key}: {inside[0]} is inside the DynamicSkillLibrary {library.path}, whose value decides "
+                    "which skill folders it holds; declare it outside the library, or use a SkillLibrary"
+                )
         # Folders a candidate's copy holds (a SkillLibrary's whole directory); fixed by the declaration,
         # so every copy has one layout.
         self._copy_folders = _outer_folders(
-            m.copied if isinstance(m, _SkillFile) else m.path.parent for m in self._files.values()
+            m.copied if isinstance(m, (_SkillFile, DynamicSkillLibrary)) else m.path.parent
+            for m in self._files.values()
         )
         self._copies_files = any(
-            isinstance(m, _SkillFile) or (isinstance(m, FileText) and m.as_path) for m in self._files.values()
+            isinstance(m, (_SkillFile, DynamicSkillLibrary)) or (isinstance(m, FileText) and m.as_path)
+            for m in self._files.values()
         )
 
     def params(self) -> list[ParamInfo]:
@@ -173,8 +218,10 @@ class Space:
 
         Keys are taken in declaration order, so a filled choice decides which of its sub-keys are
         active. Unknown keys are kept, so `validate` reports them instead of a typo vanishing. A
-        `Float` value of -0.0 becomes 0.0, and a non-string `JsonField` value is rewritten as its JSON
-        text is written to the file ("0.50" becomes "0.5"), so one agent gets one candidate id.
+        `Float` value of -0.0 becomes 0.0, and a `JsonField` value held as JSON text (an array, an
+        object, or null) is rewritten as its JSON text is written to the file ("[1,2]" and "[1, 2]"
+        become one text), and a `DynamicSkillLibrary`'s value as sorted, compact JSON, so one agent
+        gets one candidate id.
 
         Args:
             values: The candidate's values.
@@ -228,17 +275,19 @@ class Space:
     def resolve(self, name: str, values: Values, workspace: Path | None) -> Any:
         """What the factory receives for one declared name: a fresh component, a value, or a path.
 
-        - A choice: a new instance of the chosen component, e.g. `Summary(ratio=0.5)`, or the chosen
-          fixed value as is.
+        - A choice: a new instance of the chosen component, e.g. `Summary(ratio=0.5)`, or a deep
+          copy of the chosen fixed value.
         - `tool_descriptions`: new copies of the tools with the candidate's descriptions.
         - `FileText(as_path=True)`: the path of the file inside `workspace`, or the original path
           when `workspace` is None (the plain call).
         - `SkillLibrary`: the path of the directory inside `workspace`, or the original directory
-          when `workspace` is None.
+          when `workspace` is None. A `DynamicSkillLibrary`'s copy holds the value's skills.
+        - `JsonChoice`: the chosen option decoded from its canonical JSON text, e.g. `["read"]`.
         - Any other marker: the value itself, e.g. `0.2` or the prompt text.
 
         `values` must already pass `validate`; nothing is checked here. A component's fixed kwargs
-        pass through as is, so every build shares those objects.
+        and a fixed alternative are deep-copied on every call (see `component()`). Each call copies
+        on its own, so an object two declared names both hold becomes one copy per name.
 
         Args:
             name: A declared name (`"manager"`), not a flat key (`"manager.Summary.ratio"`).
@@ -252,12 +301,14 @@ class Space:
             label = cast(str, values[name])
             alternative = marker.alternatives[label]
             if not isinstance(alternative, Component):
-                return alternative
+                return copy.deepcopy(alternative)
             return alternative.build({arg: values[f"{name}.{label}.{arg}"] for arg in alternative.tunable})
         if isinstance(marker, ToolDescriptions):
             return marker.build({tool: cast(str, values[f"{name}.{tool}"]) for tool in marker.tools})
-        if isinstance(marker, SkillLibrary) or (isinstance(marker, FileText) and marker.as_path):
+        if isinstance(marker, (SkillLibrary, DynamicSkillLibrary)) or (isinstance(marker, FileText) and marker.as_path):
             return marker.path if workspace is None else workspace / _location_in_copy(self._copy_folders, marker.path)
+        if isinstance(marker, JsonChoice):
+            return json.loads(cast(str, values[name]))
         return values[name]
 
     def create_candidate_copy(self, values: Values, directory: Path) -> Path:
@@ -299,10 +350,14 @@ class Space:
             for folder in self._copy_folders:
                 _relink(building, folder, self._copy_folders)
             for info in self._params.values():
-                if info.source is None or not self.is_active(info.key, values):
+                if info.key not in self._files or not self.is_active(info.key, values):
                     continue
-                target = building / _location_in_copy(self._copy_folders, info.source.path)
-                self._files[info.key].write(str(values[info.key]), target)
+                target = building / _location_in_copy(self._copy_folders, cast(FileSource, info.source).path)
+                marker, value = self._files[info.key], values[info.key]
+                if isinstance(marker, JsonField):
+                    marker.write(value, target)  # a number or boolean is written as one, not as its str()
+                else:
+                    marker.write(str(value), target)
             (building / _COPY_MARKER).write_bytes(key.encode("ascii"))  # last: only a finished copy has it
         except BaseException:
             shutil.rmtree(building, ignore_errors=True)
@@ -352,15 +407,22 @@ class Space:
         """Each file-backed file's whole text under `values`, in memory, in declaration order.
 
         Every key on a file is rendered, changed or not, so two candidates' texts of one JSON file are
-        formatted alike and differ only where their values do.
+        formatted alike and differ only where their values do. A `DynamicSkillLibrary` gives each of its
+        value's `SKILL.md` files, so a skill one candidate has and the other lacks is a file on one side only.
         """
         texts: dict[Path, str] = {}
         for info in self._params.values():
-            if info.source is None or not self.is_active(info.key, values):
+            if info.key not in self._files or not self.is_active(info.key, values):
                 continue
-            marker = self._files[info.key]
-            text = texts.get(info.source.path, marker._original())
-            texts[info.source.path] = marker._render(str(values[info.key]), text)
+            marker, value = self._files[info.key], values[info.key]
+            path = cast(FileSource, info.source).path
+            if isinstance(marker, DynamicSkillLibrary):
+                texts.update({path / relative: text for relative, text in marker._files_of(str(value)).items()})
+                continue
+            text = texts.get(path, marker._original())
+            texts[path] = (
+                marker._render(value, text) if isinstance(marker, JsonField) else marker._render(str(value), text)
+            )
         return texts
 
     def _problem(self, info: ParamInfo, value: Any) -> str | None:
@@ -419,7 +481,23 @@ def _flatten(name: str, marker: Marker) -> list[ParamInfo]:
         return [_text(name, name, marker.default, marker.size_cap, marker.edit_instructions, source)]
     if isinstance(marker, JsonField):
         source = FileSource(marker.path, marker.pointer, False)
-        return [_text(name, name, marker.default, marker.size_cap, marker.edit_instructions, source)]
+        if isinstance(marker._typed, OneOf):
+            return [_one_of(name, name, marker._typed, None, source)]
+        if marker._typed is not None:
+            return [_number(name, name, marker._typed, None, source)]
+        return [_text(name, name, cast(str, marker.default), marker.size_cap, marker.edit_instructions, source)]
+    if isinstance(marker, DynamicSkillLibrary):
+        return [
+            ParamInfo(
+                name,
+                name,
+                "skills",
+                marker.default,
+                size_cap=marker.size_cap,
+                edit_instructions=marker.edit_instructions,
+                source=FileSource(marker.path, None, True),
+            )
+        ]
     if isinstance(marker, SkillLibrary):
         return [
             _text(
@@ -435,7 +513,9 @@ def _flatten(name: str, marker: Marker) -> list[ParamInfo]:
     raise TypeError(f"{name}: {type(marker).__name__} can't be declared yet")
 
 
-def _number(key: str, name: str, marker: Int | Float, active_when: tuple[str, str] | None) -> ParamInfo:
+def _number(
+    key: str, name: str, marker: Int | Float, active_when: tuple[str, str] | None, source: FileSource | None = None
+) -> ParamInfo:
     if marker.default is None:
         raise TypeError(f"{key}: {type(marker).__name__} has no default; {_NO_DEFAULT}")
     kind: ParamKind = "int" if isinstance(marker, Int) else "float"
@@ -448,12 +528,17 @@ def _number(key: str, name: str, marker: Int | Float, active_when: tuple[str, st
         max_value=marker.max_value,
         log=marker.log,
         active_when=active_when,
+        source=source,
     )
 
 
-def _one_of(key: str, name: str, marker: OneOf, active_when: tuple[str, str] | None) -> ParamInfo:
+def _one_of(
+    key: str, name: str, marker: OneOf, active_when: tuple[str, str] | None, source: FileSource | None = None
+) -> ParamInfo:
     default = marker.options[0] if marker.default is _UNSET else marker.default
-    return ParamInfo(key, name, "one_of", default, options=tuple(marker.options), active_when=active_when)
+    return ParamInfo(
+        key, name, "one_of", default, options=tuple(marker.options), active_when=active_when, source=source
+    )
 
 
 def _text(
@@ -470,14 +555,16 @@ def _text(
 
 def _check_no_overlap(
     key: str,
-    marker: FileText | JsonField | _SkillFile,
-    declared: Mapping[str, FileText | JsonField | _SkillFile],
+    marker: _FileMarker,
+    declared: Mapping[str, _FileMarker],
 ) -> None:
     """Raise `TypeError` if `marker` edits text another declared file marker edits too."""
     # Every marker's path is already resolved (FileText and JsonField resolve theirs, and a skill's file and
     # folder are never symlinks), but a case-insensitive file system keeps the casing it was given, so paths
     # that differ are compared as files too.
     for other_key, other in declared.items():
+        if isinstance(marker, DynamicSkillLibrary) or isinstance(other, DynamicSkillLibrary):
+            continue  # a dynamic library's directory is checked by `Space.__init__`, after every marker
         if other.path != marker.path and not os.path.samefile(other.path, marker.path):
             continue
         if isinstance(marker, JsonField) and isinstance(other, JsonField):
@@ -507,7 +594,7 @@ def _check_value(info: ParamInfo, value: Any) -> str | None:
         return None
     if not isinstance(value, str):
         return f"{key}: expected str, got {type(value).__name__}"
-    if info.size_cap is not None and len(value) > info.size_cap:
+    if info.size_cap is not None and info.kind == "text" and len(value) > info.size_cap:  # a library caps each skill
         return f"{key}: {len(value)} characters, over the size_cap of {info.size_cap}"
     try:
         value.encode("utf-8")
@@ -523,11 +610,21 @@ _COPY_MARKER = ".candidate-copy"
 
 
 def _read_marker(directory: Path) -> str | None:
-    """The values key a finished copy at `directory` holds, or None when there is no finished copy."""
-    try:
-        return (directory / _COPY_MARKER).read_bytes().decode("ascii")
-    except (FileNotFoundError, NotADirectoryError):
-        return None
+    """The values key a finished copy at `directory` holds, or None when there is no finished copy.
+
+    Windows can refuse to open the marker for a moment while another call's copy is being renamed into
+    place (`PermissionError`), so that is retried for up to about a second before it is raised.
+    """
+    for attempt in range(7):
+        try:
+            return (directory / _COPY_MARKER).read_bytes().decode("ascii")
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except PermissionError:
+            if attempt == 6:
+                raise
+            time.sleep(0.01 * 2**attempt)
+    return None
 
 
 def _relink(building: Path, folder: Path, folders: tuple[Path, ...]) -> None:

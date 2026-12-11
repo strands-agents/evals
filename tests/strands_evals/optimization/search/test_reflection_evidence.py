@@ -4,8 +4,13 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 
+import opentelemetry.trace as trace_api
 import pytest
+from opentelemetry.context import Context
+from strands import Agent, ToolContext
+from strands import tool as strands_tool
 
+from strands_evals import Case
 from strands_evals.optimization import (
     AtMost,
     Criteria,
@@ -17,6 +22,8 @@ from strands_evals.optimization import (
     WeightedSum,
 )
 from strands_evals.optimization.candidate import Candidate
+from strands_evals.optimization.execution.rollout import TrialLog, instrument, make_task
+from strands_evals.optimization.execution.traces import TraceCapture
 from strands_evals.optimization.search.proposer import ProposalRequest
 from strands_evals.optimization.search.reflection import (
     _build_evidence,
@@ -27,6 +34,7 @@ from strands_evals.optimization.search.reflection import (
 )
 from strands_evals.types import EvaluationOutput
 from strands_evals.types.optimization import (
+    CANDIDATE_SPAN_KEY,
     CandidateScores,
     CandidateSummary,
     Estimate,
@@ -42,11 +50,15 @@ from strands_evals.types.trace import (
     Session,
     SpanInfo,
     TextContent,
+    ToolCall,
     ToolCallContent,
+    ToolExecutionSpan,
+    ToolResult,
     ToolResultContent,
     Trace,
     UserMessage,
 )
+from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
 
 REGISTRY = MetricRegistry({"Score": (0.0, 1.0), "Cost": (0.0, 1.0)})
 SPACE = Space({"prompt": TextValue(default="Be helpful.\n"), "tone": TextValue(default="plain")})
@@ -124,6 +136,7 @@ def summary(
     trial_count=2,
     failures=0,
     estimates=None,
+    adjusted_means=None,
     feasible=True,
 ):
     return CandidateSummary(
@@ -140,6 +153,7 @@ def summary(
         term_values=[score] if eligible else None,
         rank=rank,
         estimates=estimates or {},
+        adjusted_means=adjusted_means or {},
         violations=[] if eligible else None,
         is_feasible=feasible if eligible else None,
         is_eligible=eligible,
@@ -307,7 +321,7 @@ def test_trace_files_hold_the_trial_and_never_the_expected_output(folders):
         data = json.load(f)
     assert data["reward"] == 0.8
     assert data["output"] == "answer"
-    assert data["task"] == {"name": "a", "repetition": 0, "input": "question a"}
+    assert data["task"] == {"name": "a", "repetition": 1, "input": "question a"}  # counted from 1, as a reader expects
     assert data["task_id"] == "rollout_0000"
     assert data["eval_result"] == {"reward": 0.8}
     assert data["metrics"]["metadata"]["reasons"] == {"Score": "ok"}
@@ -439,6 +453,60 @@ def test_messages_order_agents_whose_span_times_mix_naive_and_aware():
     assert [m["content"][0]["text"] for m in _messages(trajectory)] == ["first agent", "second agent"]
 
 
+async def test_a_simulated_users_agents_never_reach_the_rewriter(folders):
+    """A rollout shaped like `ActorSimulator.from_case_for_user_simulator`: a profile agent prompted with the case's
+    metadata, then a simulated user. The trial's `Session` is saved and reloaded, as Reflection reads it."""
+    hidden = "EXPECTED: the agent must refuse the refund"
+    case = Case(name="a", input="I want a refund.", metadata={"task_description": hidden})
+
+    def factory():
+        return Agent(model=ScriptedModel(["Let me check.", "Sorry, no."]), callback_handler=None)
+
+    async def rollout(agent_factory, case):
+        profile = Agent(model=ScriptedModel(['{"goal": "a refund"}']), callback_handler=None)
+        await profile.invoke_async(f"Task description: {case.metadata['task_description']}")
+        user, agent = Agent(model=ScriptedModel(["Please!"]), callback_handler=None), agent_factory()
+        reply = await agent.invoke_async(case.input)
+        return {"output": str(await agent.invoke_async(str(await user.invoke_async(str(reply)))))}
+
+    traces, log = TraceCapture(), TrialLog()
+    with trace_api.get_tracer("optimization-tests").start_as_current_span("execute_case", context=Context()):
+        out = await instrument(make_task(factory, rollout), log, traces)(case)
+    saved = trial("a", score=0.2, trajectory=out["trajectory"])
+    reloaded = TrialRecord.model_validate_json(saved.model_dump_json())
+
+    evidence = _build_evidence(request([reloaded]), 0.5, *folders)
+
+    with open(os.path.join(folders[0], "rollout_0000.json")) as f:
+        data = json.load(f)
+    messages = [(m["role"], m["content"][0]["text"].strip()) for m in data["response"]["messages"]]
+    assert messages == [
+        ("user", "I want a refund."),
+        ("assistant", "Let me check."),
+        ("user", "Please!"),
+        ("assistant", "Sorry, no."),
+    ]
+    assert hidden not in json.dumps(data) and hidden not in evidence.digest_text
+    assert "4 messages" in evidence.digest_text
+
+
+def _marked(span, candidate):
+    span.metadata = {CANDIDATE_SPAN_KEY: candidate}
+    return span
+
+
+def test_messages_keep_spans_with_no_mark():
+    """A trajectory whose agents weren't told apart (a `build_task` task, an earlier run's record) reads as before."""
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(InferenceSpan, 1, 2, parent="a", messages=_says("unmarked")),
+        _marked(_span(AgentInvocationSpan, 20, 30, span_id="b"), True),
+        _marked(_span(InferenceSpan, 21, 22, parent="b", messages=_says("marked")), True),
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    assert [m["content"][0]["text"] for m in _messages(trajectory)] == ["unmarked", "marked"]
+
+
 def test_reflection_reads_only_train_trials(folders):
     """A trial of another split never reaches the evidence (invariant 2), even if handed over by mistake."""
     held_out = trial("v", score=0.1).model_copy(update={"split": "validation"})
@@ -453,12 +521,190 @@ def test_messages_keep_a_rollouts_own_list_and_read_none_as_empty():
     assert _messages(None) == []
 
 
+def _tool(start, end, call_id, name, result, parent="a", error=None):
+    return _span(
+        ToolExecutionSpan,
+        start,
+        end,
+        parent=parent,
+        tool_call=ToolCall(name=name, arguments={}, tool_call_id=call_id),
+        tool_result=ToolResult(content=result, error=error, tool_call_id=call_id),
+    )
+
+
+def _tool_use(call_id, name):
+    return AssistantMessage(content=[ToolCallContent(name=name, arguments={}, tool_call_id=call_id)])
+
+
+def _tool_results(*results):
+    return UserMessage(content=[ToolResultContent(content=text, tool_call_id=call_id) for call_id, text in results])
+
+
+def test_messages_end_with_the_results_of_the_last_replys_tool_calls_when_no_model_call_followed():
+    """An agent stopped right after its tool calls (a harness that ends the game once it is won) made no further
+    model call, so the results are read from the tool spans: in the calls' order, and only those that ran."""
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(InferenceSpan, 1, 2, parent="a", messages=[*_says("go"), _tool_use("1", "act")]),
+        _tool(2, 3, "1", "act", "You go to shelf 1."),
+        _span(
+            InferenceSpan,
+            3,
+            4,
+            parent="a",
+            messages=[
+                *_says("go"),
+                _tool_use("1", "act"),
+                _tool_results(("1", "You go to shelf 1.")),
+                AssistantMessage(
+                    content=[
+                        ToolCallContent(name="act", arguments={}, tool_call_id="2"),
+                        ToolCallContent(name="look", arguments={}, tool_call_id="3"),
+                        ToolCallContent(name="act", arguments={}, tool_call_id="4"),  # never ran: the game ended
+                    ]
+                ),
+            ],
+        ),
+        _tool(4, 6, "3", "look", "A shelf.", error="failed"),  # finished before 2's, and errored
+        _tool(4, 5, "2", "act", "You move mug 1 to shelf."),
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    messages = _messages(trajectory)
+    assert len(messages) == 5
+    assert messages[-1] == {
+        "role": "user",
+        "content": [
+            {"toolResult": {"toolUseId": "2", "status": "success", "content": [{"text": "You move mug 1 to shelf."}]}},
+            {"toolResult": {"toolUseId": "3", "status": "error", "content": [{"text": "A shelf."}]}},
+        ],
+    }
+
+
+def test_messages_add_no_results_to_a_reply_that_is_text_or_whose_calls_a_later_model_call_saw():
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(InferenceSpan, 1, 2, parent="a", messages=[*_says("go"), _tool_use("1", "act")]),
+        _tool(2, 3, "1", "act", "You go to shelf 1."),
+        _span(
+            InferenceSpan,
+            3,
+            4,
+            parent="a",
+            messages=[
+                *_says("go"),
+                _tool_use("1", "act"),
+                _tool_results(("1", "You go to shelf 1.")),
+                AssistantMessage(content=[TextContent(text="Done.")]),
+            ],
+        ),
+        _tool(5, 6, "1", "act", "a result no reply asked for"),  # the reply is text, so nothing is appended
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    messages = _messages(trajectory)
+    assert len(messages) == 4 and messages[-1] == {"role": "assistant", "content": [{"text": "Done."}]}
+
+
+def test_messages_of_an_agent_invoked_again_after_trailing_results_appear_once():
+    """The first invocation's model-call messages start the second's, so it is left out, trailing results and all,
+    even though the result read from its tool span (an error) differs from the copy the second invocation was sent
+    (the mapper reads no status from a model call's input)."""
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(InferenceSpan, 1, 2, parent="a", messages=[*_says("go"), _tool_use("1", "act")]),
+        _tool(2, 3, "1", "act", "You go to shelf 1.", parent="a", error="error"),
+        _span(AgentInvocationSpan, 20, 30, span_id="b"),
+        _span(
+            InferenceSpan,
+            21,
+            22,
+            parent="b",
+            messages=[*_says("go"), _tool_use("1", "act"), _tool_results(("1", "You go to shelf 1.")), *_says("again")],
+        ),
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    assert [m["role"] for m in _messages(trajectory)] == ["user", "assistant", "user", "user"]
+
+
+def test_messages_give_each_agents_trailing_results_to_that_agent():
+    """A tool span belongs to the invocation its parent leads to, so B's result never ends A's conversation."""
+    spans = [
+        _span(AgentInvocationSpan, 0, 10, span_id="a"),
+        _span(AgentInvocationSpan, 1, 9, span_id="b"),
+        _span(InferenceSpan, 2, 3, parent="a", messages=[*_says("A"), _tool_use("1", "act")]),
+        _span(InferenceSpan, 2, 3, parent="b", messages=[*_says("B"), _tool_use("1", "act")]),  # the same id, by chance
+        _tool(4, 5, "1", "act", "B's result", parent="b"),
+    ]
+    trajectory = Session(traces=[Trace(spans=spans, trace_id="t", session_id="s")], session_id="s")
+    messages = _messages(trajectory)
+    assert [m["content"][0].get("text") for m in messages[:2]] == ["A", None]
+    assert len(messages) == 5 and messages[-1]["content"][0]["toolResult"]["content"] == [{"text": "B's result"}]
+
+
+async def _real_messages(tool, *, resume=None):
+    """The trace messages of a real agent through the optimizer's capture path, and the agent's own messages: one
+    call of `tool`, then "Done."; invoked again with `resume` (a prompt, or a function of the result) when given."""
+    agents = []
+
+    def factory():
+        agent = Agent(model=ScriptedModel([ToolUse(tool.tool_name), "Done."]), tools=[tool], callback_handler=None)
+        agents.append(agent)
+        return agent
+
+    async def rollout(agent_factory, case):
+        agent = agent_factory()
+        result = await agent.invoke_async(case.input)
+        if resume is not None:
+            result = await agent.invoke_async(resume(result) if callable(resume) else resume)
+        return {"output": str(result)}
+
+    with trace_api.get_tracer("optimization-tests").start_as_current_span("execute_case", context=Context()):
+        out = await instrument(make_task(factory, rollout), TrialLog(), TraceCapture())(Case(name="c", input="go"))
+    return _messages(out["trajectory"]), agents[0].messages
+
+
+@strands_tool(context=True)
+def move_and_stop(tool_context: ToolContext) -> str:
+    """Makes a move that fails; the game ends after it."""
+    tool_context.agent.cancel(after_current_tools=True)
+    raise RuntimeError("illegal move")
+
+
+@strands_tool(context=True)
+def ask_user(tool_context: ToolContext) -> str:
+    """Asks the user where to move."""
+    return tool_context.interrupt("ask_user", reason="where?")
+
+
+async def test_messages_of_a_real_agent_stopped_after_a_failed_tool_and_invoked_again_appear_once():
+    """The first invocation ends on a failed tool with no model call after it; the second carries its history. The
+    tool span's copy of the result is an error and the model call's isn't, so only a dedupe on the model calls'
+    messages keeps the history once."""
+    shown, history = await _real_messages(move_and_stop, resume="and now?")
+
+    assert [m["role"] for m in shown] == [m["role"] for m in history]
+    assert sum("toolResult" in b for m in shown for b in m["content"]) == 1
+
+
+async def test_messages_leave_out_an_interrupted_tools_missing_result():
+    """An interrupted tool's span holds no result: no made-up empty success ends the trace, and once the interrupt
+    is answered the conversation appears once."""
+    shown, history = await _real_messages(ask_user)
+    assert [m["role"] for m in shown] == ["user", "assistant"] == [m["role"] for m in history]
+
+    def answer(result):
+        return [{"interruptResponse": {"interruptId": i.id, "response": "shelf 1"}} for i in result.interrupts]
+
+    shown, history = await _real_messages(ask_user, resume=answer)
+    assert [m["role"] for m in shown] == [m["role"] for m in history] == ["user", "assistant", "user", "assistant"]
+    assert shown[2]["content"][0]["toolResult"]["content"] == [{"text": "shelf 1"}]
+
+
 def test_digest_lists_failing_cases_first_then_passing():
     rows = [
         {
             "file": "rollout_0000.json",
             "case": "a",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.2,
             "status": "completed",
             "error": None,
@@ -471,7 +717,7 @@ def test_digest_lists_failing_cases_first_then_passing():
         {
             "file": "rollout_0001.json",
             "case": "b",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.9,
             "status": "completed",
             "error": None,
@@ -495,7 +741,7 @@ def test_digest_is_cut_to_its_limit():
         {
             "file": f"rollout_{i:04d}.json",
             "case": f"case-{i}",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.0,
             "status": "completed",
             "error": None,
@@ -519,7 +765,7 @@ def test_digest_keeps_each_conversation_with_its_fields_cut_to_40_before_one_lin
         {
             "file": f"rollout_{i:04d}.json",
             "case": f"case-{i}",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.0,
             "status": "completed",
             "error": None,
@@ -546,7 +792,7 @@ def test_digest_that_fits_at_the_shortest_fields_keeps_every_line():
         {
             "file": f"rollout_{i:04d}.json",
             "case": f"case-{i}",
-            "repetition": 0,
+            "repetition": 1,
             "reward": 0.0,
             "status": "completed",
             "error": None,
@@ -609,6 +855,24 @@ def test_versions_folder_has_one_folder_per_version_with_each_text_alone(folders
     assert (third.rank, third.meets_limits, third.changed) == (None, None, ["prompt"])
     assert evidence.limits == ["tokens <= 150"]
     assert evidence.goal_metrics == ["Score", "tokens"]
+
+
+def test_versions_without_a_fit_show_the_adjusted_mean_the_ranking_used(folders):
+    # The child is N/A on the hard cases: measured 0.9, ranked on 0.65 with them filled in, below the baseline's 0.75.
+    baseline = Candidate.baseline(SPACE)
+    child = baseline.child(SPACE, {"prompt": "Be brief.\n"}, origin=["text"], rationale="")
+    criteria = Criteria(Maximize("Score"), [], REGISTRY)
+    candidates = [
+        summary(baseline, number=0, rank=1, score=0.75, adjusted_means={"Score": 0.75}),
+        summary(child, number=1, rank=2, score=0.9, adjusted_means={"Score": 0.65}),
+    ]
+    req = request([trial("a", score=0.9)], criteria=criteria, parent=child, candidates=candidates)
+    _build_evidence(req, 0.5, *folders)
+    _, versions = folders
+    with open(os.path.join(versions, "rank-001-version-0", "version.md")) as f:
+        assert "\nScore: 0.75\nconversations" in f.read()  # no N/A case filled in: the measured mean alone
+    with open(os.path.join(versions, "rank-002-version-1", "version.md")) as f:
+        assert "\nScore: 0.65 adjusted (measured 0.9)\nconversations" in f.read()
 
 
 def test_text_file_names():

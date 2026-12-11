@@ -30,7 +30,7 @@ from ..types.trace import (
     UserMessage,
 )
 from .session_mapper import SessionMapper
-from .utils import bridge_parent_gaps, join_tool_result_content
+from .utils import bridge_parent_gaps, iter_assistant_content_blocks, join_tool_result_content
 
 logger = logging.getLogger(__name__)
 
@@ -594,10 +594,20 @@ class GenericGenAISessionMapper(SessionMapper):
                     if part.get("type") == "text" and part.get("content"):
                         assistant_content.append(TextContent(text=part["content"]))
                     elif part.get("type") == "tool_call":
+                        arguments = part.get("arguments")
+                        if isinstance(arguments, str):  # some instrumentors write the arguments as a JSON string
+                            try:
+                                arguments = json.loads(arguments)
+                            except json.JSONDecodeError:
+                                pass  # not JSON: kept as the text below
+                        if arguments is None:
+                            arguments = {}
+                        elif not isinstance(arguments, dict):
+                            arguments = {"input": arguments}
                         assistant_content.append(
                             ToolCallContent(
                                 name=part.get("name", ""),
-                                arguments=part.get("arguments", {}),
+                                arguments=arguments,
                                 tool_call_id=part.get("id"),
                             )
                         )
@@ -610,10 +620,10 @@ class GenericGenAISessionMapper(SessionMapper):
         return messages
 
     @staticmethod
-    def _process_assistant_content(content_list: list[dict]) -> list[TextContent | ToolCallContent]:
+    def _process_assistant_content(content_list: object) -> list[TextContent | ToolCallContent]:
         """Process assistant message content blocks."""
         result: list[TextContent | ToolCallContent] = []
-        for item in content_list:
+        for item in iter_assistant_content_blocks(content_list):
             if "text" in item:
                 result.append(TextContent(text=item["text"]))
             elif "toolUse" in item:
