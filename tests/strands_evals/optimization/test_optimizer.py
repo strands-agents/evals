@@ -1413,10 +1413,15 @@ async def test_a_flagged_metric_is_told_by_its_measured_mean_and_the_others_by_t
         constraints=[AtLeast("Grounded", 0.5)],
         score_model=_FlagsGrounded(),
     )
-    await _search(optimizer)
+    _, events = await _search(optimizer)
     (request,) = proposer.requests
     (baseline,) = request.candidates
     assert baseline.estimates == {"Temperature": Estimate(mean=0.25, sd=0.01)}
+    # Each fit event records what the ranking took from the fit: Temperature only, for every fitted candidate.
+    fits = [f for f in events if f["event"] == "fit" and f["is_fitted"]]
+    assert fits and all(f["flagged"] == ["Grounded"] for f in fits)
+    assert all(set(f["estimates"]) == set(f["candidates"]) for f in fits)
+    assert all(set(e) == {"Temperature"} for f in fits for e in f["estimates"].values())
     assert baseline.term_values == [0.25, 1.0]  # Temperature from the fit (raw, though minimized), Grounded measured
     assert baseline.ranking_objective == pytest.approx(0.875) and baseline.is_feasible
     (observation,) = proposer.observed
@@ -1449,7 +1454,7 @@ async def test_a_flagged_fits_event_holds_no_estimates(tmp_path):
         proposals_per_iteration=1,
     )
     _, events = await _search(optimizer)
-    # The ranking uses measured means while a metric is flagged, so the fit is never asked (the fake can't answer).
+    # The fit's only goal metric is flagged, so the ranking uses measured means and never asks the fit.
     fits = [(f["is_fitted"], f["flagged"], f["estimates"]) for f in events if f["event"] == "fit"]
     assert fits == [(True, ["Temperature"], {})] * 2
 
