@@ -80,6 +80,18 @@ class SkillCuration(Proposer):
     `prompt_templates/skill_curation/`. Model errors are retried and raised as in `Reflection`; a call's spend is on
     its patch, else logged as `proposer_usage`. One call at a time (`concurrent = False`).
 
+    A curation whose agent ran and changed nothing writes on its `proposer_usage` event, as `Reflection` does, the
+    `state` a patch would have held for that library, the agent's reply to the task message as `rationale` (None when
+    empty), and a `reason`:
+
+    - `dropped`: an edit was dropped (`state[key]["dropped"]` says why) and none was kept;
+    - `skipped`: a manifest and no edit that changes the library, the deliberate skip;
+    - `unchanged`: edits that change nothing, and no manifest;
+    - `nothing_written`: neither decisions nor a manifest.
+
+    A curation that runs no agent (nothing to learn from, or a skip already made on this step and parent) logs
+    nothing.
+
     Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows).
     """
 
@@ -195,7 +207,9 @@ class SkillCuration(Proposer):
 
     async def _propose_one(self, request: ProposalRequest) -> Patch | None:
         """One patch: each of the block's libraries curated by an agent of its own, one after another. None when no
-        library changes. A curation that raises logs the spend of those before it as `proposer_usage`."""
+        library changes. The patch carries the spend of the curations that changed a library; one that changed
+        nothing logged its own (`_curate`). A curation that raises logs the spend the patch would have carried as
+        `proposer_usage`."""
         updates: dict[str, Value] = {}
         states: dict[str, Any] = {}
         rationales: list[str] = []
@@ -212,8 +226,6 @@ class SkillCuration(Proposer):
                 updates[key], states[key] = value, state
                 rationales.append(rationale if len(request.keys) == 1 else f"{key}: {rationale}")
         if not updates:
-            if usage.model_calls:
-                request.log("proposer_usage", usage=usage)  # the agents ran, and no patch carries their spend
             return None
         return Patch(updates=updates, rationale="\n\n".join(rationales), state=states, usage=usage)
 
@@ -221,8 +233,9 @@ class SkillCuration(Proposer):
         """One curation of library `key` over fresh folders (`traces`, `skills`, `work` in one temp folder of their
         own): the evidence, the conversation, then the decisions read back and checked. Returns the new value (None
         when there is nothing to learn from, the agent decided to change nothing, or every edit was dropped), the
-        agent's spend, what the patch's state records, and the rationale. An agent that raises logs its own spend as
-        `proposer_usage` before the error propagates."""
+        agent's spend, what the patch's state records, and the rationale. A curation whose agent ran and changed
+        nothing logs its own spend as `proposer_usage`, with why (see the class), and returns no spend. An agent that
+        raises logs its own spend as `proposer_usage` before the error propagates."""
         if (request.iteration, request.parent.id, key) in self._skipped:
             return None, Usage.zero(), {}, ""
         parent = dict(request.parent.values)
@@ -263,7 +276,7 @@ class SkillCuration(Proposer):
             sent_back: list[dict[str, str]] = []
             try:
                 result = await _proposer_send(agent, message, cut_offs, pin=False, owner="SkillCuration")
-                rationale = (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
+                rationale = str(result).strip()[:_RATIONALE_CHARS]
                 while True:
                     decisions, manifest, unread, stray = _read_decisions(work)
                     final = len(sent_back) == self.send_backs
@@ -302,7 +315,17 @@ class SkillCuration(Proposer):
             "refused": refused[:10],
             "manifest": manifest,
         }
-        return value, usage, state, rationale
+        if value is not None:
+            return value, usage, state, rationale or _FALLBACK_RATIONALE
+        if dropped:
+            reason = "dropped"
+        elif manifest is not None:
+            reason = "skipped"
+        else:
+            reason = "unchanged" if any(decisions.values()) else "nothing_written"
+        # The agent ran, and no patch carries this library's spend.
+        request.log("proposer_usage", usage=usage, reason=reason, rationale=rationale or None, state={key: state})
+        return None, Usage.zero(), {}, ""
 
     def _model_id(self) -> str | None:
         return _proposer_model_id(self.model)
@@ -401,8 +424,9 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
     of each such file that may be a skill's.
 
     Decisions: `create/<name>/SKILL.md` and `update/<name>/SKILL.md` give name -> text, and `retire.txt` one name per
-    line (as text ""). The manifest is its parsed JSON when it parses, else its text, cut at `_MANIFEST_CHARS`; None
-    when there is none. What isn't read, `file <path relative to work>` -> how to fix it, so it can be sent back:
+    line (as text ""). The manifest is its parsed JSON when it parses and the event log can write it (no lone
+    surrogate, no nesting too deep to encode), else its text, cut at `_MANIFEST_CHARS`; None when there is none.
+    What isn't read, `file <path relative to work>` -> how to fix it, so it can be sent back:
     a file in `create/` or `update/` where a skill's folder belongs, a skill's folder with no `SKILL.md` (or with a
     `skill.md`, or a `SKILL.md` that can't be read: a folder, a dangling symlink), a folder other than `create/`,
     `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a skill written at the top), and a `retire.*`
@@ -457,7 +481,8 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
             text = f.read()
         try:
             manifest = json.loads(text) if len(text) <= _MANIFEST_CHARS else text[:_MANIFEST_CHARS]
-        except ValueError:
+            json.dumps(manifest, ensure_ascii=False).encode()  # as the event log writes it
+        except (ValueError, RecursionError):  # not JSON, or JSON the event log can't write
             manifest = text[:_MANIFEST_CHARS]
     stray: list[str] = []
     for path in misplaced:

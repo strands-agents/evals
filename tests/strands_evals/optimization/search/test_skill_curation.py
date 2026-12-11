@@ -21,7 +21,7 @@ from strands_evals.optimization.search.proposer import ProposalRequest
 from strands_evals.optimization.search.reflection import _proposer_model
 from tests.strands_evals.optimization.scripted_model import CutOff, ScriptedModel, ToolUse
 from tests.strands_evals.optimization.search.test_reflection_evidence import REGISTRY, scores_of, summary, trial
-from tests.strands_evals.optimization.search.test_reflection_propose import Recording
+from tests.strands_evals.optimization.search.test_reflection_propose import Recording, empty_call
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="SkillCuration needs Linux or macOS")
 
@@ -143,6 +143,87 @@ async def test_no_decision_and_no_manifest_warns_and_proposes_nothing(space):
     with pytest.warns(UserWarning, match="neither decisions nor a manifest"):
         patches, events = await curate(space, ["I looked at the traces."])
     assert patches == [] and [e for e, _ in events] == ["proposer_usage"]
+
+
+SAME = write("update/triage/SKILL.md", skill_text("triage"))  # an edit that changes nothing
+
+
+@pytest.mark.parametrize(
+    ("turns", "reason", "rationale"),
+    [
+        ([manifest(), "The library already covers it."], "skipped", "The library already covers it."),
+        ([SAME, manifest(), "Same."], "skipped", "Same."),
+        ([manifest(), ""], "skipped", None),
+        ([SAME, "Same."], "unchanged", "Same."),
+        (["I looked at the traces."], "nothing_written", "I looked at the traces."),
+        ([write("create/Bad_Name/SKILL.md", skill_text("Bad_Name")), manifest(), "Done."], "dropped", "Done."),
+        ([write("optimize/triage/SKILL.md", "notes\n"), "Done."], "dropped", "Done."),
+    ],
+    ids=["skip", "no-op edit with a manifest", "no reply", "no-op edit", "nothing written", "bad edit", "misplaced"],
+)
+async def test_a_curation_that_changes_nothing_records_why(space, turns, reason, rationale):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # no decision and no manifest warns
+        patches, events = await curate(space, turns, send_backs=0)
+    fields = empty_call(events)
+    assert patches == [] and (fields["reason"], fields["rationale"]) == (reason, rationale)
+
+
+async def test_a_curation_that_changes_nothing_records_the_state_a_patch_would_hold(space):
+    renamed = write("update/triage/SKILL.md", skill_text("other"))  # its name must stay its folder's
+    _, events = await curate(space, [renamed, manifest(why="a clearer name"), "Done.", "Kept."], send_backs=1)
+    fields = empty_call(events)
+    assert set(fields) == {"usage", "reason", "rationale", "state"} and fields["usage"].model_calls == 4
+    why = "invalid values: skills: triage: the frontmatter name is 'other'; it must be the skill's folder name"
+    assert fields["state"] == {
+        "skills": {
+            "trials": 2,
+            "applied": {"retire": [], "update": [], "create": []},
+            "dropped": {"update triage": why},
+            "sent_back": [{"update triage": why}],
+            "refused": [],
+            "manifest": {"clusters": [], "edits": [], "why": "a clearer name"},
+        }
+    }
+
+
+async def test_a_library_that_changes_nothing_logs_its_own_spend_beside_the_patch(tmp_path):
+    for folder in ("skills", "more"):
+        (tmp_path / folder / "triage").mkdir(parents=True)
+        (tmp_path / folder / "triage" / "SKILL.md").write_text(skill_text("triage"))
+    space = Space({"skills": DynamicSkillLibrary(tmp_path / "skills"), "more": DynamicSkillLibrary(tmp_path / "more")})
+    model = Recording([write("create/refunds/SKILL.md", FIXED), manifest(), "A.", manifest(), "Nothing for this one."])
+    curation = SkillCuration(model)
+    curation._warned = True
+    events = []
+    both = request(space, events=events)
+    object.__setattr__(both, "keys", ["skills", "more"])
+    (patch,) = await curation.propose(both)
+    assert list(patch.updates) == ["skills"] and patch.rationale == "skills: A."
+    fields = empty_call(events)
+    assert (fields["reason"], fields["rationale"], list(fields["state"])) == (
+        "skipped",
+        "Nothing for this one.",
+        ["more"],
+    )
+    # Each model call is reported once: on the patch, or in the event of the library that changed nothing.
+    assert (patch.usage.model_calls, fields["usage"].model_calls) == (3, 2) and model.calls == 5
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ('{"why": "covered"}\n', {"why": "covered"}),
+        ("covered, nothing to add\n", "covered, nothing to add\n"),  # not JSON
+        ('{"why": "\\ud800"}\n', '{"why": "\\ud800"}\n'),  # parses to a lone surrogate, which UTF-8 can't encode
+    ],
+    ids=["json", "not json", "lone surrogate"],
+)
+async def test_a_manifest_the_event_log_cant_write_is_kept_as_text(space, text, kept):
+    _, events = await curate(space, [write("manifest.json", text), "Nothing to change."])
+    state = empty_call(events)["state"]
+    assert state["skills"]["manifest"] == kept
+    json.dumps(state, ensure_ascii=False).encode()  # as the event log writes it
 
 
 async def test_a_bad_edit_is_dropped_and_the_others_kept(space):
