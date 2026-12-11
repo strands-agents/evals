@@ -297,7 +297,14 @@ def _with_hashed_texts_matched(saved: Mapping[str, Any], given: Mapping[str, Any
     given_blocks = (given.get("search") or {}).get("blocks") or []
     for block, given_block in zip((matched.get("search") or {}).get("blocks") or [], given_blocks, strict=False):
         config, given_config = block.get("config"), given_block.get("config")
-        if not (isinstance(config, dict) and isinstance(given_config, dict) and "system_prompt_sha256" in config):
+        # Only a config that dropped the old key is translated: a proposer whose config() still returns
+        # `system_prompt_sha256` (a custom one) is compared as it is.
+        if not (
+            isinstance(config, dict)
+            and isinstance(given_config, dict)
+            and "system_prompt_sha256" in config
+            and "system_prompt_sha256" not in given_config
+        ):
             continue
         hashed, text = config.pop("system_prompt_sha256"), given_config.get("system_prompt")
         if hashed == (digest(text) if isinstance(text, str) else text):

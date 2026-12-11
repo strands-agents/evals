@@ -475,6 +475,17 @@ def test_a_run_that_stored_its_texts_as_hashes_still_fails_on_a_changed_text(tmp
         load_state(run, config=_current("Cite the policy.", "Rewrite the rules!"))
 
 
+def test_a_proposer_whose_config_still_has_system_prompt_sha256_resumes_unchanged(tmp_path):
+    config = copy.deepcopy(CONFIG)
+    config["search"]["blocks"][0]["config"] = {"system_prompt_sha256": "deadbeef" * 8}
+    run = RunDirectory.open(RunDirectory.create(tmp_path, config).root)
+    load_state(run, config=copy.deepcopy(config))  # its own key, compared as it is
+    changed = copy.deepcopy(config)
+    changed["search"]["blocks"][0]["config"]["system_prompt_sha256"] = "cafef00d" * 8
+    with pytest.raises(ValueError, match=r"^search\.blocks\[0\]\.config\.system_prompt_sha256 changed"):
+        load_state(run, config=changed)
+
+
 def test_budget_and_max_workers_may_change(run):
     config = {**CONFIG, "budget": {"max_rollouts": 900}, "max_workers": 16}
 
