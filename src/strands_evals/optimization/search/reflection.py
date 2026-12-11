@@ -260,41 +260,8 @@ class Reflection(Proposer):
             raise TypeError(f"Reflection(over_limit_retries=...) must be an integer, not {over_limit_retries!r}")
         if over_limit_retries < 0:
             raise ValueError(f"Reflection(over_limit_retries=...) must be 0 or more, not {over_limit_retries!r}")
-        if max_tokens is not None:
-            if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
-                raise TypeError(f"Reflection(max_tokens=...) must be an integer or None, not {max_tokens!r}")
-            if max_tokens < 1:
-                raise ValueError(f"Reflection(max_tokens=...) must be 1 or more, not {max_tokens!r}")
-            if isinstance(model, Model):
-                raise ValueError(
-                    "Reflection(max_tokens=...) applies to the model built from a model id; a Model keeps its own "
-                    "max_tokens: set it on the Model"
-                )
-        for setting, number, least in (("model_attempts", model_attempts, 1), ("max_retry_delay", max_retry_delay, 0)):
-            if not isinstance(number, int) or isinstance(number, bool):
-                raise TypeError(f"Reflection({setting}=...) must be an integer, not {number!r}")
-            if number < least:
-                raise ValueError(f"Reflection({setting}=...) must be {least} or more, not {number!r}")
-        # Error messages name a variable, never print a value: values may be secrets.
-        if shell_env is not None and not isinstance(shell_env, Mapping):
-            raise TypeError(f"Reflection(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
-        env = dict(shell_env or {})
-        for name, value in env.items():
-            if not isinstance(name, str):
-                raise TypeError(f"Reflection(shell_env=...) takes string names, not a {type(name).__name__}")
-            shown = name.partition("=")[0].partition("\0")[0]  # of a `NAME=value` key, the name only
-            if not isinstance(value, str):
-                raise TypeError(
-                    f"Reflection(shell_env=...) takes string values; {shown!r} maps to a {type(value).__name__}"
-                )
-            if "=" in name or "\0" in name or "\0" in value:
-                raise ValueError(
-                    f"Reflection(shell_env=...): {shown!r} can't be passed (a name holds no `=` or NUL, a value no NUL)"
-                )
-        if "PATH" in env and shutil.which("bash", path=env["PATH"]) is None:
-            raise ValueError(
-                "Reflection(shell_env=...) has a PATH with no bash on it: the shell runs each command in bash"
-            )
+        _checked_model_limits("Reflection", model, max_tokens, model_attempts, max_retry_delay)
+        env = _checked_shell_env("Reflection", shell_env)
         self.model = model
         self.system_prompt = system_prompt
         self.success_threshold = success_threshold
@@ -305,7 +272,7 @@ class Reflection(Proposer):
         self.refused: list[dict[str, Any]] = []
         self._shell_env = env
         self._warned = False
-        self._warned_max_tokens = False
+        self._warned_max_tokens = [False]
 
     async def propose(self, request: ProposalRequest) -> list[Patch]:
         """Up to `request.n` patches, one agent each, one after another (the optimizer calls a concurrent proposer
@@ -401,36 +368,17 @@ class Reflection(Proposer):
             refused: list[dict[str, Any]] = []
             rejected: list[dict[str, str]] = []
             submitted: dict[str, str] = {}
-            agent = Agent(
-                model=self._model(),
-                system_prompt=prompt + SUBMIT_INSTRUCTIONS,
-                tools=[
+            agent = _proposer_agent(
+                self._model(),
+                prompt + SUBMIT_INSTRUCTIONS,
+                [
                     _confined_shell(work, [traces, versions, work], refused, root, running, shell_env=self._shell_env),
                     _submit_tool(work, submitted, keys, parent, rejected, caps),
                 ],
-                # At 85% of the model's context window the messages between the first few and the last ones (the
-                # last 4 at least) are elided; the first message, the task, is never removed, nor is a pinned
-                # send-back (except by the SDK's last-resort truncation, when even the last messages don't fit).
-                # Tool outputs stay whole unless the provider rejects a request as too large, nothing calls a model
-                # (so `usage` is the whole spend), and with no archive there is no retrieval tool: the agent rereads a
-                # file through its shell.
-                context_manager={
-                    "strategies": [
-                        Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
-                        _ShortenToolResultsOnOverflow(),
-                    ],
-                    "archive": False,
-                },
-                retry_strategy=_TransientRetry(
-                    lambda error: request.log(
-                        "proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]
-                    ),
-                    max_attempts=self.model_attempts,
-                    max_delay=self.max_retry_delay,
-                ),
-                callback_handler=None,
+                request,
+                model_attempts=self.model_attempts,
+                max_retry_delay=self.max_retry_delay,
             )
-            agent.add_hook(_cap_tool_output, AfterToolCallEvent)
             started = time.monotonic()
             try:
                 params, rationale, revised = await self._converse(agent, message, submitted, caps, rejected)
@@ -496,31 +444,9 @@ class Reflection(Proposer):
         Raises:
             MaxTokensReachedException: A reply was cut at the output limit after `_CUT_OFF_RETRIES` send-backs.
         """
-        cut_offs = 0
-
-        async def send(text: str, *, pin: bool = True) -> AgentResult:
-            nonlocal cut_offs
-            while True:
-                # A send-back is pinned, so elision keeps it while the agent is still answering it (the SDK strips
-                # the metadata before the model call); the task message, the first, is never removed anyway.
-                pinned: Message = {
-                    "role": "user",
-                    "content": [{"text": text}],
-                    "metadata": {"custom": {"pinned": True}},
-                }
-                try:
-                    return await agent.invoke_async([pinned] if pin else text)
-                except MaxTokensReachedException as error:
-                    if cut_offs == _CUT_OFF_RETRIES:
-                        raise MaxTokensReachedException(
-                            f"the agent's reply was cut at the model's output limit {cut_offs + 1} times in one "
-                            "conversation; raise it with Reflection(max_tokens=...), or with a Model's own max_tokens"
-                        ) from error
-                    cut_offs += 1
-                    text, pin = CUT_OFF, True
-
+        cut_offs = [0]
         before = len(rejected)
-        result = await send(message, pin=False)
+        result = await _proposer_send(agent, message, cut_offs, pin=False, owner="Reflection")
         rationale = str(result).strip()[:_RATIONALE_CHARS]
         params: dict[str, str] | None = dict(submitted) or None
         submitted.clear()
@@ -538,44 +464,14 @@ class Reflection(Proposer):
             else:
                 break
             before = len(rejected)
-            await send(text)
+            await _proposer_send(agent, text, cut_offs, pin=True, owner="Reflection")
             if submitted:
                 params = {**(params or {}), **submitted}
                 submitted.clear()
         return params, rationale, revised
 
     def _model(self) -> Model:
-        """The proposer's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
-        (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
-        definitions included), adaptive retries, and `max_tokens` (see `__init__`)."""
-        if isinstance(self.model, Model):
-            return self.model
-        model = BedrockModel(
-            model_id=self.model if isinstance(self.model, str) else _DEFAULT_MODEL_ID,
-            temperature=1.0,
-            streaming=True,
-            cache_config=CacheConfig(strategy="auto"),
-            boto_client_config=BotocoreConfig(
-                retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
-            ),
-        )
-        known = model.get_config().get("max_tokens")  # the limit Strands knows for the model, or None
-        if self.max_tokens is not None:
-            # Sent as given even above `known`, since Strands' limits can be behind the model's; Bedrock refuses one
-            # above the model's real limit, so the warning names both.
-            if known is not None and self.max_tokens > known and not self._warned_max_tokens:
-                self._warned_max_tokens = True
-                logger.warning(
-                    "max_tokens=<%d>, known_limit=<%d>, model_id=<%s> | Reflection's max_tokens is above the output "
-                    "limit Strands knows for the model, which Bedrock may refuse",
-                    self.max_tokens,
-                    known,
-                    model.get_config()["model_id"],
-                )
-            model.update_config(max_tokens=self.max_tokens)
-        elif known is not None and known > _MAX_TOKENS:
-            model.update_config(max_tokens=_MAX_TOKENS)
-        return model
+        return _proposer_model(self.model, self.max_tokens, owner="Reflection", warned=self._warned_max_tokens)
 
     def _model_id(self) -> str | None:
         return self.config()["model"]
@@ -587,12 +483,7 @@ class Reflection(Proposer):
         """Model id, the sha256 of the system prompt (None for the default prompt), `success_threshold`, and
         `over_limit_retries`. `shell_env` is left out (its values may be secrets), so a run may resume with a
         different one."""
-        if isinstance(self.model, str):
-            model_id: str | None = self.model
-        elif self.model is None:
-            model_id = _DEFAULT_MODEL_ID
-        else:
-            model_id = self.model.get_config().get("model_id")
+        model_id = _proposer_model_id(self.model)
         prompt = None if self.system_prompt is None else hashlib.sha256(self.system_prompt.encode()).hexdigest()
         return {
             "model": model_id,
@@ -600,6 +491,180 @@ class Reflection(Proposer):
             "success_threshold": self.success_threshold,
             "over_limit_retries": self.over_limit_retries,
         }
+
+
+def _checked_shell_env(owner: str, shell_env: Mapping[str, str] | None) -> dict[str, str]:
+    """A copy of a proposer's `shell_env`, checked: string names and values, no `=` or NUL in a name, no NUL in a
+    value, and a `PATH` with `bash` on it. Errors name a variable, never print a value: values may be secrets.
+
+    Raises:
+        TypeError: `shell_env` isn't a mapping of strings to strings.
+        ValueError: A name or value can't be passed, or `PATH` has no `bash`.
+    """
+    if shell_env is not None and not isinstance(shell_env, Mapping):
+        raise TypeError(f"{owner}(shell_env=...) must be a mapping or None, not a {type(shell_env).__name__}")
+    env = dict(shell_env or {})
+    for name, value in env.items():
+        if not isinstance(name, str):
+            raise TypeError(f"{owner}(shell_env=...) takes string names, not a {type(name).__name__}")
+        shown = name.partition("=")[0].partition("\0")[0]  # of a `NAME=value` key, the name only
+        if not isinstance(value, str):
+            raise TypeError(f"{owner}(shell_env=...) takes string values; {shown!r} maps to a {type(value).__name__}")
+        if "=" in name or "\0" in name or "\0" in value:
+            raise ValueError(
+                f"{owner}(shell_env=...): {shown!r} can't be passed (a name holds no `=` or NUL, a value no NUL)"
+            )
+    if "PATH" in env and shutil.which("bash", path=env["PATH"]) is None:
+        raise ValueError(f"{owner}(shell_env=...) has a PATH with no bash on it: the shell runs each command in bash")
+    return env
+
+
+def _checked_model_limits(
+    owner: str, model: Model | str | None, max_tokens: int | None, model_attempts: int, max_retry_delay: int
+) -> None:
+    """Check a proposer's `max_tokens`, `model_attempts`, and `max_retry_delay`.
+
+    Raises:
+        TypeError: `max_tokens` is not an integer or None, or `model_attempts` or `max_retry_delay` is not an integer.
+        ValueError: `max_tokens` is below 1 or is given with a `Model`, `model_attempts` is below 1, or
+            `max_retry_delay` is below 0.
+    """
+    if max_tokens is not None:
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
+            raise TypeError(f"{owner}(max_tokens=...) must be an integer or None, not {max_tokens!r}")
+        if max_tokens < 1:
+            raise ValueError(f"{owner}(max_tokens=...) must be 1 or more, not {max_tokens!r}")
+        if isinstance(model, Model):
+            raise ValueError(
+                f"{owner}(max_tokens=...) applies to the model built from a model id; a Model keeps its own "
+                "max_tokens: set it on the Model"
+            )
+    for setting, number, least in (("model_attempts", model_attempts, 1), ("max_retry_delay", max_retry_delay, 0)):
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise TypeError(f"{owner}({setting}=...) must be an integer, not {number!r}")
+        if number < least:
+            raise ValueError(f"{owner}({setting}=...) must be {least} or more, not {number!r}")
+
+
+def _proposer_agent(
+    model: Model,
+    system_prompt: str,
+    tools: list[Any],
+    request: ProposalRequest,
+    *,
+    model_attempts: int = _MODEL_ATTEMPTS,
+    max_retry_delay: int = _MAX_RETRY_DELAY,
+) -> Agent:
+    """A proposer's agent: `model`, `system_prompt`, and `tools`, with no output streamed and tool output capped.
+
+    At 85% of the model's context window the messages between the first few and the last ones (the last 4 at least)
+    are elided; the first message, the task, is never removed, nor is a pinned send-back (except by the SDK's
+    last-resort truncation, when even the last messages don't fit). Tool outputs stay whole unless the provider rejects
+    a request as too large, nothing calls a model (so `usage` is the whole spend), and with no archive there is no
+    retrieval tool: the agent rereads a file through its shell. A transient model error is retried in the same
+    conversation (`_TransientRetry`: `model_attempts` tries, waits of at most `max_retry_delay` seconds), each retry
+    logged as `proposer_retry`.
+    """
+    agent = Agent(
+        model=model,
+        system_prompt=system_prompt,
+        tools=tools,
+        context_manager={
+            "strategies": [
+                Offload.truncate("*").when(context_utilization=0.85, preserve_recent=4),
+                _ShortenToolResultsOnOverflow(),
+            ],
+            "archive": False,
+        },
+        retry_strategy=_TransientRetry(
+            lambda error: request.log("proposer_retry", error_type=type(error).__name__, error=str(error)[:2000]),
+            max_attempts=model_attempts,
+            max_delay=max_retry_delay,
+        ),
+        callback_handler=None,
+    )
+    agent.add_hook(_cap_tool_output, AfterToolCallEvent)
+    return agent
+
+
+async def _proposer_send(agent: Agent, text: str, cut_offs: list[int], *, pin: bool, owner: str) -> AgentResult:
+    """Send `text` in a proposer agent's conversation. A reply cut at the model's output limit is answered with
+    `CUT_OFF` in the same conversation (Strands has already added the reply, its tool calls replaced by notes), up to
+    `_CUT_OFF_RETRIES` times over the whole conversation (`cut_offs[0]` counts them, across calls).
+
+    A message after the task (`pin`) is pinned, so elision keeps it while the agent is still answering it (the SDK
+    strips the metadata before the model call); the task message, the first, is never removed anyway.
+
+    Raises:
+        MaxTokensReachedException: A reply was cut after `_CUT_OFF_RETRIES` send-backs; the message names `owner`.
+    """
+    while True:
+        pinned: Message = {"role": "user", "content": [{"text": text}], "metadata": {"custom": {"pinned": True}}}
+        try:
+            return await agent.invoke_async([pinned] if pin else text)
+        except MaxTokensReachedException as error:
+            if cut_offs[0] == _CUT_OFF_RETRIES:
+                raise MaxTokensReachedException(
+                    f"the agent's reply was cut at the model's output limit {cut_offs[0] + 1} times in one "
+                    f"conversation; raise it with {owner}(max_tokens=...), or with a Model's own max_tokens"
+                ) from error
+            cut_offs[0] += 1
+            text, pin = CUT_OFF, True
+
+
+def _proposer_model(
+    model: Model | str | None,
+    max_tokens: int | None = None,
+    *,
+    owner: str = "Reflection",
+    warned: list[bool] | None = None,
+) -> Model:
+    """A proposer agent's model: the given `Model`, else Bedrock at temperature 1.0, streaming, with prompt caching
+    (the agent rereads its whole conversation every turn; a cache point covers everything before it, the tool
+    definitions included), adaptive retries, and an output limit.
+
+    The limit is `max_tokens` when given, sent as given even above the one Strands knows for the model (Strands' limits
+    can be behind the model's; Bedrock refuses one above the model's real limit, so a warning names both, once per
+    `warned`, a one-item list the proposer keeps). Else the limit Strands knows, capped at `_MAX_TOKENS`, or none when
+    Strands knows none.
+    """
+    if isinstance(model, Model):
+        return model
+    built = BedrockModel(
+        model_id=model if isinstance(model, str) else _DEFAULT_MODEL_ID,
+        temperature=1.0,
+        streaming=True,
+        cache_config=CacheConfig(strategy="auto"),
+        boto_client_config=BotocoreConfig(
+            retries={"max_attempts": 3, "mode": "adaptive"}, connect_timeout=256, read_timeout=256
+        ),
+    )
+    known = built.get_config().get("max_tokens")  # the limit Strands knows for the model, or None
+    if max_tokens is not None:
+        if known is not None and max_tokens > known and not (warned or [False])[0]:
+            if warned is not None:
+                warned[0] = True
+            logger.warning(
+                "max_tokens=<%d>, known_limit=<%d>, model_id=<%s> | %s's max_tokens is above the output limit "
+                "Strands knows for the model, which Bedrock may refuse",
+                max_tokens,
+                known,
+                built.get_config()["model_id"],
+                owner,
+            )
+        built.update_config(max_tokens=max_tokens)
+    elif known is not None and known > _MAX_TOKENS:
+        built.update_config(max_tokens=_MAX_TOKENS)
+    return built
+
+
+def _proposer_model_id(model: Model | str | None) -> str | None:
+    """The model id a proposer's `config()` records: the given id, the default's, or the `Model`'s."""
+    if isinstance(model, str):
+        return model
+    if model is None:
+        return _DEFAULT_MODEL_ID
+    return model.get_config().get("model_id")
 
 
 def _outside(command: str, roots: Sequence[str], cwd: str, home: str | None = None) -> list[str]:
@@ -1455,16 +1520,7 @@ def _guard(
     (`RecursionError` on deeply nested JSON or YAML, say) is dropped too, with the error as its reason and a warning
     logged.
     """
-    shown = [
-        t
-        for t in request.trials
-        if t.split == "train" and t.status in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE)
-    ]
-    names = sorted({t.case_name for t in shown})
-    sources = [str(request.inputs.get(name, "")) for name in names]
-    for t in shown:
-        sources.append("" if t.output is None else str(t.output))
-        sources += _message_text(t.trajectory)
+    names, sources = _shown_sources(request)
     updates: dict[str, str] = {}
     dropped: dict[str, str] = {}
     screened: list[str] = []
@@ -1496,6 +1552,23 @@ def _guard(
             continue
         updates[key] = value
     return updates, dropped, screened
+
+
+def _shown_sources(request: ProposalRequest) -> tuple[list[str], list[str]]:
+    """What the leakage screen checks a proposed text against: the shown train trials' case names, sorted, and every
+    text the agent was shown from them (each case's input, each trial's output and every message of its conversation;
+    the evaluators' reasons are not among them). Trials that completed or failed only: the others were never shown."""
+    shown = [
+        t
+        for t in request.trials
+        if t.split == "train" and t.status in (TrialStatus.COMPLETED, TrialStatus.AGENT_FAILURE)
+    ]
+    names = sorted({t.case_name for t in shown})
+    sources = [str(request.inputs.get(name, "")) for name in names]
+    for t in shown:
+        sources.append("" if t.output is None else str(t.output))
+        sources += _message_text(t.trajectory)
+    return names, sources
 
 
 def _message_text(trajectory: Any) -> list[str]:
