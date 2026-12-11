@@ -1217,5 +1217,6 @@ def _reports(
                 detailed_results=detailed,
                 diagnoses=[None] * len(scores),
                 recommendations=[None] * len(scores),
+                case_summaries=[None] * len(scores),
             )
     return out

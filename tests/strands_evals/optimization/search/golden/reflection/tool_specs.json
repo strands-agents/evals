@@ -1,0 +1,43 @@
+[
+  {
+    "name": "shell",
+    "description": "Run a bash command in your working folder and return its output (stdout, stderr and the exit code).\nRead only your trajectory folder and the other folders you were given, and write only in your working\nfolder (also HOME and TMPDIR): other work on this machine is not yours to read.",
+    "inputSchema": {
+      "json": {
+        "properties": {
+          "command": {
+            "description": "The bash command to run.",
+            "type": "string"
+          },
+          "timeout": {
+            "default": 300,
+            "description": "Seconds before the command is stopped, from 1 to 3600.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  {
+    "name": "submit_optimized_params",
+    "description": "Submit optimized parameters by providing a mapping of param names to file paths.\n\nEach file should contain ONLY the parameter value as plain text.",
+    "inputSchema": {
+      "json": {
+        "properties": {
+          "file_path_dict": {
+            "description": "Dict mapping parameter names to file paths.\ne.g., {\"system_prompt\": \"<working folder>/system_prompt.txt\"}",
+            "type": "object"
+          }
+        },
+        "required": [
+          "file_path_dict"
+        ],
+        "type": "object"
+      }
+    }
+  }
+]

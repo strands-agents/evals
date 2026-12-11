@@ -430,6 +430,28 @@ evaluator = TrajectoryEvaluator(
 )
 ```
 
+### Evaluating Large Traces with Progressive Disclosure
+
+When a session is too large to inline into a judge prompt (large tool results, many turns), inlining the whole trajectory overflows the judge's context window and the case is scored as a failure even when the agent was correct. Judge evaluators can opt in to progressive disclosure: before each call they check the rendered prompt against the judge model's context window, and when it would overflow they hand the judge a compact overview plus discovery tools instead of the full trajectory, so the judge loads only the spans the rubric requires.
+
+```python
+from strands_evals.evaluators import TrajectoryEvaluator
+
+# disclosure="auto": inline the trajectory when it fits, fall back to
+# overview + tools only when it would overflow the judge's context window.
+evaluator = TrajectoryEvaluator(
+    rubric=(
+        "Every factual claim must be supported by tool-result evidence in the trace. "
+        "Verify each claim against the trace before scoring."
+    ),
+    disclosure="auto",
+)
+```
+
+`disclosure` accepts `"never"` (the default: always inline, so a genuine overflow surfaces as a judge error), `"auto"` (disclose only when the prompt would overflow), or `"always"` (always use the overview + tools). On the disclosure path the judge gets a one-line-per-span overview and three tools: `list_spans`, `get_span`, and `search_spans`. Each tool pages or caps its output at a fixed 8,000 characters so no single tool return can overflow the judge's context. For the per-decision judges (`ToolSelectionAccuracyEvaluator`, `ToolParameterAccuracyEvaluator`) each decision's tools expose only the spans that completed before the judged call started, matching the inline history, so the judge never scores a decision with hindsight.
+
+Disclosure requires a `Session` trajectory (`actual_trajectory`): it indexes the session's spans, so a raw message list is inlined as before, and `"always"` logs a warning when it can't build an index. Disclosure replaces only the actual trajectory: a case whose overflow comes from another prompt section, such as a very large `expected_trajectory`, still exceeds the judge window. `OutputEvaluator` scores a final output without a trajectory, so it does not take a `disclosure` argument.
+
 ### Trace-based Helpfulness Evaluation
 
 Evaluate agent helpfulness using OpenTelemetry traces with seven-level scoring:
@@ -950,6 +972,8 @@ rows also record `escalation_reason`, and keep the rubric's rows under `fast_row
 not apply to the case. The second wins, and its `p_gate` says nothing about the band. After loading a saved experiment, re-attach
 the decision model with `cascade.fast.decision_model = decision_model`, and on
 `cascade.fallback` too when the fallback is a `TypedRubricEvaluator`.
+
+The report also stores each case's routing directly: `report.case_summaries[i]` is a dict with `path` and `band`, plus `p_gate` and, on escalated cases, `escalation_reason`. Cases judged by other evaluators store None there, and so does the one degenerate record of a fallback that returned no rows, which carries only `path` and `band`: the routing travels in the rows, so an empty fallback leaves no `p_gate` to read back. A saved report therefore answers how its cases were routed without reading the row metadata back. The slot is generic: any evaluator can store a per-case record by overriding `Evaluator.case_summary`.
 
 Rendered Cascade reports include `path` and `p_gate` columns. Fallback cases show the final
 verdicts and a separate fast-rubric audit, with the decision models identified by stage.

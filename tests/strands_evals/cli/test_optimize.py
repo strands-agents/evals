@@ -99,6 +99,7 @@ def test_run_saves_its_inputs_and_prints_the_result(experiment_path, tmp_path, c
         "objective": ["maximize:Correct"],
         "pareto": False,
         "constraints": ["tokens<=450"],
+        "derived": [],
         "reflection_model": None,
         "reflection_max_tokens": None,
         "reflection_model_attempts": None,
@@ -465,6 +466,8 @@ def test_resume_reimports_the_objects(experiment_path, tmp_path, capsys, hooks):
         ("--split", "search", "is a Search, not a Split"),
         ("--on-iteration", "EXACT", "is a str, not a callable"),
         ("--constraint", "search", "is a Search, not a constraint"),
+        ("--derived", "search", "is a Search, not a Derived metric"),
+        ("--derived", "constraints", "holds a AtMost, not a Derived metric"),
     ],
 )
 def test_a_hook_of_the_wrong_type_is_a_usage_error(experiment_path, tmp_path, capsys, flag, attr, message):
@@ -597,8 +600,10 @@ def test_an_agent_flag_replaces_the_run_files_agent_route(experiment_path, tmp_p
 
 
 def test_a_path_form_hook_resolves_against_the_run_files_folder(experiment_path, tmp_path, monkeypatch, capsys):
-    (tmp_path / "agent.py").write_text(f"from {AGENTS} import manager_agent  # noqa: F401\n")
+    (tmp_path / "agent.py").write_text(f"from {AGENTS} import cost, manager_agent  # noqa: F401\n")
     body = RUN_FILE.replace(f'agent = "{AGENTS}:manager_agent"', 'agent = "agent.py:manager_agent"')
+    body += f'derived = ["agent.py:cost", "{AGENTS}:derived"]\nconstraint = ["{AGENTS}:cost_constraints"]\n'
+    body = body.replace('constraint = ["tokens<=450"]\n', "").replace('objective = ["maximize:Correct"]\n', "")
     path = _write_run_file(tmp_path, body)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -606,6 +611,8 @@ def test_a_path_form_hook_resolves_against_the_run_files_folder(experiment_path,
     assert main(["--json", "optimize", "run", str(path)]) == 0
     saved = json.loads((_only_run(tmp_path) / "cli.json").read_text())
     assert saved["agent"] == f"{tmp_path / 'agent.py'}:manager_agent"
+    assert saved["derived"] == [f"{tmp_path / 'agent.py'}:cost", f"{AGENTS}:derived"]  # the same Derived twice
+    assert json.loads((_only_run(tmp_path) / "run.json").read_text())["constraints"] == ["cost <= 1"]
 
 
 @pytest.mark.parametrize(
@@ -1228,6 +1235,17 @@ def test_a_harness_version_change_warns(caplog):
     [
         (["--constraint", "tokens"], "--constraint must be METRIC<=X or METRIC>=X"),
         (["--no-tune-instructions"], "--tune-instructions / --no-tune-instructions go with --config"),
+        (["--derived", f"{AGENTS}:cost"], "no --objective or --constraint names --derived 'cost'"),
+        (["--derived", f"{AGENTS}:cost", "--objective", "minimize:cost"], "cost has no bounded range"),
+        (
+            ["--derived", f"{AGENTS}:cost", "--derived", f"{AGENTS}:other_cost", "--constraint", "cost<=1"],
+            f"--derived '{AGENTS}:cost' and '{AGENTS}:other_cost' hold two different Derived metrics named 'cost'",
+        ),
+        (
+            ["--derived", f"{AGENTS}:cost", "--constraint", f"{AGENTS}:other_cost_constraints"],
+            f"--derived '{AGENTS}:cost' and a goal of --objective or --constraint hold two different",
+        ),
+        (["--derived", f"{AGENTS}:tokens_metric"], "Derived metric 'tokens' is named like an evaluator"),
     ],
 )
 def test_more_usage_errors(experiment_path, tmp_path, capsys, extra, message):
@@ -1556,9 +1574,23 @@ def test_a_bad_baseline_bound_is_a_value_error_with_its_reason(spec, message):
 
 
 def test_resume_sets_a_baseline_bound_again_from_cli_json(experiment_path, tmp_path, capsys):
-    assert main(_run_args(experiment_path, tmp_path, "--constraint", "tokens<=baseline*1.5")) == 0
+    derived = (
+        "--derived",
+        f"{AGENTS}:cost",
+        "--objective",
+        "minimize:cost:weight=2:scale=0.1",
+        "--constraint",
+        "cost<=baseline+0.1",
+        "--constraint",
+        "cost<=baseline*1.5",
+    )
+    assert main(_run_args(experiment_path, tmp_path, "--constraint", "tokens<=baseline*1.5", *derived)) == 0
     original = OptimizationResult.from_file(_only_run(tmp_path) / "result.json")
     assert original.constraints[1].startswith("tokens <= ") and "(baseline " in original.constraints[1]
+    assert original.constraints[2].startswith("cost <= ") and "(baseline " in original.constraints[2]
+    run = json.loads((original.run_dir / "run.json").read_text())
+    assert run["objective"] == "WeightedSum(Maximize(Correct), Minimize(cost, weight=2, scale=0.1))"
+    assert run["constraints"][2:] == ["cost <= baseline + 0.1", "cost <= baseline * 1.5"]
     killed = _killed_copy(original.run_dir, tmp_path)
     capsys.readouterr()
     assert main(["--json", "optimize", "resume", str(killed)]) == 0

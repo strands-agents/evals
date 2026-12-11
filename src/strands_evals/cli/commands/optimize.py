@@ -153,6 +153,7 @@ def _run(args: argparse.Namespace) -> int:
         objective=args.objective_specs or [],
         pareto=args.pareto,
         constraints=args.constraint_specs or [],
+        derived=args.derived or [],
         reflection_model=args.reflection_model,
         curation_model=args.curation_model,
         reflection_max_tokens=args.reflection_max_tokens,
@@ -462,6 +463,16 @@ def _add_run(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentPa
             "search, on the validation cases for the final pick), e.g. "
             "'Helpfulness>=baseline-0.1' or 'tokens<=baseline*1.2' (leave room for noise: a bound at the baseline is "
             "met only when clearly beaten); MODULE:ATTR names a constraint or a list of them"
+        ),
+    )
+    goal.add_argument(
+        "--derived",
+        metavar="MODULE:ATTR",
+        action="append",
+        default=None,
+        help=(
+            "repeatable: a Derived metric, or a list of them, computed per run from the evaluator scores and usage; "
+            "--objective and --constraint name it by its name, e.g. 'minimize:cost:scale=0.01', 'cost<=0.05'"
         ),
     )
 

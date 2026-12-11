@@ -167,6 +167,23 @@ class Reflection(Proposer):
     dropped. A submitted value over its `size_cap` is sent back, in the same conversation, to be shortened, up to
     `over_limit_retries` times; one still over is dropped and the parent's value kept.
 
+    A patch's `state` records its call: how many `trials` and `versions` it was shown, the lengths `revised`
+    (sent back to be shortened), the values `dropped` and why, the values `rejected` at submission and the commands
+    `refused` (the first 10 of each), and the `digest` the agent was given, by its `sha256`, `chars`, and
+    `failing_cases` (its text can be rebuilt from the parent's saved train trials). A call that returns no patch
+    after its agent ran writes on its `proposer_usage` event the `state` a patch would have held, the agent's reply
+    to the task message as `rationale` (None when empty; replies to over-limit and refusal send-backs aren't kept),
+    and a `reason`:
+
+    - `nothing_submitted`: no value was accepted and no submission was refused (a submission naming a missing file,
+      or one outside the working folder, accepts nothing and isn't a refusal);
+    - `rejected`: no value was accepted and at least one submission was refused (`state["rejected"]` says why: a name
+      that isn't a parameter, an empty value, or a version's header);
+    - `dropped`: an accepted value was dropped (`state["dropped"]` says why) and none was kept;
+    - `unchanged`: every accepted value equaled the parent's.
+
+    A call with nothing to learn from (no parent train trial completed or failed) runs no agent and logs nothing.
+
     Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows; use WSL or a Linux container there).
 
     Attributes:
@@ -379,9 +396,6 @@ class Reflection(Proposer):
                 raise
             for key in screened:
                 request.log("screened", key=key, reason=dropped[key])
-        if not updates:
-            request.log("proposer_usage", usage=usage)  # as above: the agent ran, and no patch carries its spend
-            return None
         state = {
             "trials": evidence.trials,
             "versions": len(evidence.versions),
@@ -395,7 +409,17 @@ class Reflection(Proposer):
                 "failing_cases": evidence.failing_cases,
             },
         }
-        return Patch(updates=dict[str, Value](updates), rationale=rationale, state=state, usage=usage)
+        if not updates:
+            if params is None:
+                reason = "rejected" if rejected else "nothing_submitted"
+            else:
+                reason = "dropped" if dropped else "unchanged"
+            # As above: the agent ran, and no patch carries its spend.
+            request.log("proposer_usage", usage=usage, reason=reason, rationale=rationale or None, state=state)
+            return None
+        return Patch(
+            updates=dict[str, Value](updates), rationale=rationale or _FALLBACK_RATIONALE, state=state, usage=usage
+        )
 
     async def _converse(
         self,
@@ -414,8 +438,8 @@ class Reflection(Proposer):
 
         Returns:
             What was submitted (None for nothing), the rationale (the first call's final text, after any cut-off
-            send-backs, capped at `_RATIONALE_CHARS`; `_FALLBACK_RATIONALE` when it has none), and the lengths sent
-            back to be shortened.
+            send-backs, capped at `_RATIONALE_CHARS`; empty when it has none), and the lengths sent back to be
+            shortened.
 
         Raises:
             MaxTokensReachedException: A reply was cut at the output limit after `_CUT_OFF_RETRIES` send-backs.
@@ -423,7 +447,7 @@ class Reflection(Proposer):
         cut_offs = [0]
         before = len(rejected)
         result = await _proposer_send(agent, message, cut_offs, pin=False, owner="Reflection")
-        rationale = (str(result).strip() or _FALLBACK_RATIONALE)[:_RATIONALE_CHARS]
+        rationale = str(result).strip()[:_RATIONALE_CHARS]
         params: dict[str, str] | None = dict(submitted) or None
         submitted.clear()
         revised: list[dict[str, int]] = []

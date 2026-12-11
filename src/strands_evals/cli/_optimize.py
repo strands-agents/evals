@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from ..experiment import Experiment
 from ..optimization import (
@@ -32,6 +32,7 @@ from ..optimization import (
     AtMost,
     Block,
     Constraint,
+    Derived,
     FinalPick,
     IterationRecord,
     Maximize,
@@ -76,7 +77,8 @@ class Inputs:
 
     Exactly one agent route is set: `agent` (a `MODULE:ATTR` tunable factory), `build_task` with `space` (two
     `MODULE:ATTR`s), or `config` (a portable config's absolute path, with its sha256, its `--tune` specs, and the
-    strands-harness version). `objective` and `constraints` hold specs or `MODULE:ATTR`s, as typed.
+    strands-harness version). `objective` and `constraints` hold specs or `MODULE:ATTR`s, as typed; `derived` the
+    `--derived` `MODULE:ATTR`s.
     """
 
     experiment_file: str
@@ -94,6 +96,7 @@ class Inputs:
     objective: list[str] = field(default_factory=list)
     pareto: bool = False
     constraints: list[str] = field(default_factory=list)
+    derived: list[str] = field(default_factory=list)
     reflection_model: str | None = None
     reflection_max_tokens: int | None = None
     reflection_model_attempts: int | None = None
@@ -346,6 +349,71 @@ def build_objective(inputs: Inputs) -> Objective | None:
     return objectives[0] if len(objectives) == 1 else WeightedSum(*objectives)
 
 
+_Goal = TypeVar("_Goal", bound=Maximize | Minimize | Constraint)
+
+
+def _retarget(goal: _Goal, derived: dict[str, Derived], spec_of: dict[str, str]) -> _Goal:
+    """Copy `goal` to hold the `Derived` its metric name refers to, or return it as is if it names none.
+
+    A string goal such as `minimize:cost` holds only the name `cost`, which `Criteria` can't compute. The copy holds
+    the `Derived` itself and keeps the goal's weight, scale, and bound.
+
+    Raises:
+        ValueError: `goal` already holds a different `Derived` of that name.
+    """
+    metric = derived.get(goal.metric)
+    if metric is None:
+        return goal
+    if goal.derived not in (None, metric):  # a hook's goal holding another Derived
+        raise ValueError(
+            f"--derived '{spec_of[goal.metric]}' and a goal of --objective or --constraint hold two different "
+            f"Derived metrics named {goal.metric!r}; pass one of them (a path and a dotted spec of one file import "
+            "it twice)"
+        )
+    if isinstance(goal, (Maximize, Minimize)):
+        return type(goal)(metric, weight=goal.weight, scale=goal.scale)
+    fixed = None if goal.is_relative else goal.bound
+    return type(goal)(metric, fixed, baseline_offset=goal.baseline_offset, baseline_ratio=goal.baseline_ratio)
+
+
+def apply_derived(
+    specs: list[str], objective: Objective | None, constraints: list[Constraint]
+) -> tuple[Objective | None, list[Constraint]]:
+    """Load the `--derived` specs and make every goal that names one by string hold that `Derived` instead.
+
+    Raises:
+        ValueError: A spec isn't a `Derived` or a list of them, two different ones share a name, or no goal names
+            one (`EntryPointError` included).
+    """
+    derived: dict[str, Derived] = {}
+    spec_of: dict[str, str] = {}
+    for spec in specs:
+        target = load_hook(spec, "--derived", (Derived, list, tuple), "a Derived metric")
+        for metric in target if isinstance(target, (list, tuple)) else [target]:
+            if not isinstance(metric, Derived):
+                raise EntryPointError(f"--derived '{spec}' holds a {type(metric).__name__}, not a Derived metric")
+            if derived.setdefault(metric.name, metric) != metric:
+                raise ValueError(
+                    f"--derived '{spec_of[metric.name]}' and '{spec}' hold two different Derived metrics named "
+                    f"{metric.name!r}; pass one of them (a path and a dotted spec of one file import it twice)"
+                )
+            spec_of.setdefault(metric.name, spec)
+    if not derived:
+        return objective, constraints
+
+    if isinstance(objective, (WeightedSum, Pareto)):
+        objective = type(objective)(*(_retarget(goal, derived, spec_of) for goal in objective.objectives))
+    elif objective is not None:
+        objective = _retarget(objective, derived, spec_of)
+    constraints = [_retarget(goal, derived, spec_of) for goal in constraints]
+    directions = objective.objectives if isinstance(objective, (WeightedSum, Pareto)) else [objective]
+    named = {goal.metric for goal in (*directions, *constraints) if goal is not None}
+    unused = sorted(set(derived) - named)
+    if unused:
+        raise ValueError(f"no --objective or --constraint names --derived {', '.join(map(repr, unused))}")
+    return objective, constraints
+
+
 # Each `--reflection-*` flag's `Inputs` field and the `Reflection` argument it sets.
 REFLECTION_FLAGS = {
     "reflection_model": "model",
@@ -456,10 +524,13 @@ def agent_arguments(inputs: Inputs, *, block_order: Sequence[str] | None = None)
     rollout = (
         load_hook(inputs.rollout, "--rollout", None, "a rollout_fn(agent_factory, case)") if inputs.rollout else None
     )
+    objective, constraints = apply_derived(
+        inputs.derived, build_objective(inputs), [c for spec in inputs.constraints for c in parse_constraints(spec)]
+    )
     common: dict[str, Any] = {
         "experiment": load_experiment(inputs),
-        "objective": build_objective(inputs),
-        "constraints": [c for spec in inputs.constraints for c in parse_constraints(spec)],
+        "objective": objective,
+        "constraints": constraints,
         "selection": load_hook(inputs.selection, "--selection", Selection, "a Selection") if inputs.selection else None,
         "score_model": (
             load_hook(inputs.score_model, "--score-model", ScoreModel, "a ScoreModel") if inputs.score_model else None
@@ -610,6 +681,7 @@ _HOOK_KEYS = (
     "rollout",
     "environment",
     "custom_evaluator",
+    "derived",
     "search",
     "selection",
     "score_model",

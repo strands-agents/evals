@@ -1,3 +1,5 @@
+from collections import Counter
+
 from strands import tool
 
 
@@ -50,6 +52,8 @@ def any_order_match_scorer(actual_trajectory: list, expected_trajectory: list) -
     """
     Score based on correct actions in any order, allows extra actions.
 
+    Each expected occurrence must match a distinct actual occurrence. Actions must be hashable.
+
     Args:
         actual_trajectory: The actual trajectory.
         expected_trajectory: The expected trajectory.
@@ -60,8 +64,8 @@ def any_order_match_scorer(actual_trajectory: list, expected_trajectory: list) -
     if not expected_trajectory:
         return 1.0
 
-    expected_set = set(expected_trajectory)
-    actual_set = set(actual_trajectory)
-    matched = len(expected_set.intersection(actual_set))
+    expected_counts = Counter(expected_trajectory)
+    actual_counts = Counter(actual_trajectory)
+    matched = sum((expected_counts & actual_counts).values())
 
     return matched / len(expected_trajectory)

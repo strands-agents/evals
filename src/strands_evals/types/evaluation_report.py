@@ -20,6 +20,12 @@ class EvaluationReport(BaseModel):
             the evaluator that produced that row.
         test_passes: A list of booleans indicating whether the test pass or fail.
         reasons: A list of reason for each test case.
+        case_summaries: One compact per-case record per test case, in order, from the
+            judging evaluator's `case_summary` hook. A `Cascade` stores its routing
+            record here (`path`, `band`, and, when rows were returned, `p_gate` plus
+            `escalation_reason` on escalated cases), so the saved report states how
+            each case was routed without digging through row metadata. Evaluators
+            without a summary, and cases whose evaluator errored, store None.
     """
 
     overall_score: float
@@ -30,6 +36,7 @@ class EvaluationReport(BaseModel):
     detailed_results: list[list[EvaluationOutput]] = []
     diagnoses: list[dict | None] = []
     recommendations: list[str | None] = []
+    case_summaries: list[dict | None] = []
 
     @staticmethod
     def is_applicable(outputs: list[EvaluationOutput]) -> bool:
@@ -83,6 +90,7 @@ class EvaluationReport(BaseModel):
             return cls(overall_score=0.0, scores=[], cases=[], test_passes=[])
 
         scores, cases, passes, reasons, detailed, diags, recs = [], [], [], [], [], [], []
+        routings: list[dict | None] = []
 
         for report in reports:
             for i, case in enumerate(report.cases):
@@ -93,6 +101,7 @@ class EvaluationReport(BaseModel):
                 detailed.append(report.detailed_results[i] if i < len(report.detailed_results) else [])
                 diags.append(report.diagnoses[i] if i < len(report.diagnoses) else None)
                 recs.append(report.recommendations[i] if i < len(report.recommendations) else None)
+                routings.append(report.case_summaries[i] if i < len(report.case_summaries) else None)
 
         return cls(
             overall_score=cls.calculate_overall_score(scores, detailed),
@@ -103,6 +112,7 @@ class EvaluationReport(BaseModel):
             detailed_results=detailed,
             diagnoses=diags,
             recommendations=recs,
+            case_summaries=routings,
         )
 
     @staticmethod
