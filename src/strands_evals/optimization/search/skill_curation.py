@@ -346,9 +346,10 @@ class SkillCuration(Proposer):
 
 
 def _problem_lines(dropped: Mapping[str, str], retiring: Sequence[str] = ()) -> str:
-    """One line per refused edit for `SEND_BACK`: the file to fix, and why it was refused. When a revision or new
-    skill is refused while `retiring` skills still stand, a last line says so: the agent that answers by deleting
-    the refused edit would otherwise leave `retire.txt` retiring a skill whose guidance that edit carried."""
+    """One line per refused edit for `SEND_BACK`: the file to fix, and why it was refused. When a revision, a new
+    skill, or a misplaced answer (a `file` label, such as a fold written in `optimize/`) is refused while `retiring`
+    skills still stand, a last line says so: the agent that answers by deleting the refused edit would otherwise leave
+    `retire.txt` retiring a skill whose guidance that edit carried."""
     lines = []
     for label, reason in dropped.items():
         kind, name = label.split(" ", 1)
@@ -429,9 +430,10 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
     What isn't read, `file <path relative to work>` -> how to fix it, so it can be sent back:
     a file in `create/` or `update/` where a skill's folder belongs, a skill's folder with no `SKILL.md` (or with a
     `skill.md`, or a `SKILL.md` that can't be read: a folder, a dangling symlink), a folder other than `create/`,
-    `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a skill written at the top), and a `retire.*`
-    other than `retire.txt`. The texts are those of a file where a skill's folder belongs, a `skill.md`, and a
-    `SKILL.md` in a folder that isn't read: `_apply` checks them for a retired skill's text.
+    `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a skill written at the top), a `create` or
+    `update` that is a file, and anything named `retire*` but a `retire.txt` file (`retire.json`, a `retire.txt`
+    folder). The texts are those of a file where a skill's folder belongs, a `skill.md`, and a `SKILL.md` in a
+    folder that isn't read: `_apply` checks them for a retired skill's text.
     """
     decisions: dict[str, dict[str, str]] = {"retire": {}, "update": {}, "create": {}}
     unread: dict[str, str] = {}
@@ -460,7 +462,11 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
                 unread[f"file {kind}/{name}"] = f"no {_SKILL_FILE} in it"
     for name in sorted(os.listdir(work)):
         path = os.path.join(work, name)
-        if os.path.isdir(path) and name not in ("create", "update", "findings"):
+        if name in ("create", "update"):
+            if not os.path.isdir(path):  # a file where the folder belongs: read above only as a folder
+                unread[f"file {name}"] = f"a file; {name}/ is a folder holding <skill-name>/{_SKILL_FILE}"
+            continue
+        if os.path.isdir(path) and name != "findings":
             inside = [os.path.join(path, _SKILL_FILE), *(os.path.join(path, c, _SKILL_FILE) for c in os.listdir(path))]
             if any(os.path.isfile(f) for f in inside):
                 unread[f"file {name}/"] = (
@@ -468,8 +474,9 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
                     "for a revised one"
                 )
                 misplaced += [f for f in inside if os.path.isfile(f)]
-        elif name.startswith("retire") and name != "retire.txt":
-            unread[f"file {name}"] = "write the skills to retire in retire.txt, one name per line"
+                continue
+        if name.startswith("retire") and not (name == "retire.txt" and os.path.isfile(path)):
+            unread[f"file {name}"] = "write the skills to retire in retire.txt, a file, one name per line"
     retire = os.path.join(work, "retire.txt")
     if os.path.isfile(retire):
         with open(retire, encoding="utf-8", errors="replace") as f:

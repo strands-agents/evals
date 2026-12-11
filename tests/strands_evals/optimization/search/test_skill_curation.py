@@ -454,6 +454,11 @@ async def test_an_edit_that_changes_nothing_with_a_manifest_is_a_deliberate_skip
         ("update/triage/skill.md", "notes\n", "update/triage", "name the skill's file SKILL.md, in capitals"),
         ("optimize/triage/SKILL.md", "notes\n", "optimize/", "not a folder that is read: move it (remove the original"),
         ("retire.json", '["billing"]\n', "retire.json", "write the skills to retire in retire.txt"),
+        # a decision at the right name but the wrong file type: read as nothing, so it used to pass for a skip
+        ("create", "notes\n", "create", "a file; create/ is a folder holding <skill-name>/SKILL.md"),
+        ("update", "notes\n", "update", "a file; update/ is a folder holding <skill-name>/SKILL.md"),
+        ("retire.txt/names", "billing\n", "retire.txt", "write the skills to retire in retire.txt, a file"),
+        ("retire/names.txt", "billing\n", "retire", "write the skills to retire in retire.txt, a file"),
         (  # a SKILL.md that is a folder can't be opened: sent back, where it used to stop the run
             "create/refunds/SKILL.md/notes.md",
             "notes\n",
@@ -651,6 +656,24 @@ async def test_an_agent_that_gives_up_a_refused_fold_is_told_the_retirement_stan
     assert [sorted(json.loads(patch.updates["skills"])) for patch in patches] == (
         [] if also_remove_retirement else [["triage"]]
     )
+
+
+async def test_a_misplaced_fold_is_followed_by_the_standing_line_too(billing_space):
+    fold = skill_text("triage", "Do the thing.\n" + BILLING)
+    model = Recording(
+        [
+            write("optimize/triage/SKILL.md", fold),  # a fold written where it isn't read
+            write("retire.txt", "billing\n"),
+            manifest(),
+            "Folded billing into triage.",
+            ToolUse("shell", {"command": "rm -rf optimize"}),
+            "Removed it.",
+        ]
+    )
+    await curate(billing_space, [], model=model)
+    (back,) = sent(model)
+    assert "- optimize/: not a folder that is read" in back
+    assert "- retire.txt still retires billing: if a refused edit above carries the guidance of one" in back
 
 
 async def test_n_patches_come_from_n_curations(space):
