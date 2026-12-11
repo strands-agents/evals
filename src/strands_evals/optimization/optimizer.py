@@ -180,7 +180,9 @@ class Optimizer:
             factory: The `@tunable` agent factory. Pass this or `build_task`. It is also called once for each new
                 candidate before its trials, to check that the agent builds. What that call returns, and the
                 agent the default rollout builds for each trial, is then closed with its `aclose()`, `close()` or
-                `cleanup()` method, if it has one, so return a new object from every call.
+                `cleanup()` method, if it has one, so return a new object from every call. A sync close method
+                runs in a worker thread, so an object holding a thread-bound resource (e.g. a sqlite connection)
+                should close it in an `async def aclose()`, which runs on the event loop.
             rollout_fn: Runs one case with a fresh agent; defaults to building the agent, invoking it on
                 `case.input`, and then closing it as the build check does. Closing a Strands `Agent` stops an
                 MCP client whose last consumer it was, so the next trial connects again; a custom `rollout_fn`
