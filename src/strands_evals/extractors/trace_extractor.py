@@ -1,4 +1,6 @@
 import logging
+from bisect import bisect_right
+from datetime import datetime
 
 from ..types.trace import (
     AgentInvocationSpan,
@@ -8,11 +10,13 @@ from ..types.trace import (
     Session,
     SessionLevelInput,
     SpanInfo,
+    SpanUnion,
     TextContent,
     ToolConfig,
     ToolExecution,
     ToolExecutionSpan,
     ToolLevelInput,
+    Trace,
     TraceLevelInput,
     UserMessage,
     _find_root_agent_span,
@@ -48,8 +52,8 @@ class TraceExtractor:
         previous_turns: list[UserMessage | list[ToolExecution] | AssistantMessage] = []
 
         for trace in session.traces:
-            agent_spans = self._find_agent_invocation_spans(trace)
-            tool_spans = self._find_tool_execution_spans(trace)
+            agent_spans = self._find_agent_invocation_spans(trace.spans)
+            tool_spans = self._find_tool_execution_spans(trace.spans)
 
             for span in agent_spans:
                 try:
@@ -100,9 +104,9 @@ class TraceExtractor:
         session_history: list[UserMessage | list[ToolExecution] | AssistantMessage] = []
         available_tools: list[ToolConfig] = []
 
-        for trace in session.traces:
-            agent_spans = self._find_agent_invocation_spans(trace)
-            tool_spans = self._find_tool_execution_spans(trace)
+        for spans in (turn for trace in session.traces for turn in self._split_turns(trace)):
+            agent_spans = self._find_agent_invocation_spans(spans)
+            tool_spans = self._find_tool_execution_spans(spans)
 
             # Determine root agent for session history
             agent_span: AgentInvocationSpan | None = None
@@ -158,13 +162,48 @@ class TraceExtractor:
 
         return evaluator_inputs
 
-    def _find_agent_invocation_spans(self, trace) -> list[AgentInvocationSpan]:
-        """Find all AgentInvocationSpans in a trace."""
-        return [span for span in trace.spans if isinstance(span, AgentInvocationSpan)]
+    def _find_agent_invocation_spans(self, spans: list[SpanUnion]) -> list[AgentInvocationSpan]:
+        """Find all AgentInvocationSpans among a trace's spans."""
+        return [span for span in spans if isinstance(span, AgentInvocationSpan)]
 
-    def _find_tool_execution_spans(self, trace) -> list[ToolExecutionSpan]:
-        """Find all ToolExecutionSpans in a trace."""
-        return [span for span in trace.spans if isinstance(span, ToolExecutionSpan)]
+    def _find_tool_execution_spans(self, spans: list[SpanUnion]) -> list[ToolExecutionSpan]:
+        """Find all ToolExecutionSpans among a trace's spans."""
+        return [span for span in spans if isinstance(span, ToolExecutionSpan)]
+
+    @staticmethod
+    def _split_turns(trace: Trace) -> list[list[SpanUnion]]:
+        """Split a trace into its turns, one per top-level agent invocation.
+
+        A trace can hold several turns, e.g. a conversation run inside `Experiment`'s task span,
+        where every agent call shares one trace. Root agents are found the way
+        `ContextUtilizationEvaluator` finds them: the parentless agents, or, when every agent keeps
+        a parent outside the trace, the agents sharing the earliest agent's parent. A root that
+        starts after the previous turn's root ended starts a new turn; one that starts while it is
+        still running (a flat multi-agent trace) stays in that turn. Spans are assigned by start
+        time, and spans before the first turn belong to it. A trace with one turn is returned whole.
+        """
+        agents = [s for s in trace.spans if isinstance(s, AgentInvocationSpan)]
+        roots = [a for a in agents if a.span_info.parent_span_id is None]
+        if not roots and (earliest := _find_root_agent_span(agents)):
+            roots = [a for a in agents if a.span_info.parent_span_id == earliest.span_info.parent_span_id]
+        roots.sort(key=lambda s: _to_aware_utc(s.span_info.start_time))
+        turn_starts: list[datetime] = []
+        turn_end: datetime | None = None
+        for root in roots:
+            start, end = _to_aware_utc(root.span_info.start_time), _to_aware_utc(root.span_info.end_time)
+            if turn_end is None or start > turn_end:
+                turn_starts.append(start)
+                turn_end = end
+            else:
+                turn_end = max(turn_end, end)
+        if len(turn_starts) <= 1:
+            return [list(trace.spans)]
+
+        turns: list[list[SpanUnion]] = [[] for _ in turn_starts]
+        for span in trace.spans:
+            index = bisect_right(turn_starts, _to_aware_utc(span.span_info.start_time)) - 1
+            turns[max(index, 0)].append(span)
+        return turns
 
     def _extract_session_level(self, session: Session) -> SessionLevelInput:
         """Extract session-level input with full history."""
@@ -172,14 +211,14 @@ class TraceExtractor:
         available_tools: list[ToolConfig] = []
         span_info: SpanInfo | None = None
 
-        for trace in session.traces:
+        for spans in (turn for trace in session.traces for turn in self._split_turns(trace)):
             tool_calls: list[ToolExecutionSpan] = []
 
-            for span in trace.spans:
+            for span in spans:
                 if isinstance(span, ToolExecutionSpan):
                     tool_calls.append(span)
 
-            for span in trace.spans:
+            for span in spans:
                 if isinstance(span, AgentInvocationSpan):
                     if not span_info:
                         span_info = span.span_info
