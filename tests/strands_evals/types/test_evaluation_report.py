@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -533,3 +534,19 @@ class TestToFileStrictJson:
 
         assert "café ☕".encode("utf-8") in file_path.read_bytes()
         assert EvaluationReport.from_file(str(file_path)).cases[0]["name"] == "café ☕"
+
+    def test_to_file_preserves_existing_file_on_write_and_replace_errors(self, tmp_path, monkeypatch):
+        """A write or replace failure leaves the previous report intact and removes any temp file."""
+        file_path = tmp_path / "report.json"
+        self._report().to_file(str(file_path))
+        original = file_path.read_bytes()
+
+        def fail_replace(src, dst):
+            raise OSError("replace failed")
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+        with pytest.raises(OSError, match="replace failed"):
+            self._report(overall_score=0.5, scores=[0.5]).to_file(str(file_path))
+
+        assert file_path.read_bytes() == original
+        assert [p.name for p in tmp_path.iterdir()] == ["report.json"]
