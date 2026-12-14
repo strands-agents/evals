@@ -553,6 +553,26 @@ def two_turns_in_one_trace():
     return Session(traces=[trace], session_id="test")
 
 
+@pytest.mark.parametrize(
+    ("gap_us", "expected_cities"),
+    [
+        (0, [["Paris", "Tokyo"], ["Paris", "Tokyo"]]),
+        (1, [["Paris"], ["Tokyo"]]),
+    ],
+)
+def test_shared_trace_needs_a_positive_gap_to_split_turns(
+    two_turns_in_one_trace: Session, gap_us: int, expected_cities: list[list[str]]
+) -> None:
+    """Rounding can make overlapping roots appear to end and start at the same time."""
+    first, second = [s for s in two_turns_in_one_trace.traces[0].spans if isinstance(s, AgentInvocationSpan)]
+    second.span_info.start_time = first.span_info.end_time + timedelta(microseconds=gap_us)
+
+    result = TraceExtractor(EvaluationLevel.SESSION_LEVEL).extract(two_turns_in_one_trace)
+
+    cities = [[e.tool_call.arguments["city"] for e in c.tool_execution_history] for c in result.session_history]
+    assert cities == expected_cities
+
+
 def test_tool_level_turns_sharing_a_trace_keep_their_own_user_prompt(two_turns_in_one_trace):
     """A later turn's tool call is judged against that turn's request, not the first one."""
     result = TraceExtractor(EvaluationLevel.TOOL_LEVEL).extract(two_turns_in_one_trace)
