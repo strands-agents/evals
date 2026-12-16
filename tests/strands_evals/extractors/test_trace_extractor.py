@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -506,3 +506,91 @@ def test_tool_level_flat_multi_agent_anchors_to_earliest_coordinator():
     assert result[0].session_history[0].content[0].text == "weather in NY and London, then the difference"
     assert result[0].tool_execution_details.agent_span_id == "coordinator"
     assert [t.name for t in result[0].available_tools] == ["ask_research", "ask_math"]
+
+
+@pytest.fixture
+def two_turns_in_one_trace():
+    """A two-turn conversation whose agent calls share one trace, as under `Experiment`'s task span.
+
+    After bridging, both turns' agent spans are parentless: their parent is the task span, which is
+    not converted. Turn 2 starts after turn 1 ended.
+    """
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def info(span_id, parent, start, end):
+        return SpanInfo(
+            session_id="test",
+            span_id=span_id,
+            parent_span_id=parent,
+            start_time=base + timedelta(seconds=start),
+            end_time=base + timedelta(seconds=end),
+        )
+
+    turn1 = AgentInvocationSpan(
+        span_info=info("turn1", None, 0, 3),
+        user_prompt="What's the weather in Paris?",
+        agent_response="Sunny in Paris.",
+        available_tools=[ToolConfig(name="get_weather")],
+    )
+    paris = ToolExecutionSpan(
+        span_info=info("paris", "turn1", 1, 2),
+        tool_call=ToolCall(name="get_weather", arguments={"city": "Paris"}),
+        tool_result=ToolResult(content="sunny"),
+    )
+    turn2 = AgentInvocationSpan(
+        span_info=info("turn2", None, 5, 8),
+        user_prompt="And in Tokyo?",
+        agent_response="Raining in Tokyo.",
+        available_tools=[ToolConfig(name="get_weather")],
+    )
+    tokyo = ToolExecutionSpan(
+        span_info=info("tokyo", "turn2", 6, 7),
+        tool_call=ToolCall(name="get_weather", arguments={"city": "Tokyo"}),
+        tool_result=ToolResult(content="raining"),
+    )
+    # Spans in the order an exporter finishes them.
+    trace = Trace(spans=[paris, turn1, tokyo, turn2], trace_id="t1", session_id="test")
+    return Session(traces=[trace], session_id="test")
+
+
+@pytest.mark.parametrize(
+    ("gap_us", "expected_cities"),
+    [
+        (0, [["Paris", "Tokyo"], ["Paris", "Tokyo"]]),
+        (1, [["Paris"], ["Tokyo"]]),
+    ],
+)
+def test_shared_trace_needs_a_positive_gap_to_split_turns(
+    two_turns_in_one_trace: Session, gap_us: int, expected_cities: list[list[str]]
+) -> None:
+    """Rounding can make overlapping roots appear to end and start at the same time."""
+    first, second = [s for s in two_turns_in_one_trace.traces[0].spans if isinstance(s, AgentInvocationSpan)]
+    second.span_info.start_time = first.span_info.end_time + timedelta(microseconds=gap_us)
+
+    result = TraceExtractor(EvaluationLevel.SESSION_LEVEL).extract(two_turns_in_one_trace)
+
+    cities = [[e.tool_call.arguments["city"] for e in c.tool_execution_history] for c in result.session_history]
+    assert cities == expected_cities
+
+
+def test_tool_level_turns_sharing_a_trace_keep_their_own_user_prompt(two_turns_in_one_trace):
+    """A later turn's tool call is judged against that turn's request, not the first one."""
+    result = TraceExtractor(EvaluationLevel.TOOL_LEVEL).extract(two_turns_in_one_trace)
+
+    assert [r.tool_execution_details.tool_call.arguments["city"] for r in result] == ["Paris", "Tokyo"]
+    tokyo_history = result[1].session_history
+    texts = [m.content[0].text for m in tokyo_history if not isinstance(m, list)]
+    assert texts == ["What's the weather in Paris?", "Sunny in Paris.", "And in Tokyo?"]
+    # Turn 1's call appears once, as history, not again as a prior call of turn 2.
+    calls = [e.tool_call.arguments["city"] for m in tokyo_history if isinstance(m, list) for e in m]
+    assert calls == ["Paris"]
+
+
+def test_session_level_turns_sharing_a_trace_get_only_their_own_tool_calls(two_turns_in_one_trace):
+    result = TraceExtractor(EvaluationLevel.SESSION_LEVEL).extract(two_turns_in_one_trace)
+
+    assert [c.user_prompt.text for c in result.session_history] == ["What's the weather in Paris?", "And in Tokyo?"]
+    assert [[e.tool_call.arguments["city"] for e in c.tool_execution_history] for c in result.session_history] == [
+        ["Paris"],
+        ["Tokyo"],
+    ]
