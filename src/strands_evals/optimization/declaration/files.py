@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
-import uuid
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 from strands import Skill
 
+from ..._file_io import write_bytes_atomically
 from ...types.optimization import Value
 from .markers import (
     Float,
@@ -807,17 +806,7 @@ def _write_text_atomically(target: Path, text: str) -> None:
     (e.g. a script's executable bit), or gets a plain write's mode when `target` doesn't exist. The
     parent folder is created, and the temp file is removed if the write fails.
     """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with temp.open("xb") as file:
-            file.write(text.encode("utf-8"))
-        if target.exists():
-            shutil.copymode(target, temp)
-        os.replace(temp, target)
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
+    write_bytes_atomically(target, text.encode("utf-8"), follow_symlinks=False)
 
 
 def _reject_constant(name: str) -> Any:
