@@ -37,7 +37,7 @@ def compose_test_prompt(
         evaluation_prompt += f"<Input>{evaluation_case.input}</Input>\n"
 
     if uses_trajectory or uses_environment_state:  # these evaluations don't require actual_output
-        if evaluation_case.actual_output:
+        if evaluation_case.actual_output is not None:
             evaluation_prompt += f"<Output>{evaluation_case.actual_output}</Output>\n"
     else:
         if evaluation_case.actual_output is None:
@@ -46,7 +46,7 @@ def compose_test_prompt(
             )
         evaluation_prompt += f"<Output>{evaluation_case.actual_output}</Output>\n"
 
-    if evaluation_case.expected_output:
+    if evaluation_case.expected_output is not None:
         evaluation_prompt += f"<ExpectedOutput>{evaluation_case.expected_output}</ExpectedOutput>\n"
 
     if uses_trajectory:  # trajectory evaluations require actual_trajectory
