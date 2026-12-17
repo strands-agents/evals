@@ -452,6 +452,33 @@ evaluator = TrajectoryEvaluator(
 
 Disclosure requires a `Session` trajectory (`actual_trajectory`): it indexes the session's spans, so a raw message list is inlined as before, and `"always"` logs a warning when it can't build an index. Disclosure replaces only the actual trajectory: a case whose overflow comes from another prompt section, such as a very large `expected_trajectory`, still exceeds the judge window. `OutputEvaluator` scores a final output without a trajectory, so it does not take a `disclosure` argument.
 
+#### Large Reference Knowledge with `KnowledgeIndex`
+
+Some rubrics check the trace against knowledge that lives outside it, such as the catalog of tools or skills the agent could have used, API specs, or policy documents. That corpus can overflow the judge for the same reason a large trace does, and the `Session` can't answer capability questions because it only holds what the run actually invoked. `KnowledgeIndex` gives any keyed corpus the same list / get / search treatment as trace disclosure, in two modes:
+
+```python
+from strands_evals.evaluators import OutputEvaluator
+from strands_evals.tools.knowledge_index import KnowledgeIndex
+from strands_evals.types import EvaluationData
+
+index = KnowledgeIndex(tool_catalog)  # {key: document text}, e.g. tool schemas by name
+
+# Mode A: retrieve-then-inject. The metric picks the keys the trace touched and
+# injects only those entries, as a bounded <Knowledge> block. One judge call.
+judged_output = f"{agent_answer}\n{index.render(keys=plan_tool_names)}"
+evaluator = OutputEvaluator(rubric="...")
+
+# Mode B: discovery. For open-ended lookups ("does any tool cover this request?"),
+# give the judge the overview plus list_entries / get_entry / search_entries.
+prompt_section, tools = index.for_judge()
+judged_output = f"{agent_answer}\n{prompt_section}"
+evaluator = OutputEvaluator(rubric="...", tools=tools)
+
+evaluator.evaluate(EvaluationData(input=user_request, actual_output=judged_output))
+```
+
+Use Mode A when the relevant keys can be read off the trace (the tools the plan called, the domains it touched): it is deterministic and costs one call. Use Mode B only when the lookup is open-ended. Both cap each return at 8,000 characters by default (`max_read_chars`) and search case-insensitively, literal by default or regex with `is_regex=True`.
+
 ### Trace-based Helpfulness Evaluation
 
 Evaluate agent helpfulness using OpenTelemetry traces with seven-level scoring:
