@@ -74,6 +74,24 @@ class SessionMapper(ABC):
         # Fallback for unexpected types
         return []
 
+    @staticmethod
+    def _epoch_to_datetime(value: int | float) -> datetime:
+        """Convert a numeric epoch (seconds, ms, us, or ns) to an aware UTC datetime."""
+        # Scale by power-of-1000 bands so post-1973 s/ms/us/ns timestamps map accurately.
+        abs_value = abs(value)
+        if abs_value >= 1e17:
+            seconds = value / 1e9
+        elif abs_value >= 1e14:
+            seconds = value / 1e6
+        elif abs_value >= 1e11:
+            seconds = value / 1e3
+        else:
+            seconds = value
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return datetime.now(timezone.utc)
+
     def parse_timestamp(self, value: Any) -> datetime:
         """Parse timestamp from various formats.
 
@@ -81,8 +99,8 @@ class SessionMapper(ABC):
         - None → current UTC time
         - datetime → converted to UTC
         - ISO 8601 string (with optional trailing Z) → parsed and normalized to UTC
-        - Numeric (int/float) nanosecond epoch → converted to UTC datetime
-        - String-encoded nanosecond epoch → converted to UTC datetime
+        - Numeric (int/float) epoch (s, ms, µs, or ns) → converted to UTC datetime
+        - ASCII digit string epoch (s, ms, µs, or ns) → converted to UTC datetime
 
         Naive datetimes and offset-less ISO strings are assumed to be UTC, not
         local time: a source emitting local timestamps is shifted by its offset.
@@ -100,12 +118,12 @@ class SessionMapper(ABC):
                 return value.replace(tzinfo=timezone.utc)
             try:
                 return value.astimezone(timezone.utc)
-            except OverflowError:
+            except (ValueError, OverflowError):
                 return datetime.now(timezone.utc)
         if isinstance(value, str):
-            if value.isdigit():
-                return datetime.fromtimestamp(int(value) / 1e9, tz=timezone.utc)
             try:
+                if value.isascii() and value.isdigit():
+                    return self._epoch_to_datetime(int(value))
                 if value.endswith("Z"):
                     value = value[:-1] + "+00:00"
                 dt = datetime.fromisoformat(value)
@@ -114,9 +132,6 @@ class SessionMapper(ABC):
                 return dt.astimezone(timezone.utc)
             except (ValueError, OverflowError):
                 return datetime.now(timezone.utc)
-        if isinstance(value, (int, float)):
-            # Handle nanoseconds
-            if value > 1e12:
-                value = value / 1e9
-            return datetime.fromtimestamp(value, tz=timezone.utc)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return self._epoch_to_datetime(value)
         return datetime.now(timezone.utc)
