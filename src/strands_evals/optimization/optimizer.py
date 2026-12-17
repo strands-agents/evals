@@ -8,12 +8,15 @@ import inspect
 import json
 import math
 import random
+import shutil
 import statistics
+import tempfile
 import threading
 import warnings
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -54,7 +57,7 @@ from .end_phase import (
     paired_ratio,
     pick,
 )
-from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn, default_rollout, make_task
+from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn, _close_built, default_rollout, make_task
 from .execution.status import classify
 from .execution.traces import TraceCapture
 from .execution.trials import TrialRunner
@@ -167,9 +170,12 @@ class Optimizer:
 
         Args:
             experiment: Supplies the cases and evaluators; it is never run itself.
-            factory: The `@tunable` agent factory. Pass this or `build_task`.
-            rollout_fn: Runs one case with a fresh agent; defaults to building the agent and invoking it
-                on `case.input`.
+            factory: The `@tunable` agent factory. Pass this or `build_task`. It is also called once for each new
+                candidate before its trials, to check that the agent builds. What that call returns, and the
+                agent the default rollout builds for each trial, is then closed with its `aclose()`, `close()` or
+                `cleanup()` method, if it has one, so return a new object from every call.
+            rollout_fn: Runs one case with a fresh agent; defaults to building the agent, invoking it on
+                `case.input`, and then closing it as the build check does.
             build_task: Returns the task for one candidate, from a `BuildContext`; needs `space`.
             space: Declared name -> marker, for `build_task`.
             objective: What to maximize or minimize.
@@ -2050,14 +2056,22 @@ class Optimizer:
         values, so the proposer isn't told they're invalid; the trials run, and are re-run, as in any outage (a
         warning once per distinct error). On the `build_task` path the agent is built inside the task, so nothing
         is checked.
+
+        What the factory returns is closed (`_close_built`) before this returns. Path-backed files are copied into
+        a temp folder that the check makes and then removes, after the close.
         """
         if self._factory is None:
             return None
+        root: Path | None = None
+        built: Any = None
         try:
-            # bind() copies path-backed files into a temp folder: in a worker thread, so other trials keep running.
-            built = (await asyncio.to_thread(self._factory.bind, candidate.values))()
-            if inspect.isawaitable(built):
-                await built
+            if self._space._copies_files:
+                root = Path(tempfile.mkdtemp(prefix="strands-evals-candidate-"))
+            workspace = None if root is None else root / "optimization_files"
+            # bind() copies path-backed files into `workspace`, in a worker thread so other trials keep running.
+            bound = await _to_thread_shielded(self._factory.bind, candidate.values, workspace=workspace)
+            made = bound()
+            built = await made if inspect.isawaitable(made) else made
         except _FactoryArgumentError:
             return None
         except Exception as error:  # noqa: BLE001 - any other failure to build makes the candidate invalid
@@ -2073,6 +2087,12 @@ class Optimizer:
                     )
                 return None
             return f"the agent can't be built: {type(error).__name__}: {error}"
+        finally:
+            try:
+                await _close_built(built, f"candidate_id=<{candidate.id}>")
+            finally:
+                if root is not None:
+                    await _to_thread_shielded(shutil.rmtree, root, ignore_errors=True)
         return None
 
     async def _task_for(self, candidate: Candidate) -> TaskFn:
@@ -2511,6 +2531,22 @@ async def _gather_or_cancel(awaitables: Sequence[Any]) -> list[Any]:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+async def _to_thread_shielded(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """`asyncio.to_thread(fn, *args, **kwargs)`, but a cancellation waits for `fn` to return before it propagates.
+
+    A worker thread can't be stopped, so this keeps the caller's cleanup (removing a folder `fn` writes into)
+    from starting before `fn` returns, and a call still queued for a thread is never dropped. A second
+    cancellation during that wait propagates at once, so the caller's cleanup may then start before `fn` returns.
+    """
+    running = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await asyncio.shield(running)
         raise
 
 

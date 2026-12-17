@@ -12,6 +12,7 @@ from opentelemetry.sdk.trace import TracerProvider as SDKTracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from strands import Agent, tool
 from strands.multiagent import Swarm
+from strands.tools import ToolProvider
 from strands.types.exceptions import EventLoopException, ModelThrottledException
 
 from strands_evals import Case, Experiment
@@ -81,6 +82,69 @@ async def test_default_rollout_builds_a_fresh_agent_each_time():
 
     assert len(built) == 2
     assert built[0] is not built[1]
+
+
+class _Provider(ToolProvider):
+    """A tool provider with no tools that records its consumers, as an MCP client counts them."""
+
+    def __init__(self):
+        self.consumers, self.added = set(), 0
+
+    async def load_tools(self, **kwargs):
+        return []
+
+    def add_consumer(self, consumer_id, **kwargs):
+        self.consumers.add(consumer_id)
+        self.added += 1
+
+    def remove_consumer(self, consumer_id, **kwargs):
+        self.consumers.discard(consumer_id)
+
+
+async def test_default_rollout_removes_its_agent_from_its_tool_providers():
+    provider, built = _Provider(), []
+
+    def build():
+        agent = Agent(model=ScriptedModel(["x"]), tools=[provider], callback_handler=None)
+        built.append(agent)  # kept alive, so only an explicit cleanup() can remove the consumer
+        return agent
+
+    out = await default_rollout(build, _case())
+
+    assert out["output"].strip() == "x"
+    assert len(built) == 1 and provider.added == 1
+    assert provider.consumers == set()
+
+
+async def test_default_rollout_closes_its_agent_when_the_invocation_raises():
+    closed = []
+
+    class Breaks:
+        async def invoke_async(self, prompt):
+            raise RuntimeError("model down")
+
+        async def aclose(self):
+            closed.append("aclose")
+
+    with pytest.raises(RuntimeError, match="model down"):
+        await default_rollout(Breaks, _case())
+
+    assert closed == ["aclose"]
+
+
+async def test_default_rollout_keeps_its_output_when_the_close_raises(caplog):
+    class CloseFails:
+        async def invoke_async(self, prompt):
+            return "answer"
+
+        def close(self):
+            raise RuntimeError("connection already closed")
+
+    with caplog.at_level(logging.WARNING, logger="strands_evals.optimization.execution.rollout"):
+        out = await default_rollout(CloseFails, _case("case-7"))
+
+    assert out == {"output": "answer"}
+    assert "case=<case-7>" in caplog.text and "connection already closed" in caplog.text
 
 
 # make_task

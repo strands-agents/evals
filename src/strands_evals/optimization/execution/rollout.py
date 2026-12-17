@@ -28,6 +28,9 @@ from .traces import ATTEMPT_SPAN, FACTORY_AGENT, FACTORY_TAGGED, ROLLOUT_SPAN, S
 
 logger = logging.getLogger(__name__)
 
+# What the agent factory built is closed with the first of these methods that its type defines.
+_CLOSE_METHODS = ("aclose", "close", "cleanup")
+
 TaskFn = Callable[[Case], Any]
 RolloutFn = Callable[[Callable[..., Any], Case], Any]
 EnvironmentFn = Callable[
@@ -108,17 +111,46 @@ class TrialLog:
 
 
 async def default_rollout(agent_factory: Callable[..., Any], case: Case) -> dict[str, Any]:
-    """Build an agent and return `{"output": str(await agent.invoke_async(case.input))}`.
+    """Build an agent and return `{"output": str(await agent.invoke_async(case.input))}`, then close the agent.
 
     The factory runs once per attempt, so models it builds should share one `boto3.Session` rather than
-    each make their own (see `Optimizer`).
+    each make their own (see `Optimizer`). The agent is closed (`_close_built`) whether or not the invocation
+    raised, so a Strands `Agent` is removed from its tool providers (an MCP client stops when its last
+    consumer is removed). Evaluators read the trial's spans and the returned output, never the agent.
 
     Args:
         agent_factory: Builds a fresh agent; called with no arguments.
         case: The case to run.
     """
     agent = agent_factory()
-    return {"output": str(await agent.invoke_async(case.input))}
+    try:
+        return {"output": str(await agent.invoke_async(case.input))}
+    finally:
+        await _close_built(agent, f"case=<{case.name}>")
+
+
+async def _close_built(built: Any, context: str) -> None:
+    """Close what the agent factory built, with the first of `_CLOSE_METHODS` that its type defines.
+
+    Called by the build check and by `default_rollout`. Of these, a Strands `Agent` defines only `cleanup()`,
+    which removes the agent from its tool providers (an MCP client stops when its last consumer is removed).
+    Only a method the type defines counts, so a `__getattr__` proxy such as a `MagicMock`, or an attribute set
+    on the instance alone, is never called. The method runs on the event loop, and an awaitable it returns is
+    awaited. A dict, list or tuple defines none of these methods, so nothing in it is closed, since its values
+    may be resources the factory shares across agents. An error while closing is logged as a warning, with
+    `context` (log fields such as `case=<name>`), and never raised.
+    """
+    method = next((name for name in _CLOSE_METHODS if callable(getattr(type(built), name, None))), None)
+    if method is None:
+        return
+    try:
+        result = getattr(built, method)()
+        if inspect.isawaitable(result):
+            await result
+    except Exception as error:  # noqa: BLE001 - a failed close changes no result
+        logger.warning(
+            "%s, method=<%s>, error=<%s> | failed to close the agent the factory built", context, method, error
+        )
 
 
 def make_task(
