@@ -42,6 +42,24 @@ def test_exact_match_scorer_uneven_match_2():
     assert exact_match_scorer(actual, expected) == 1 / 3
 
 
+def test_exact_match_scorer_empty_actual():
+    """Test exact match with empty actual"""
+    actual = []
+    expected = ["step1", "step2", "step3"]
+    assert exact_match_scorer(actual, expected) == 0
+
+
+def test_exact_match_scorer_empty_expected():
+    """Test exact match with empty expected"""
+    actual = ["step1", "step2", "step3"]
+    expected = []
+    assert exact_match_scorer(actual, expected) == 1
+
+
+def test_exact_match_scorer_both_empty() -> None:
+    assert exact_match_scorer([], []) == 1.0
+
+
 def test_in_order_match_scorer_perfect_order():
     """Test in-order match with perfect order"""
     actual = ["step1", "step2", "step3"]
