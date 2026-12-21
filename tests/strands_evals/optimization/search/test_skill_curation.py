@@ -555,10 +555,15 @@ async def test_a_skill_the_agent_loaded_can_be_renamed_or_folded(billing_space, 
             [],
             {"file optimize/", "retire billing"},
         ),
+        (  # a fold written as a file where the update/ folder belongs
+            write("update", skill_text("triage", "Do the thing.\n" + BILLING)),
+            [],
+            {"file update", "retire billing"},
+        ),
         # A refused edit that holds nothing of billing's: the retirement stands.
         (write("create/refunds/SKILL.md", COPIED), ["billing"], {"create refunds"}),
     ],
-    ids=["carried", "misplaced", "unrelated"],
+    ids=["carried", "misplaced", "a-file-for-update", "unrelated"],
 )
 async def test_a_retirement_is_undone_only_when_a_dropped_edit_carried_the_skills_text(
     billing_space, edit, retired, dropped

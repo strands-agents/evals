@@ -430,8 +430,8 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
     `skill.md`, or a `SKILL.md` that can't be read: a folder, a dangling symlink), a folder other than `create/`,
     `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a skill written at the top), a `create` or
     `update` that is a file, and anything named `retire*` but a `retire.txt` file (`retire.json`, a `retire.txt`
-    folder). The texts are those of a file where a skill's folder belongs, a `skill.md`, and a `SKILL.md` in a
-    folder that isn't read: `_apply` checks them for a retired skill's text.
+    folder). The texts are those of a file where a skill's folder (or the `create/` or `update/` folder) belongs, a
+    `skill.md`, and a `SKILL.md` in a folder that isn't read: `_apply` checks them for a retired skill's text.
     """
     decisions: dict[str, dict[str, str]] = {"retire": {}, "update": {}, "create": {}}
     unread: dict[str, str] = {}
@@ -463,6 +463,7 @@ def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str
         if name in ("create", "update"):
             if not os.path.isdir(path):  # a file where the folder belongs: read above only as a folder
                 unread[f"file {name}"] = f"a file; {name}/ is a folder holding <skill-name>/{_SKILL_FILE}"
+                misplaced.append(path)
             continue
         if os.path.isdir(path) and name != "findings":
             inside = [os.path.join(path, _SKILL_FILE), *(os.path.join(path, c, _SKILL_FILE) for c in os.listdir(path))]
