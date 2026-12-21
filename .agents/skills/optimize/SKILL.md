@@ -90,7 +90,7 @@ Option 2 uses the `strands-evals` skill (its experiment generator, or cases writ
 
 ### 2. Knobs: what may change
 
-Skip this step with a tunable factory (step 1): its markers already say what may change. Still give the Reflection warning under **Rules** when one of them is a text marker (`TextValue`, `FileText`, `SkillLibrary`, `tool_descriptions`, or a `JsonField` with no `Int`, `Float`, or `OneOf` on a string, array, object, or null field).
+Skip this step with a tunable factory (step 1): its markers already say what may change. Still give the shell warning under **Rules** when one of them is a text marker (`TextValue`, `FileText`, `SkillLibrary`, `tool_descriptions`, or a `JsonField` with no `Int`, `Float`, or `OneOf` on a string, array, object, or null field) or a `DynamicSkillLibrary`.
 
 **Another framework** (step 1): offer as knobs the plain values (a string or number literal) that the calls building `agent` pass and that shape its answers. Find each argument's name from the call and the callable's signature (`"$PY" -c "import inspect, <module>; print(inspect.signature(<module>.<name>))"`), or the framework's documentation, not from memory. The common ones:
 
@@ -115,23 +115,25 @@ Otherwise, read the agent's `create_harness(...)` or `createHarness(...)` call a
 
 **Switch each on or off.** For a list the agent loads, offer to switch its entries on or off one by one, never the whole list at once. That covers the skills (each skill folder), the tools, the built-in tools (unset: shell, read, write, edit, web_fetch, web_search, programmatic_tool_caller, subagent), the built-in plugins (unset: environment in Python; todos and environment in TypeScript), the plugins, and the MCP servers when the call writes them by name. Name the entries in the knob's line. An entry set in code that can't be named (ex. a tool without a name) can't be switched; with many entries, say that each switch is one more setting to search, so a larger budget helps.
 
-**Skills and tools** can also have their text rewritten by the proposer model; never write a new skill or tool, create a skills folder, or add skills to the call:
+**Skills and tools** can also have their text rewritten by the proposer model, and a skills folder can be curated (the optimizer may add and retire skills in its copies); never write a new skill or tool yourself, create a skills folder, or add skills to the call:
 
 - **Skill wording** (each skill's `SKILL.md`) needs one local skills folder holding at least one skill: `skills` written as a folder path, or a list of one. In Python, an unset `skills` (or `True`) also counts when `<project>/.agent/skills` holds a skill; in TypeScript it doesn't.
+- **Skill curation** (the skill curator may also write new skills and retire ones whose advice is wrong) needs the same local skills folder as skill wording, which may hold no skill yet when the call already points at it. Only `SKILL.md` files are written: a revised skill keeps its other files, and a new one holds only its `SKILL.md`. It can't be combined with switching skills or with rewriting only some of them.
 - **Switching skills** needs skills the agent actually loads: a folder as above, other sources (ex. URLs), or an unset `skills` (or `True`) with skills in `<project>/.agent/skills`. With none, say "skills: none attached" in the not-tunable line.
 - **Tool descriptions**, Python only: the built-in tools the agent loads and tools in the call's `tools` written as `@tool` functions (or other tools whose description can be set); not MCP servers' tools.
 
-When the user picks skills, or tools or built-in tools, and their text can be rewritten, ask this follow-up before step 3, once for skills and once for tools (for skills in TypeScript, without option 3: one run can't do both there):
+When the user picks skills, or tools or built-in tools, and their text can be rewritten, ask this follow-up before step 3, once for skills and once for tools (for skills in TypeScript, without option 3: one run can't do both there; for tools, without option 4):
 
 ```text
 How may the optimizer change the skills?
 1. Rewrite their wording (Default): the proposer model rewrites each skill's instructions; the skills stay on
 2. Switch each one on or off: try the agent with some of its skills left out
 3. Both: rewrite their wording, and also try leaving some out
-4. Your own: for example, "rewrite only the geo skill"
+4. Curate the library: rewrite them, and also let the optimizer add new skills and retire ones that hurt
+5. Your own: for example, "rewrite only the geo skill"
 ```
 
-For tools, it reads "descriptions" and "what each tool says it does" (ex. "rewrite only the lookup tool's description"). With only switching possible, the knob reads ex. "skills: switch each on or off (geo, maps); now all on" and the follow-up isn't asked. Rewriting, alone or with switching, is a text knob (see **Rules**).
+For tools, it reads "descriptions" and "what each tool says it does" (ex. "rewrite only the lookup tool's description"). With only switching possible, the knob reads ex. "skills: switch each on or off (geo, maps); now all on" and the follow-up isn't asked. Rewriting, alone or with switching, is a text knob, and curation needs the same warning (see **Rules**).
 
 **Effort levels** depend on the model: offer auto, low, medium, and high, which most models accept, and take others through "Your own". Say that a level the model doesn't offer makes its trials fail and spends their rollouts. Effort isn't tunable when the model is a model instance rather than an id string: the harness ignores effort for those.
 
@@ -145,7 +147,7 @@ What may the optimizer change? Pick any (ex. "1, 3").
 4. prompt caching: auto, on, or off; now on
 5. context manager: auto, agentic, or off; now auto
 6. background tasks: on or off; now off
-7. skills: rewrite their wording, or switch each on or off (geo, maps); now all on
+7. skills: rewrite their wording, switch each on or off, or curate the library (geo, maps); now all on
 8. tools: rewrite their descriptions, or switch each on or off (lookup, search); now all on
 9. built-in tools: rewrite their descriptions, or switch each on or off (shell, read, write, edit, web_fetch, web_search, programmatic_tool_caller, subagent); now all on
 10. Your own: for example, "only the instructions and effort low or medium"
@@ -156,19 +158,20 @@ A choice the user narrows (ex. "effort low or medium") always keeps the current 
 
 **Defaults**: the instructions, or the system prompt when the agent passes one. When the request is about cost, length, or speed, effort, prompt caching, and the context manager are defaults too. A model choice is a default only with model ids the user named.
 
-**Rules.** At least one knob is tuned. When a text knob is tuned, warn: Reflection, the proposer, writes shell commands and runs them on this machine with the user's environment, credentials, and network. It is not a sandbox, and text in the cases can carry prompt injection. Run it in a container or VM that has only the credentials the run needs.
+**Rules.** At least one knob is tuned. When a text knob is tuned or the skills are curated, warn: Reflection (and the skill curator, when curating), the proposer, writes shell commands and runs them on this machine with the user's environment, credentials, and network. It is not a sandbox, and text in the cases can carry prompt injection. Run it in a container or VM that has only the credentials the run needs.
 
 **Build, Python.** Each knob is one entry of `MARKERS` in `$F/tunable_agent.py` (step 7), named as the call names the argument, and each switch one entry of `SWITCHES`; `CURRENT` holds each plain knob's value in the call:
 
 - Instructions: `"instructions": TextValue(default=CURRENT["instructions"])`, with `""` when the call sets none (the harness treats both alike). The system prompt: `"system_prompt": TextValue(default=CURRENT["system_prompt"])`.
 - A choice: `OneOf(...)` over its options, the current value among them, ex. `"effort": OneOf("auto", "low", "high", default=CURRENT["effort"])`, for `model`, `effort`, `caching`, `context_manager` (its off is `False`), or `background_tasks`. For an argument the call leaves out, use `None` for the model and background tasks.
 - Skill wording: `"skills": SkillLibrary("<absolute skills folder>")` (a relative folder in the call is taken from the project folder), with `only=("geo",)` for named skills.
+- Skill curation: `"skills": DynamicSkillLibrary("<absolute skills folder>")` instead, with no `only=` and no skill switches.
 - Each switch: `"<parameter>": ("<argument>", "<entry name>")` in `SWITCHES`, ex. `"skill_geo": ("skills", "geo")` or `"builtin_shell": ("builtin_tools", "shell")`, with a parameter name that is a Python identifier. An entry's name is a skill's folder name, a built-in's name, a tool's name, a plugin's `name` (else its class name), or an MCP server's key.
 - Tool descriptions: the tools' names in `DESCRIBED`, built-in (ex. `"read"`) or the agent's own, ex. `DESCRIBED = ("lookup", "search")`, or `()` when none.
 
 **Build, another framework.** Each knob is one entry of `KNOBS` in `$F/framework_agent.py` (step 7) and one marker of the same name in `MARKERS`, in the shape the asset's `Edit:` comments show; the callable is named as the file imports it (ex. `from agents import Agent` is `agents:Agent`). `<call>` counts from 0 in the order Python makes them: a call written inside another call's arguments comes first (ex. in `Agent(name="triage", handoffs=[Agent(name="billing")])` the billing agent is call 0), and a call made while a module is imported (not in a function the file calls) doesn't count. `<current value>` is what that call passes, or the argument's default when it passes nothing; every build checks it, so a wrong call number fails the probe. Markers: `TextValue` for a text, `OneOf(<current>, <ids to try>..., default=...)` for a choice, `Int` or `Float(<low>, <high>, default=...)` for a number with the current value inside, each with `default=KNOBS["<knob>"][3]`. The callable must be one the file imports from a module: a class the file defines itself (ex. `class SupportAgent(Agent)`) can't be swapped, so a value it passes on can't be tuned; name it in the not-tunable line.
 
-**Build, TypeScript.** Each knob is a `--tune` over an argument of the call, named as the call names it (ex. `--tune systemPrompt`, `contextManager`, `backgroundTasks`). The instructions are tuned unless `--no-tune-instructions` is passed. A choice is `--tune 'OPTION=JSON_LIST'` with a list that includes the current value, for `model`, `effort`, `caching`, `contextManager` (its off is `false`), or `backgroundTasks`, ex. `--tune 'effort=["auto","low","high"]'`. For a model the call leaves out, use the harness's default model id (ex. `bedrock/global.anthropic.claude-opus-5`). Skill wording is `--tune skills` (the call's folder, read from the project folder). TypeScript has no separate switch per entry: switching is one choice among sets of entries, `--tune 'OPTION=JSON_LIST'` whose options are lists, the call's own list first, for `builtinTools`, `builtinPlugins`, or `skills` (a skills folder as the list of its skill subfolders, ex. `--tune 'skills=[["./skills/geo","./skills/maps"],["./skills/geo"],["./skills/maps"],[]]'`). With at most 4 entries, offer every set; with more, the full set and each set with one entry left out. Say that in TypeScript the search picks among these sets rather than switching each entry freely. Tools and plugins written in code can't be switched there.
+**Build, TypeScript.** Each knob is a `--tune` over an argument of the call, named as the call names it (ex. `--tune systemPrompt`, `contextManager`, `backgroundTasks`). The instructions are tuned unless `--no-tune-instructions` is passed. A choice is `--tune 'OPTION=JSON_LIST'` with a list that includes the current value, for `model`, `effort`, `caching`, `contextManager` (its off is `false`), or `backgroundTasks`, ex. `--tune 'effort=["auto","low","high"]'`. For a model the call leaves out, use the harness's default model id (ex. `bedrock/global.anthropic.claude-opus-5`). Skill wording is `--tune skills` (the call's folder, read from the project folder), and skill curation `--tune skills=dynamic` instead (not with `--tune skills` or a choice of skill sets). TypeScript has no separate switch per entry: switching is one choice among sets of entries, `--tune 'OPTION=JSON_LIST'` whose options are lists, the call's own list first, for `builtinTools`, `builtinPlugins`, or `skills` (a skills folder as the list of its skill subfolders, ex. `--tune 'skills=[["./skills/geo","./skills/maps"],["./skills/geo"],["./skills/maps"],[]]'`). With at most 4 entries, offer every set; with more, the full set and each set with one entry left out. Say that in TypeScript the search picks among these sets rather than switching each entry freely. Tools and plugins written in code can't be switched there.
 
 A tunable factory, the user's or the skill's, takes no `--tune` and no `--no-tune-instructions` (the optimizer refuses both).
 
@@ -302,7 +305,7 @@ The default rows:
 - Sureness: `--feasibility-threshold X`, only when it isn't 0.9.
 - Crashes: nothing by default, `--agent-failure-score none` to leave crashed runs out, `--agent-failure-score X` for a score.
 - Pick: nothing by default; X% sure writes `final_pick` into the hooks file (step 7) with `q = 1 - X` (ex. 75% is 0.25) and N the finalists, and passes `--final-pick "<hooks file>:final_pick"`.
-- Proposer model: `--reflection-model MODEL_ID` (default Bedrock `global.anthropic.claude-sonnet-5-5`), and its limits `--reflection-max-tokens N` (default the model's known limit, at most 32000), `--reflection-model-attempts N` (8) and `--reflection-max-retry-delay SECONDS` (240), each only when the user asks and a text knob is tuned (or the factory has a text marker).
+- Proposer model: `--reflection-model MODEL_ID` (default Bedrock `global.anthropic.claude-sonnet-5-5`), and its limits `--reflection-max-tokens N` (default the model's known limit, at most 32000), `--reflection-model-attempts N` (8) and `--reflection-max-retry-delay SECONDS` (240), each only when the user asks and a text knob is tuned (or the factory has a text marker). The skill curator's model: `--curation-model MODEL_ID` (same default), only when the user asks and the skills are curated (or the factory has a `DynamicSkillLibrary`); the `--reflection-*` limits don't reach it.
 
 The command is step 7's **Start**, with the flags of the **Build** notes of steps 2 to 6 and `--seed 0` after `--rich`.
 
@@ -375,7 +378,7 @@ The report is `$F/summary.txt`, the optimizer's own summary: why the search stop
 
 A run can exit 0 before its test check ran: skipped because the budget couldn't afford it, or waiting to re-run trials that hit infrastructure failures (ex. throttling). `jq -r '.test_reason // "done"' "<RUN_DIR>/result.json"` prints `done`, or why the test check didn't fully run. When it isn't `done`, tell the user in plain words: what ships is final; when the reason is the budget or trials waiting to re-run, resuming the run can still run the test check, with more rollouts allowed when the budget was the reason.
 
-Nothing in the user's project changes. `<RUN_DIR>/best.diff` holds each changed text (ex. `instructions`) as a diff under its option name, and `<RUN_DIR>/best.values.json` each changed choice as `{"old": ..., "new": ...}`. A skill's rewritten wording is under its `SKILL.md` path in the skills folder, a factory's changed `JsonField` (a number or choice included) is a hunk on its JSON file's path in `best.diff` and under its key in `best.values.json`, and a switch turned off (ex. `skill_maps` false) means leaving that entry out of the call's list. Apply them to the agent's `create_harness` or `createHarness` call (and its skill and JSON files), or for another framework to the calls `KNOBS` names, only when the user asks, and suggest evaluating the agent again after.
+Nothing in the user's project changes. `<RUN_DIR>/best.diff` holds each changed text (ex. `instructions`) as a diff under its option name, and `<RUN_DIR>/best.values.json` each changed choice as `{"old": ..., "new": ...}`. A skill's rewritten wording is under its `SKILL.md` path in the skills folder (with curation, a new skill is an added `SKILL.md` and a retired one a deleted `SKILL.md`, so applying it adds or removes that skill's folder), a factory's changed `JsonField` (a number or choice included) is a hunk on its JSON file's path in `best.diff` and under its key in `best.values.json`, and a switch turned off (ex. `skill_maps` false) means leaving that entry out of the call's list. Apply them to the agent's `create_harness` or `createHarness` call (and its skill and JSON files), or for another framework to the calls `KNOBS` names, only when the user asks, and suggest evaluating the agent again after.
 
 ## Resuming a run
 
