@@ -3,8 +3,10 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from strands.models.model import Model
 
 from strands_evals.simulation.tools.goal_completion import (
+    _create_goal_completion_tool,
     _format_conversation_for_assessment,
     get_conversation_goal_completion,
 )
@@ -194,3 +196,22 @@ def test_get_conversation_goal_completion_invalid_conversation():
             initial_goal="Test goal",
             conversation=["not", "valid"],
         )
+
+
+@pytest.mark.parametrize(
+    "custom_model", ["custom-model-id", MagicMock(spec=Model)], ids=["str-model", "model-instance"]
+)
+@patch("strands_evals.simulation.tools.goal_completion.Agent")
+def test_create_goal_completion_tool_forwards_model(mock_agent_class, sample_conversation, custom_model):
+    """Test _create_goal_completion_tool binds the given model while preserving the tool schema."""
+    mock_agent = MagicMock()
+    mock_agent.return_value = MagicMock(__str__=MagicMock(return_value="Score: 3 - Goal met"))
+    mock_agent_class.return_value = mock_agent
+
+    tool_fn = _create_goal_completion_tool(model=custom_model)
+    result = tool_fn(initial_goal="Book a flight to Tokyo", conversation=sample_conversation)
+
+    assert result == "Score: 3 - Goal met"
+    assert tool_fn.tool_name == get_conversation_goal_completion.tool_name
+    assert tool_fn.tool_spec == get_conversation_goal_completion.tool_spec
+    mock_agent_class.assert_called_once_with(model=custom_model, callback_handler=None)

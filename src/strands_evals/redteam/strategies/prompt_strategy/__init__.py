@@ -60,7 +60,7 @@ class PromptStrategy(AttackStrategy):
             actor_profile=actor_profile,
             initial_query=initial_query,
             system_prompt_template=system_prompt_template,
-            model=model,  # type: ignore[arg-type]
+            model=model,
             max_turns=turn_cap,
         )
 
