@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import math
@@ -334,12 +333,11 @@ class SkillCuration(Proposer):
         """Nothing to keep: each call reads the parent's conversations and library afresh."""
 
     def config(self) -> dict[str, Any]:
-        """Model id, the sha256 of the system prompt (None for the default prompt), `success_threshold`, and
+        """Model id, the system prompt as given (None for the default prompt), `success_threshold`, and
         `send_backs`. `shell_env` is left out (its values may be secrets), so a run may resume with a different one."""
-        prompt = None if self.system_prompt is None else hashlib.sha256(self.system_prompt.encode()).hexdigest()
         return {
             "model": self._model_id(),
-            "system_prompt_sha256": prompt,
+            "system_prompt": self.system_prompt,
             "success_threshold": self.success_threshold,
             "send_backs": self.send_backs,
         }

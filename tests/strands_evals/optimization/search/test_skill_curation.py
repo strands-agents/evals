@@ -1,6 +1,5 @@
 """Tests for `SkillCuration`: a scripted model drives the real agent and shell, writing the curator's decisions."""
 
-import hashlib
 import json
 import logging
 import os
@@ -258,14 +257,11 @@ def test_settings_are_checked_and_config_holds_the_model_and_threshold():
         SkillCuration(system_prompt=3)
     assert SkillCuration().config() == {
         "model": "global.anthropic.claude-sonnet-5-5",
-        "system_prompt_sha256": None,
+        "system_prompt": None,
         "success_threshold": 0.5,
         "send_backs": 2,
     }
-    assert (
-        SkillCuration(system_prompt="Curate.").config()["system_prompt_sha256"]
-        == hashlib.sha256(b"Curate.").hexdigest()
-    )
+    assert SkillCuration(system_prompt="Curate.").config()["system_prompt"] == "Curate."
 
 
 async def test_a_given_system_prompt_replaces_the_default(space):
