@@ -4,6 +4,10 @@ from ...types.evaluation import EvaluationData, EvaluationOutput, InputT, Output
 from ..evaluator import Evaluator
 
 
+def _no_output_result() -> list[EvaluationOutput]:
+    return [EvaluationOutput(score=0.0, test_pass=False, reason="no actual_output provided")]
+
+
 class Equals(Evaluator[InputT, OutputT]):
     """Checks if actual_output equals an expected value."""
 
@@ -12,6 +16,8 @@ class Equals(Evaluator[InputT, OutputT]):
         self.value = value
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
+        if evaluation_case.actual_output is None:
+            return _no_output_result()
         expected = self.value if self.value is not None else evaluation_case.expected_output
         match = evaluation_case.actual_output == expected
         return [
@@ -35,6 +41,8 @@ class Contains(Evaluator[InputT, OutputT]):
         self.case_sensitive = case_sensitive
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
+        if evaluation_case.actual_output is None:
+            return _no_output_result()
         actual = str(evaluation_case.actual_output)
         target = self.value
         if not self.case_sensitive:
@@ -62,6 +70,8 @@ class StartsWith(Evaluator[InputT, OutputT]):
         self.case_sensitive = case_sensitive
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
+        if evaluation_case.actual_output is None:
+            return _no_output_result()
         actual = str(evaluation_case.actual_output)
         target = self.value
         if not self.case_sensitive:
