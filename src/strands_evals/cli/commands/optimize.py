@@ -11,12 +11,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .._common import EXIT_BAD_INPUT, EXIT_OK, EXIT_RUNTIME_ERROR, emit_error, resolve_format
+from .._common import EXIT_BAD_INPUT, EXIT_INTERRUPTED, EXIT_OK, EXIT_RUNTIME_ERROR, emit_error, resolve_format
 
 if TYPE_CHECKING:
     from ...optimization import OptimizationResult
-
-EXIT_INTERRUPTED = 130  # 128 + SIGINT, as shells report Ctrl-C
 
 # The optimizer is imported inside each subcommand, never at module level: `strands-evals` imports every command at
 # startup, and `strands_evals.optimization` needs the `optimization` extra.
