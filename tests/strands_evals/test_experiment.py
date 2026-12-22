@@ -240,6 +240,20 @@ async def test_experiment__run_task_async_with_async_task():
     assert evaluation_context.expected_output == "world"
 
 
+async def test_run_evaluations_async_awaits_callable_instance():
+    class AsyncTask:
+        async def __call__(self, case):
+            await asyncio.sleep(0)
+            return {"output": case.input}
+
+    experiment = Experiment(cases=[Case(input="hello")], evaluators=[Equals(value="hello")])
+
+    report = await asyncio.wait_for(experiment.run_evaluations_async(AsyncTask()), timeout=2)
+
+    assert report.scores == [1.0]
+    assert report.test_passes == [True]
+
+
 def test_experiment_run_evaluations(mock_evaluator):
     """Test complete evaluation run"""
     cases = [
