@@ -102,8 +102,12 @@ class TestOutcomeFor:
     def test_a_cli_that_could_not_do_its_work_failed(self, exit_code: int):
         assert _usage.outcome_for(exit_code) == "failed"
 
+    # `optimize` catches Ctrl-C to say how to resume, so the interrupt reaches `main` as an exit code.
+    def test_a_ctrl_c_that_a_subcommand_caught_was_interrupted(self):
+        assert _usage.outcome_for(_common.EXIT_INTERRUPTED) == "interrupted"
+
     def test_an_exit_code_no_one_mapped_failed(self):
-        assert _usage.outcome_for(130) == "failed"
+        assert _usage.outcome_for(64) == "failed"
 
     def test_an_exit_code_never_reports_an_outcome_the_server_rejects(self):
         for exit_code in range(-1, 256):
@@ -257,6 +261,7 @@ class TestMainReports:
             (_common.EXIT_FAILURES, "completed"),
             (_common.EXIT_BAD_INPUT, "failed"),
             (_common.EXIT_RUNTIME_ERROR, "failed"),
+            (_common.EXIT_INTERRUPTED, "interrupted"),
         ],
     )
     def test_a_subcommand_that_ends_reports_its_name_and_its_outcome(

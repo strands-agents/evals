@@ -47,12 +47,14 @@ COMMANDS: frozenset[str] = frozenset({"validate", "report", "diagnose", "run", "
 OUTCOMES: frozenset[str] = frozenset({"completed", "failed", "interrupted", "started"})
 
 # `EXIT_FAILURES` means the evaluation found failures, which is a working CLI, so it reports `completed` like
-# `EXIT_OK`. Only a code that says the CLI itself could not do its work reports `failed`.
+# `EXIT_OK`. Only a code that says the CLI itself could not do its work reports `failed`. `EXIT_INTERRUPTED` is a
+# subcommand that caught its own Ctrl-C, so it reports what `main` reports for a `KeyboardInterrupt`.
 _OUTCOME_BY_EXIT_CODE: dict[int, str] = {
     _common.EXIT_OK: "completed",
     _common.EXIT_FAILURES: "completed",
     _common.EXIT_BAD_INPUT: "failed",
     _common.EXIT_RUNTIME_ERROR: "failed",
+    _common.EXIT_INTERRUPTED: "interrupted",
 }
 
 _OS_FAMILIES: dict[str, str] = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}
@@ -108,8 +110,8 @@ def outcome_for(exit_code: int) -> str:
         exit_code: The code `_common.run_command` returned.
 
     Returns:
-        `completed` when the CLI did its work, whatever the evaluation found, and `failed`
-        when the CLI itself could not finish.
+        `completed` when the CLI did its work, whatever the evaluation found, `interrupted`
+        when a Ctrl-C ended it, and `failed` when the CLI itself could not finish.
     """
     return _OUTCOME_BY_EXIT_CODE.get(exit_code, "failed")
 
