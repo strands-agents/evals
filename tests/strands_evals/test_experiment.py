@@ -2636,5 +2636,7 @@ async def test_run_evaluations_async_rejects_non_positive_max_workers(max_worker
     experiment = Experiment(cases=[Case(input="x")], evaluators=[Equals(value="x")])
 
     with pytest.raises(ValueError, match="max_workers must be at least 1"):
-        await experiment.run_evaluations_async(lambda case: "x", max_workers=max_workers)
-
+        await asyncio.wait_for(
+            experiment.run_evaluations_async(lambda case: "x", max_workers=max_workers),
+            timeout=1,
+        )
