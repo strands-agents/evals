@@ -742,6 +742,9 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
             A single EvaluationReport flattened across every evaluator. Each row in `cases` carries
             an `evaluator` key naming which evaluator produced it.
         """
+        if max_workers < 1:
+            raise ValueError("max_workers must be at least 1")
+
         self._validate_evaluator_names()
 
         if evaluation_data_store is not None:

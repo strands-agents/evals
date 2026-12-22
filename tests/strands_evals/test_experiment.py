@@ -2629,3 +2629,12 @@ def test_importing_strands_evals_leaves_the_root_logger_level_alone():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
 
     assert result.stdout.strip() == str(logging.ERROR)
+
+
+@pytest.mark.parametrize("max_workers", [0, -1])
+async def test_run_evaluations_async_rejects_non_positive_max_workers(max_workers):
+    experiment = Experiment(cases=[Case(input="x")], evaluators=[Equals(value="x")])
+
+    with pytest.raises(ValueError, match="max_workers must be at least 1"):
+        await experiment.run_evaluations_async(lambda case: "x", max_workers=max_workers)
+
