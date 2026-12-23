@@ -12,9 +12,16 @@ name: "Release"
 on:
   workflow_dispatch:
     inputs:
+      bump:
+        description: 'Version bump.'
+        required: false
+        default: patch
+        type: choice
+        options: [patch, minor, major]
       version:
-        description: 'Explicit version, e.g. 1.4.0 (no leading v, no prefix).'
-        required: true
+        description: 'Optional version override, e.g. 1.4.0 (no leading v, no prefix).'
+        required: false
+        default: ''
         type: string
       sha:
         description: 'Optional commit SHA to release (must be an ancestor of origin/main). Defaults to current origin/main.'
@@ -44,6 +51,7 @@ jobs:
       contents: read
     outputs:
       release_sha: ${{ steps.scan.outputs.release_sha }}
+      version: ${{ steps.scan.outputs.version }}
       prev_tag: ${{ steps.scan.outputs.prev_tag }}
       new_tag: ${{ steps.scan.outputs.new_tag }}
     steps:
@@ -57,12 +65,13 @@ jobs:
         id: scan
         env:
           NEW_VERSION: ${{ inputs.version }}
+          BUMP: ${{ inputs.bump }}
           SHA_INPUT: ${{ inputs.sha }}
         run: |
           set -euo pipefail
 
-          # 1. Validate the typed version (bare semver, no prefix).
-          if ! [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          # 1. Validate the typed version (bare semver, no prefix); empty is computed below.
+          if [ -n "$NEW_VERSION" ] && ! [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::version '$NEW_VERSION' is not bare semver (expected MAJOR.MINOR.PATCH, no 'v')."
             exit 1
           fi
@@ -84,6 +93,23 @@ jobs:
 
           # 3. Pick tag prefix and resolve previous tag.
           TAG_PREFIX="v"
+          # Empty version: apply the bump to the latest tag with this prefix.
+          if [ -z "$NEW_VERSION" ]; then
+            BASE_TAG=$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname | head -n1)
+            BASE_VERSION="${BASE_TAG#"${TAG_PREFIX}"}"
+            if [ -z "$BASE_TAG" ] || ! [[ "$BASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::cannot apply a $BUMP bump: latest ${TAG_PREFIX}* tag '${BASE_TAG:-none}' is not X.Y.Z. Type an explicit version."
+              exit 1
+            fi
+            IFS=. read -r B_MAJ B_MIN B_PAT <<< "$BASE_VERSION"
+            case "$BUMP" in
+              major) NEW_VERSION="$((B_MAJ+1)).0.0" ;;
+              minor) NEW_VERSION="${B_MAJ}.$((B_MIN+1)).0" ;;
+              patch) NEW_VERSION="${B_MAJ}.${B_MIN}.$((B_PAT+1))" ;;
+              *) echo "::error::unknown bump '$BUMP'"; exit 1 ;;
+            esac
+            echo "Computed version $NEW_VERSION ($BUMP bump of $BASE_TAG)."
+          fi
           PREV_TAG=$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname | head -n1)
           if [ -z "$PREV_TAG" ]; then
             echo "::error::No prior tag matching ${TAG_PREFIX}* — refusing to release without a baseline. (Fork-testing? Run \`git fetch upstream --tags && git push origin --tags\` first.)"
@@ -116,6 +142,7 @@ jobs:
 
           {
             echo "release_sha=$RELEASE_SHA"
+            echo "version=$NEW_VERSION"
             echo "prev_tag=$PREV_TAG"
             echo "new_tag=$NEW_TAG"
           } >> "$GITHUB_OUTPUT"
@@ -166,7 +193,7 @@ jobs:
       contents: read
     with:
       ref: ${{ needs.scan-commits.outputs.release_sha }}
-      version: ${{ inputs.version }}
+      version: ${{ needs.scan-commits.outputs.version }}
 
   # ── Inspect the built artifact ─────────────────────────────────────────
   # Downloads pypi-build-output, checks metadata and version, re-uploads
@@ -174,7 +201,7 @@ jobs:
   # bytes on the run page are the bytes uploaded to PyPI.
   inspect:
     name: Inspect dists
-    needs: package-build
+    needs: [scan-commits, package-build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -204,7 +231,7 @@ jobs:
         # change them. The build job already checks the installed version
         # at import time — this catches the filename side.
         env:
-          EXPECTED: ${{ inputs.version }}
+          EXPECTED: ${{ needs.scan-commits.outputs.version }}
         run: |
           python - <<'PYEOF'
           import os
