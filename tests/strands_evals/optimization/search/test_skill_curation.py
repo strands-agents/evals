@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 import warnings
 
@@ -18,6 +19,7 @@ from strands_evals.optimization.prompt_templates.skill_curation.skill_curation_v
 from strands_evals.optimization.search import skill_curation as skill_curation_module
 from strands_evals.optimization.search.proposer import ProposalRequest
 from strands_evals.optimization.search.reflection import _proposer_model
+from strands_evals.optimization.search.skill_curation import _read_decisions
 from tests.strands_evals.optimization.scripted_model import CutOff, ScriptedModel, ToolUse
 from tests.strands_evals.optimization.search.test_reflection_evidence import REGISTRY, scores_of, summary, trial
 from tests.strands_evals.optimization.search.test_reflection_propose import Recording, empty_call
@@ -450,6 +452,31 @@ async def test_an_edit_that_changes_nothing_with_a_manifest_is_a_deliberate_skip
         ("update/triage/skill.md", "notes\n", "update/triage", "name the skill's file SKILL.md, in capitals"),
         ("optimize/triage/SKILL.md", "notes\n", "optimize/", "not a folder that is read: move it (remove the original"),
         ("retire.json", '["billing"]\n', "retire.json", "write the skills to retire in retire.txt"),
+        # A skill deeper down, in a top-level file, or in findings/: each used to pass for a skip.
+        ("drafts/v1/triage/SKILL.md", "notes\n", "drafts/", "not a folder that is read: move it (remove the original"),
+        ("triage.md", skill_text("triage", "Sort first.\n"), "triage.md", "not where skills are read: move it"),
+        ("findings/triage/SKILL.md", "notes\n", "findings/", "not a folder that is read: move it (remove the original"),
+        # A retire file by another name, or a markdown one naming a held skill.
+        ("retired.txt", "billing\n", "retired.txt", "write the skills to retire in retire.txt"),
+        ("retire.md", "- billing\n", "retire.md", "write the skills to retire in retire.txt"),
+        # A skill moved into a retire* folder, an unchanged copy: retiring it there used to pass for a skip.
+        ("retired/billing/SKILL.md", skill_text("billing"), "retired", "write the skills to retire in retire.txt"),
+        ("retire/billing.md", skill_text("billing"), "retire", "write the skills to retire in retire.txt"),
+        ("retire.md", "1. billing\n", "retire.md", "write the skills to retire in retire.txt"),
+        (
+            "retire.md",
+            "- `billing`: its refund rule is wrong\n",
+            "retire.md",
+            "write the skills to retire in retire.txt",
+        ),
+        ("retire.md", "- billing (wrong rule)\n", "retire.md", "write the skills to retire in retire.txt"),
+        # A misplaced skill whose frontmatter follows a byte-order mark.
+        (
+            "triage.md",
+            "\ufeff" + skill_text("triage", "Sort first.\n"),
+            "triage.md",
+            "not where skills are read: move it",
+        ),
         # a decision at the right name but the wrong file type: read as nothing, so it used to pass for a skip
         ("create", "notes\n", "create", "a file; create/ is a folder holding <skill-name>/SKILL.md"),
         ("update", "notes\n", "update", "a file; update/ is a folder holding <skill-name>/SKILL.md"),
@@ -459,7 +486,7 @@ async def test_an_edit_that_changes_nothing_with_a_manifest_is_a_deliberate_skip
             "create/refunds/SKILL.md/notes.md",
             "notes\n",
             "create/refunds",
-            "SKILL.md can't be read (Is a directory); make it a file",
+            "SKILL.md can't be read (not a regular file); make it a regular file",
         ),
     ],
 )
@@ -839,3 +866,263 @@ async def test_a_cut_off_error_names_skillcuration(space):
     curation._warned = True
     with pytest.raises(MaxTokensReachedException, match=r"raise it with SkillCuration\(max_tokens=\.\.\.\)"):
         await curation.propose(request(space))
+
+
+async def test_notes_next_to_an_edit_are_not_sent_back(space):
+    notes = "Retiring billing was considered, but it still helps.\n"
+    revised = skill_text("triage", "Sort first.\n")
+    turns = [
+        write("notes.md", "# Notes\nTriage needs sorting.\n"),
+        write("retirement-notes.md", notes),
+        write("retirement-notes.txt", notes),
+    ]
+    model = Recording([*turns, write("update/triage/SKILL.md", revised), manifest(), "Done."])
+    (patch,), _ = await curate(space, [], model=model)
+    assert json.loads(patch.updates["skills"])["triage"] == revised
+    assert patch.state["skills"]["sent_back"] == [] and sent(model) == []
+
+
+@pytest.mark.parametrize("draft_triage", ["Do the thing.\n", "Sort first.\n"], ids=["untouched", "the-update"])
+async def test_a_scratch_copy_of_the_library_keeps_a_deliberate_retirement(billing_space, draft_triage):
+    turns = [
+        write("draft/billing/SKILL.md", skill_text("billing", BILLING)),  # as `cp -r ../skills draft` leaves it
+        write("draft/triage/SKILL.md", skill_text("triage", draft_triage)),
+        write("update/triage/SKILL.md", skill_text("triage", "Sort first.\n")),
+        write("retire.txt", "billing\n"),
+        manifest(),
+        "Done.",
+    ]
+    model = Recording(turns)
+    (patch,), _ = await curate(billing_space, [], model=model)
+    state = patch.state["skills"]
+    assert sorted(json.loads(patch.updates["skills"])) == ["triage"]
+    assert state["applied"]["retire"] == ["billing"] and state["dropped"] == {} and state["sent_back"] == []
+    assert sent(model) == []
+
+
+async def test_an_edited_draft_never_moved_is_still_sent_back(space):
+    model = Recording([write("draft/triage/SKILL.md", skill_text("triage", "Changed.\n")), manifest(), "Done.", "Ok."])
+    patches, _ = await curate(space, [], model=model)
+    assert patches == []
+    assert "- draft/: not a folder that is read: move it" in sent(model)[0]
+
+
+async def test_a_misplaced_rename_with_the_skills_text_unchanged_keeps_the_skill(billing_space):
+    turns = [
+        write("optimize/invoices/SKILL.md", skill_text("billing", BILLING)),  # billing's text, under a new name
+        write("retire.txt", "billing\n"),
+        manifest(),
+        "Done.",
+    ]
+    patches, _ = await curate(billing_space, turns, send_backs=0)
+    assert patches == []  # the retirement is undone, so nothing changes
+    model = Recording([*turns, "Kept it."])
+    await curate(billing_space, [], model=model)
+    assert "- optimize/: not a folder that is read" in sent(model)[0]
+
+
+def test_a_link_out_of_the_work_folder_is_sent_back_and_never_read(tmp_path):
+    secret = tmp_path / "secret.md"
+    secret.write_text(skill_text("x", "The secret.\n"))
+    outside = tmp_path / "outside"
+    (outside / "y").mkdir(parents=True)
+    (outside / "y" / "SKILL.md").write_text(skill_text("y", "Also secret.\n"))
+    work = tmp_path / "work"
+    (work / "create" / "x").mkdir(parents=True)
+    (work / "create" / "x" / "SKILL.md").symlink_to(secret)
+    (work / "retire.txt").symlink_to(secret)
+    (work / "drafts").symlink_to(outside, target_is_directory=True)
+    inner = work / "draft.txt"  # a link that stays in the folder is read
+    inner.write_text(skill_text("triage", "Sort first.\n"))
+    (work / "update" / "triage").mkdir(parents=True)
+    (work / "update" / "triage" / "SKILL.md").symlink_to(inner)
+
+    decisions, _, unread, stray = _read_decisions(str(work), {"triage": skill_text("triage")})
+
+    assert decisions["create"] == {} and decisions["retire"] == {}
+    assert decisions["update"] == {"triage": skill_text("triage", "Sort first.\n")}
+    for label in ("file create/x", "file retire.txt"):
+        assert unread[label].startswith("a link out of your working folder"), label
+    assert "file drafts" not in unread  # a linked folder is where no decision is read: left alone, never walked
+    assert not any("secret" in text for text in stray)
+
+
+async def test_an_untouched_scratch_copy_of_a_crlf_library_keeps_a_deliberate_retirement(tmp_path):
+    library = tmp_path / "skills"
+    for name, body in (("billing", BILLING), ("triage", "Do the thing.\n")):
+        (library / name).mkdir(parents=True)
+        (library / name / "SKILL.md").write_bytes(skill_text(name, body).replace("\n", "\r\n").encode())
+    space = Space({"skills": DynamicSkillLibrary(library)})
+    turns = [
+        ToolUse("shell", {"command": "cp -r ../skills draft"}),  # an exact copy: CRLF line endings kept
+        write("update/triage/SKILL.md", skill_text("triage", "Sort first.\n")),
+        write("retire.txt", "billing\n"),
+        manifest(),
+        "Done.",
+    ]
+    model = Recording(turns)
+    (patch,), _ = await curate(space, [], model=model)
+    state = patch.state["skills"]
+    assert sorted(json.loads(patch.updates["skills"])) == ["triage"]
+    assert state["applied"]["retire"] == ["billing"] and state["dropped"] == {} and sent(model) == []
+
+
+def test_a_link_out_of_a_walked_folder_is_never_opened(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.md"
+    outside.write_text(skill_text("x", "Secret.\n"))
+    work = tmp_path / "work"
+    (work / "drafts" / "x").mkdir(parents=True)
+    (work / "drafts" / "notes.md").symlink_to(outside)
+    (work / "drafts" / "x" / "SKILL.md").symlink_to(outside)
+    (work / "drafts" / "y").mkdir()
+    (work / "drafts" / "y" / "SKILL.md").write_text(skill_text("y", "A misplaced skill.\n"))
+    opened = []
+    real_open = open
+
+    def recording_open(file, *args, **kwargs):
+        opened.append(os.path.realpath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", recording_open)
+    _, _, unread, stray = _read_decisions(str(work), {})
+
+    assert os.path.realpath(outside) not in opened
+    # Both reasons reach the agent: the link by its own path, the misplaced skill by its folder.
+    assert unread["file drafts/x/SKILL.md"].startswith("a link out of your working folder")
+    assert unread["file drafts/"].startswith("not a folder that is read: move it")
+    assert stray == [skill_text("y", "A misplaced skill.\n")]
+
+
+async def test_a_top_level_link_to_the_traces_is_left_alone_and_a_skip_still_counts(space):
+    model = Recording([ToolUse("shell", {"command": "ln -s ../traces t"}), manifest(), "Nothing to change."])
+    curation = SkillCuration(model)
+    curation._warned = True
+    first = request(space)
+    assert await curation.propose(first) == [] and sent(model) == []
+    calls = model.calls
+    assert await curation.propose(first) == [] and model.calls == calls  # remembered as a skip: no model call
+
+
+def test_a_retire_file_that_isnt_notes_is_sent_back_with_how_to_rename_notes(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "retire-thoughts.md").write_text("Maybe billing.\n")
+    (work / "retirement-notes.md").write_text("Maybe billing.\n")
+    _, _, unread, _ = _read_decisions(str(work), {})
+    assert "rename it so its name doesn't start with retire (ex. notes.md)" in unread["file retire-thoughts.md"]
+    assert "file retirement-notes.md" not in unread
+
+
+async def test_an_unchanged_copy_written_as_a_file_in_update_keeps_a_deliberate_retirement(billing_space):
+    turns = [
+        write("update/triage.md", skill_text("triage", "Do the thing.\n")),  # the held triage, as a file
+        write("create/returns/SKILL.md", skill_text("returns")),
+        write("retire.txt", "billing\n"),
+        manifest(),
+        "Done.",
+    ]
+    model = Recording(turns)
+    (patch,), _ = await curate(billing_space, [], model=model)
+    state = patch.state["skills"]
+    assert sorted(json.loads(patch.updates["skills"])) == ["returns", "triage"]
+    assert state["applied"]["retire"] == ["billing"] and state["dropped"] == {} and sent(model) == []
+
+
+def test_retire_txt_in_another_case_is_read_or_sent_back_never_both(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "RETIRE.TXT").write_text("billing\n")
+    decisions, _, unread, _ = _read_decisions(str(work), {"billing": skill_text("billing")})
+    read_as_retire_txt = (work / "retire.txt").is_file()  # a case-insensitive file system (macOS by default)
+    assert ("billing" in decisions["retire"]) == read_as_retire_txt
+    assert ("file RETIRE.TXT" in unread) == (not read_as_retire_txt)
+
+
+def _read_in_time(work, held):
+    """`_read_decisions`, failing the test instead of hanging it when a read blocks."""
+    out = {}
+    thread = threading.Thread(target=lambda: out.update(result=_read_decisions(str(work), held)), daemon=True)
+    thread.start()
+    thread.join(10)
+    assert not thread.is_alive(), "the reader blocked"
+    return out["result"]
+
+
+def test_a_fifo_or_a_device_is_sent_back_never_read(tmp_path):
+    held = {"triage": skill_text("triage"), "maps": skill_text("maps")}
+    work = tmp_path / "work"
+    (work / "drafts" / "x").mkdir(parents=True)
+    os.mkfifo(work / "drafts" / "x" / "SKILL.md")  # a misplaced skill that is a FIFO
+    (work / "create" / "y").mkdir(parents=True)
+    os.mkfifo(work / "create" / "y" / "SKILL.md")
+    (work / "update" / "maps").mkdir(parents=True)
+    os.mkfifo(work / "update" / "triage.md")
+    (work / "update" / "maps" / "skill.md").symlink_to("/dev/zero")  # a lowercase skill.md linked to a device
+
+    decisions, _, unread, stray = _read_in_time(work, held)
+
+    assert decisions["create"] == {} and decisions["update"] == {} and stray == []
+    assert unread["file drafts/"] == "drafts/x/SKILL.md can't be read (not a regular file); make it a regular file"
+    for label in ("file create/y", "file update/triage.md"):
+        assert "can't be read (not a regular file); make it a regular file" in unread[label], label
+    assert unread["file update/maps"].startswith("a link out of your working folder")
+
+
+def test_a_create_folder_linked_to_a_device_is_sent_back_never_read(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "create").symlink_to("/dev/zero")
+    _, _, unread, _ = _read_in_time(work, {})
+    assert unread["file create"].startswith("a link out of your working folder")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file with no permissions")
+def test_an_unreadable_decision_file_is_sent_back_not_raised(tmp_path):
+    work = tmp_path / "work"
+    (work / "update" / "triage").mkdir(parents=True)
+    for path in (work / "retire.txt", work / "manifest.json", work / "update" / "triage" / "SKILL.md"):
+        path.write_text("billing\n")
+        path.chmod(0)
+    try:
+        decisions, manifest, unread, _ = _read_in_time(work, {})
+    finally:
+        for path in (work / "retire.txt", work / "manifest.json", work / "update" / "triage" / "SKILL.md"):
+            path.chmod(0o600)
+    assert decisions["retire"] == {} and decisions["update"] == {} and manifest is None
+    for label in ("file retire.txt", "file manifest.json", "file update/triage"):
+        assert "can't be read (Permission denied); make it readable" in unread[label], label
+
+
+async def test_a_leftover_draft_of_an_applied_fold_keeps_the_retirement(billing_space):
+    turns = [
+        write("drafts/triage/SKILL.md", skill_text("triage", "Do the thing.\n" + BILLING + "A first try.\n")),
+        write("update/triage/SKILL.md", skill_text("triage", "Do the thing.\n" + BILLING)),  # the fold, applied
+        write("retire.txt", "billing\n"),
+        manifest(),
+        "Done.",
+    ]
+    (patch,), _ = await curate(billing_space, turns, send_backs=0)
+    state = patch.state["skills"]
+    assert sorted(json.loads(patch.updates["skills"])) == ["triage"]  # billing's rule lives on in triage
+    assert state["applied"]["retire"] == ["billing"] and "retire billing" not in state["dropped"]
+
+
+async def test_a_byte_order_mark_in_retire_txt_doesnt_lose_the_retirement(space):
+    turns = [write("retire.txt", "\ufeffbilling\n"), manifest(), "Done."]
+    (patch,), _ = await curate(space, turns)
+    assert sorted(json.loads(patch.updates["skills"])) == ["triage"]
+    assert patch.state["skills"]["applied"]["retire"] == ["billing"]
+
+
+def test_a_file_over_the_read_cap_is_sent_back_with_how_to_fix_it_but_a_long_manifest_is_kept(tmp_path):
+    work = tmp_path / "work"
+    (work / "update" / "triage").mkdir(parents=True)
+    (work / "update" / "triage" / "SKILL.md").write_text("x" * 1_000_001)
+    (work / "manifest.json").write_text('{"why": "' + "y" * 1_100_000 + '"}')
+    decisions, manifest, unread, _ = _read_in_time(work, {})
+    assert decisions["update"] == {}
+    assert unread["file update/triage"] == (
+        "SKILL.md can't be read (over 1,000,000 bytes); make it smaller than 1,000,000 bytes"
+    )
+    assert isinstance(manifest, str) and len(manifest) == 20_000  # kept, cut as before: a skip still counts
+    assert "file manifest.json" not in unread

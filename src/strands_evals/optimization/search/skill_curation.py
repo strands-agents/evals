@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -277,7 +278,7 @@ class SkillCuration(Proposer):
                 result = await _proposer_send(agent, message, cut_offs, pin=False, owner="SkillCuration")
                 rationale = str(result).strip()[:_RATIONALE_CHARS]
                 while True:
-                    decisions, manifest, unread, stray = _read_decisions(work)
+                    decisions, manifest, unread, stray = _read_decisions(work, held)
                     final = len(sent_back) == self.send_backs
                     value, applied, dropped, screened = await asyncio.to_thread(
                         _apply, request, key, held, decisions, unread, stray, final
@@ -418,86 +419,244 @@ def _skill_index(skills: str, held: Mapping[str, str]) -> str:
     return "\n\n".join(blocks)
 
 
-def _read_decisions(work: str) -> tuple[dict[str, dict[str, str]], Any, dict[str, str], list[str]]:
+def _read_decisions(
+    work: str, held: Mapping[str, str]
+) -> tuple[dict[str, dict[str, str]], Any, dict[str, str], list[str]]:
     """The agent's decisions, its manifest, what it wrote that isn't a decision the prompt describes, and the text
     of each such file that may be a skill's.
 
     Decisions: `create/<name>/SKILL.md` and `update/<name>/SKILL.md` give name -> text, and `retire.txt` one name per
     line (as text ""). The manifest is its parsed JSON when it parses and the event log can write it (no lone
     surrogate, no nesting too deep to encode), else its text, cut at `_MANIFEST_CHARS`; None when there is none.
-    What isn't read, `file <path relative to work>` -> how to fix it, so it can be sent back:
+    Only files whose real path is inside `work` are read, with their exact line endings: a link out of it is never
+    opened, and is sent back only where a decision is read (`create/`, `update/`, `retire.txt`, `manifest.json`), when
+    it is named `SKILL.md`, or by a `retire*` name; any other link out (ex. one to the traces) is left alone.
+
+    What isn't read, `file <path relative to work>` -> how to fix it, so it can be sent back: a link out of `work`;
     a file in `create/` or `update/` where a skill's folder belongs, a skill's folder with no `SKILL.md` (or with a
-    `skill.md`, or a `SKILL.md` that can't be read: a folder, a dangling symlink), a folder other than `create/`,
-    `update/`, `findings/` holding a skill's `SKILL.md` (`optimize/`, a skill written at the top), a `create` or
-    `update` that is a file, and anything named `retire*` but a `retire.txt` file (`retire.json`, a `retire.txt`
-    folder). The texts are those of a file where a skill's folder (or the `create/` or `update/` folder) belongs, a
-    `skill.md`, and a `SKILL.md` in a folder that isn't read: `_apply` checks them for a retired skill's text.
+    `skill.md`, or a `SKILL.md` that can't be read: a folder, a dangling symlink); a `create` or `update` that is a
+    file; a skill anywhere else, at any depth, `findings/` included (a file named `SKILL.md` in any case, or an `.md`
+    file opening with `name:` and `description:` frontmatter), reported by its top-level folder or file; and a
+    `retire*` entry other than the `retire.txt` file, but one whose name says it holds notes (`retirement-notes.md`).
+    A misplaced skill that carries nothing new is left alone: one identical to the held skill of its own name (an
+    unchanged scratch copy of the library), or to an edit written where it is read.
+
+    The texts returned are those of the misplaced skills sent back: `_apply` checks them for a retired skill's text.
     """
     decisions: dict[str, dict[str, str]] = {"retire": {}, "update": {}, "create": {}}
     unread: dict[str, str] = {}
-    misplaced: list[str] = []  # paths of what isn't read that may hold a skill's text
+    # A misplaced skill's send-back label -> (its reason, each (path, the skill name its place gives it, or None)).
+    misplaced: dict[str, tuple[str, list[tuple[str, str | None]]]] = {}
+    root = os.path.realpath(work)
+    link = _LINK_OUT
+
+    def inside(path: str) -> bool:
+        real = os.path.realpath(path)
+        return real == root or real.startswith(root + os.sep)
+
+    def read(path: str) -> str:  # exact line endings, as the library's own texts are read; never blocks
+        return _read_file(path, root)
+
+    def unreadable(error: _Unreadable, what: str) -> str:
+        return link if error.link else f"{what} can't be read ({error.cause}); {error.hint}"
+
+    def add(label: str, reason: str, path: str, name: str | None) -> None:
+        misplaced.setdefault(label, (reason, []))[1].append((path, name))
+
     for kind in ("create", "update"):
         base = os.path.join(work, kind)
         if not os.path.isdir(base):
             continue
+        if not inside(base):
+            unread[f"file {kind}"] = link
+            continue
         for name in sorted(os.listdir(base)):
-            folder = os.path.join(base, name)
-            if not os.path.isdir(folder):
-                unread[f"file {kind}/{name}"] = f"a file; write each skill as {kind}/<skill-name>/{_SKILL_FILE}"
-                misplaced.append(folder)
-                continue
-            files = set(os.listdir(folder))
-            if _SKILL_FILE in files:
+            folder, label = os.path.join(base, name), f"file {kind}/{name}"
+            if not inside(folder):
+                unread[label] = link
+            elif not os.path.isdir(folder):
+                reason = f"a file; write each skill as {kind}/<skill-name>/{_SKILL_FILE}"
+                add(label, reason, folder, os.path.splitext(name)[0])  # update/triage.md is triage's
+            elif _SKILL_FILE in (files := set(os.listdir(folder))):
+                path = os.path.join(folder, _SKILL_FILE)
+                if not inside(path):
+                    unread[label] = link
+                    continue
                 try:
-                    with open(os.path.join(folder, _SKILL_FILE), encoding="utf-8", errors="replace") as f:
-                        decisions[kind][name] = f.read()
-                except OSError as error:  # a folder, a dangling symlink, unreadable: sent back, not raised
-                    unread[f"file {kind}/{name}"] = f"{_SKILL_FILE} can't be read ({error.strerror}); make it a file"
-            elif any(f.lower() == _SKILL_FILE.lower() for f in files):
-                unread[f"file {kind}/{name}"] = f"name the skill's file {_SKILL_FILE}, in capitals"
-                misplaced += [os.path.join(folder, f) for f in files if f.lower() == _SKILL_FILE.lower()]
+                    decisions[kind][name] = read(path)
+                except _Unreadable as error:  # a folder, a FIFO, a dangling link, no permission: sent back, not raised
+                    unread[label] = unreadable(error, _SKILL_FILE)
+            elif lower := [f for f in files if f.lower() == _SKILL_FILE.lower()]:
+                for f in lower:
+                    add(label, f"name the skill's file {_SKILL_FILE}, in capitals", os.path.join(folder, f), name)
             else:
-                unread[f"file {kind}/{name}"] = f"no {_SKILL_FILE} in it"
+                unread[label] = f"no {_SKILL_FILE} in it"
+    moved = "move it (remove the original) to create/ for a new skill, update/ for a revised one"
+    folder_moved, file_moved = f"not a folder that is read: {moved}", f"not where skills are read: {moved}"
+    retire_reason = (
+        "write the skills to retire in retire.txt, a file, one name per line; if this file holds notes, rename it so "
+        "its name doesn't start with retire (ex. notes.md)"
+    )
     for name in sorted(os.listdir(work)):
         path = os.path.join(work, name)
         if name in ("create", "update"):
             if not os.path.isdir(path):  # a file where the folder belongs: read above only as a folder
-                unread[f"file {name}"] = f"a file; {name}/ is a folder holding <skill-name>/{_SKILL_FILE}"
-                misplaced.append(path)
+                add(f"file {name}", f"a file; {name}/ is a folder holding <skill-name>/{_SKILL_FILE}", path, None)
             continue
-        if os.path.isdir(path) and name != "findings":
-            inside = [os.path.join(path, _SKILL_FILE), *(os.path.join(path, c, _SKILL_FILE) for c in os.listdir(path))]
-            if any(os.path.isfile(f) for f in inside):
-                unread[f"file {name}/"] = (
-                    "not a folder that is read: move it (remove the original) to create/ for a new skill, update/ "
-                    "for a revised one"
-                )
-                misplaced += [f for f in inside if os.path.isfile(f)]
+        if _same_file(path, os.path.join(work, "retire.txt")):
+            continue  # retire.txt itself, under any case a case-insensitive file system gives it: read below
+        retire_named = name.lower().startswith("retire") and "note" not in name.lower()
+        if not inside(path):  # never opened: sent back only where a decision is read, else by a retire name
+            if name in ("retire.txt", "manifest.json") or name.lower() == _SKILL_FILE.lower():
+                unread[f"file {name}"] = link
+            elif retire_named:
+                unread[f"file {name}"] = retire_reason
+            continue
+        if os.path.isdir(path):
+            label, found = (f"file {name}", False) if retire_named else (f"file {name}/", False)
+            reason = retire_reason if retire_named else folder_moved
+            for parent, folders, names in os.walk(path):  # links to folders aren't followed
+                folders.sort()
+                for f in sorted(names):
+                    file = os.path.join(parent, f)
+                    if not inside(file):  # never opened: a link named SKILL.md is sent back, any other one ignored
+                        if f.lower() == _SKILL_FILE.lower():
+                            found = True
+                            unread[f"file {os.path.relpath(file, work)}"] = link
+                        continue
+                    if not _looks_like_skill(file, f, root):
+                        continue
+                    found = True
+                    skill = os.path.basename(parent) if f.lower() == _SKILL_FILE.lower() else os.path.splitext(f)[0]
+                    add(label, reason, file, skill)
+            if found and not retire_named:  # a retire* folder is sent back as one below, whatever it holds
                 continue
-        if name.startswith("retire") and not (name == "retire.txt" and os.path.isfile(path)):
-            unread[f"file {name}"] = "write the skills to retire in retire.txt, a file, one name per line"
+        elif name not in ("retire.txt", "manifest.json") and _looks_like_skill(path, name, root):
+            add(f"file {name}", retire_reason if retire_named else file_moved, path, os.path.splitext(name)[0])
+            if not retire_named:
+                continue
+        # A retire* entry that isn't the retire.txt file, unless its name says it holds notes (retirement-notes.md).
+        if retire_named and not (name == "retire.txt" and os.path.isfile(path)):
+            unread[f"file {name}"] = retire_reason
     retire = os.path.join(work, "retire.txt")
     if os.path.isfile(retire):
-        with open(retire, encoding="utf-8", errors="replace") as f:
-            decisions["retire"] = {line.strip(): "" for line in f if line.strip()}
+        try:
+            text = read(retire).lstrip("\ufeff")  # a byte-order mark isn't part of the first name
+            decisions["retire"] = {line.strip(): "" for line in text.splitlines() if line.strip()}
+        except _Unreadable as error:
+            unread["file retire.txt"] = unreadable(error, "retire.txt")
     manifest: Any = None
     path = os.path.join(work, "manifest.json")
-    if os.path.isfile(path):
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        try:
-            manifest = json.loads(text) if len(text) <= _MANIFEST_CHARS else text[:_MANIFEST_CHARS]
-            json.dumps(manifest, ensure_ascii=False).encode()  # as the event log writes it
-        except (ValueError, RecursionError):  # not JSON, or JSON the event log can't write
-            manifest = text[:_MANIFEST_CHARS]
+    if os.path.isfile(path) and inside(path):
+        try:  # only the start: a manifest over the cap is kept as text, cut at _MANIFEST_CHARS below
+            raw: str | None = _read_file(path, root, whole=False)
+        except _Unreadable as error:
+            unread["file manifest.json"] = unreadable(error, "manifest.json")
+            raw = None
+        if raw is not None:
+            try:
+                manifest = json.loads(raw) if len(raw) <= _MANIFEST_CHARS else raw[:_MANIFEST_CHARS]
+                json.dumps(manifest, ensure_ascii=False).encode()  # as the event log writes it
+            except (ValueError, RecursionError):  # not JSON, or JSON the event log can't write
+                manifest = raw[:_MANIFEST_CHARS]
+    written = {text for kind in ("create", "update") for text in decisions[kind].values()}
     stray: list[str] = []
-    for path in misplaced:
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                stray.append(f.read())
-        except OSError:  # not a regular file: nothing to check
-            continue
+    for label, (reason, paths) in misplaced.items():
+        new: list[str] = []
+        refused: list[tuple[str, _Unreadable]] = []
+        for path, owner in paths:
+            try:
+                text = read(path)
+            except _Unreadable as error:  # a FIFO, a device, a link out, no permission: never read, sent back
+                refused.append((path, error))
+                continue
+            # Nothing new: an unchanged copy of the held skill of its own name, or of an edit written where it's read.
+            if text in written or (owner is not None and held.get(owner) == text):
+                continue
+            new.append(text)
+        if new:
+            unread[label] = reason
+            stray += new
+        elif refused:
+            first, why = refused[0]
+            unread[label] = unreadable(why, os.path.relpath(first, work))
     return decisions, manifest, unread, stray
+
+
+_READ_BYTES = 1_000_000  # the most of one file the decision reader takes in
+_LINK_OUT = "a link out of your working folder; write it as a file in the folder"
+
+
+class _Unreadable(Exception):
+    """A file the decision reader won't read: `cause` says why, `hint` what the agent can do about it, and `link` is
+    True when it leads out of the work folder."""
+
+    def __init__(self, cause: str, hint: str, *, link: bool = False) -> None:
+        super().__init__(cause)
+        self.cause, self.hint, self.link = cause, hint, link
+
+
+def _read_file(path: str, root: str, *, limit: int = _READ_BYTES, whole: bool = True) -> str:
+    """The text of `path` (UTF-8, exact line endings), read safely: only a regular file whose real path is inside
+    `root` (the work folder's real path), opened without blocking, so a FIFO or a device is refused instead of
+    hanging or flooding the reader, and at most `limit` bytes (`whole=False`: the first `limit` bytes, for a peek).
+
+    Raises:
+        _Unreadable: The file is outside `root`, not a regular file, over `limit` bytes (`whole=True`), or can't be
+            opened (any `OSError`, a permission error included).
+    """
+    real = os.path.realpath(path)
+    if real != root and not real.startswith(root + os.sep):
+        raise _Unreadable("a link out of the working folder", "write it as a file in the folder", link=True)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as error:
+        raise _Unreadable(error.strerror or type(error).__name__, "make it readable") from error
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _Unreadable("not a regular file", "make it a regular file")
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, limit + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError as error:
+        raise _Unreadable(error.strerror or type(error).__name__, "make it readable") from error
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        if whole:
+            raise _Unreadable(f"over {limit:,} bytes", f"make it smaller than {limit:,} bytes")
+        data = data[:limit]
+    return data.decode("utf-8", errors="replace")
+
+
+def _same_file(path: str, other: str) -> bool:
+    """Whether two paths name one file (`RETIRE.TXT` and `retire.txt` on a case-insensitive file system)."""
+    try:
+        return os.path.isfile(other) and os.path.samefile(path, other)
+    except OSError:  # a dangling link
+        return False
+
+
+def _looks_like_skill(path: str, name: str, root: str) -> bool:
+    """Whether a file is a skill written somewhere: named `SKILL.md` in any case, or an `.md` file whose text opens
+    (after a byte-order mark, if any) with frontmatter holding `name:` and `description:`. Only the first 8,000
+    bytes of a regular file inside `root` are read (`_read_file`)."""
+    if name.lower() == _SKILL_FILE.lower():
+        return True
+    if not name.lower().endswith(".md"):
+        return False
+    try:
+        head = _read_file(path, root, limit=8000, whole=False).lstrip("\ufeff").lstrip()
+    except _Unreadable:
+        return False
+    if not head.startswith("---"):
+        return False
+    block = head[3:].split("\n---", 1)[0]
+    keys = {line.split(":", 1)[0].strip() for line in block.splitlines() if ":" in line}
+    return {"name", "description"} <= keys
 
 
 def _apply(
@@ -595,9 +754,10 @@ def _apply(
             if kind in ("update", "create"):
                 lost |= runs(decisions.get(kind, {}).get(name, ""))
         held_runs = {name: runs(text) for name, text in held.items()}
+        kept = set().union(*(runs(text) for text in current.values()))  # the text the proposed library holds
         for name in list(applied["retire"]):
             own = held_runs[name] - set().union(*(r for other, r in held_runs.items() if other != name))
-            if not own & lost:
+            if not own & (lost - kept):  # nothing of the skill's own text would be lost
                 continue
             restored = {**current, name: held[name]}
             try:
