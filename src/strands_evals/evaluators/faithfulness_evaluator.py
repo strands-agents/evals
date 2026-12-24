@@ -30,7 +30,11 @@ class FaithfulnessRating(BaseModel):
 
 
 class FaithfulnessEvaluator(Evaluator[InputT, OutputT]):
-    """Evaluates faithfulness of agent responses against conversation history."""
+    """Evaluates faithfulness of agent responses against conversation history.
+
+    A case passes when its normalized score is at least `pass_threshold`. The default of 0.5
+    passes Neutral/Mixed or better; for example, 0.75 requires Generally Yes or better.
+    """
 
     evaluation_level = EvaluationLevel.TRACE_LEVEL
 
@@ -49,12 +53,14 @@ class FaithfulnessEvaluator(Evaluator[InputT, OutputT]):
         system_prompt: str | None = None,
         name: str | None = None,
         disclosure: DisclosureMode = "never",
+        pass_threshold: float = 0.5,
     ):
         super().__init__(name=name)
         self.system_prompt = system_prompt if system_prompt is not None else get_template(version).SYSTEM_PROMPT
         self.version = version
         self.model = model
         self.disclosure = self._validate_disclosure(disclosure)
+        self.pass_threshold = self._validate_pass_threshold(pass_threshold)
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         parsed_input = self._get_last_turn(evaluation_case)
@@ -74,7 +80,7 @@ class FaithfulnessEvaluator(Evaluator[InputT, OutputT]):
         return [
             EvaluationOutput(
                 score=normalized_score,
-                test_pass=normalized_score >= 0.5,
+                test_pass=normalized_score >= self.pass_threshold,
                 reason=rating.reasoning,
                 label=rating.score,
             )
@@ -98,7 +104,7 @@ class FaithfulnessEvaluator(Evaluator[InputT, OutputT]):
         return [
             EvaluationOutput(
                 score=normalized_score,
-                test_pass=normalized_score >= 0.5,
+                test_pass=normalized_score >= self.pass_threshold,
                 reason=rating.reasoning,
                 label=rating.score,
             )

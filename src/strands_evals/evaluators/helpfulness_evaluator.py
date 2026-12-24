@@ -32,7 +32,11 @@ class HelpfulnessRating(BaseModel):
 
 
 class HelpfulnessEvaluator(Evaluator[InputT, OutputT]):
-    """Evaluates helpfulness of agent responses from the user's perspective."""
+    """Evaluates helpfulness of agent responses from the user's perspective.
+
+    A case passes when its normalized score is at least `pass_threshold`. The default of 0.5
+    passes Neutral or better; for example, 0.667 requires Somewhat Helpful or better.
+    """
 
     evaluation_level = EvaluationLevel.TRACE_LEVEL
 
@@ -54,6 +58,7 @@ class HelpfulnessEvaluator(Evaluator[InputT, OutputT]):
         include_inputs: bool = True,
         name: str | None = None,
         disclosure: DisclosureMode = "never",
+        pass_threshold: float = 0.5,
     ):
         super().__init__(name=name)
         self.system_prompt = system_prompt if system_prompt is not None else get_template(version).SYSTEM_PROMPT
@@ -61,6 +66,7 @@ class HelpfulnessEvaluator(Evaluator[InputT, OutputT]):
         self.model = model
         self.include_inputs = include_inputs
         self.disclosure = self._validate_disclosure(disclosure)
+        self.pass_threshold = self._validate_pass_threshold(pass_threshold)
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         parsed_input = self._get_last_turn(evaluation_case)
@@ -80,7 +86,7 @@ class HelpfulnessEvaluator(Evaluator[InputT, OutputT]):
         return [
             EvaluationOutput(
                 score=normalized_score,
-                test_pass=normalized_score >= 0.5,
+                test_pass=normalized_score >= self.pass_threshold,
                 reason=rating.reasoning,
                 label=rating.score,
             )
@@ -104,7 +110,7 @@ class HelpfulnessEvaluator(Evaluator[InputT, OutputT]):
         return [
             EvaluationOutput(
                 score=normalized_score,
-                test_pass=normalized_score >= 0.5,
+                test_pass=normalized_score >= self.pass_threshold,
                 reason=rating.reasoning,
                 label=rating.score,
             )

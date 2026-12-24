@@ -525,3 +525,70 @@ def test_extract_user_prompt_after_json_round_trip():
     restored = TraceLevelInput.model_validate_json(trace_input.model_dump_json())
 
     assert evaluator._extract_user_prompt(restored) == "What is the capital of France?"
+
+
+@pytest.mark.parametrize("value,expected", [(0, 0.0), (0.0, 0.0), (0.75, 0.75), (1, 1.0), (1.0, 1.0)])
+def test_validate_pass_threshold_accepts_numbers_in_range(value, expected):
+    result = Evaluator._validate_pass_threshold(value)
+
+    assert result == expected
+    assert isinstance(result, float)
+
+
+@pytest.mark.parametrize("value", [-0.1, 1.1, float("nan"), float("inf")])
+def test_validate_pass_threshold_rejects_values_out_of_range(value):
+    with pytest.raises(ValueError, match="pass_threshold must be between 0.0 and 1.0"):
+        Evaluator._validate_pass_threshold(value)
+
+
+@pytest.mark.parametrize("value", [True, False, "0.5", None])
+def test_validate_pass_threshold_rejects_non_numbers(value):
+    with pytest.raises(TypeError, match="pass_threshold must be a number"):
+        Evaluator._validate_pass_threshold(value)
+
+
+class ThresholdAggregatedEvaluator(Evaluator[str, str]):
+    """Opts into `_aggregate_by_pass_threshold`, as the tool-level judges do."""
+
+    def __init__(self, pass_threshold: float = 1.0):
+        super().__init__()
+        self.pass_threshold = self._validate_pass_threshold(pass_threshold)
+        self.aggregator = self._aggregate_by_pass_threshold
+
+
+def _yes_no_rows(yes: int, no: int) -> list[EvaluationOutput]:
+    rows = [EvaluationOutput(score=1.0, test_pass=True, reason="yes") for _ in range(yes)]
+    return rows + [EvaluationOutput(score=0.0, test_pass=False, reason="no") for _ in range(no)]
+
+
+@pytest.mark.parametrize(
+    "pass_threshold,yes,no,expected_pass",
+    [
+        (1.0, 5, 0, True),
+        (1.0, 4, 1, False),
+        (0.8, 4, 1, True),
+        (0.8, 3, 1, False),
+        (0.0, 0, 3, True),
+    ],
+)
+def test_aggregate_by_pass_threshold_passes_on_share_of_yes_rows(pass_threshold, yes, no, expected_pass):
+    evaluator = ThresholdAggregatedEvaluator(pass_threshold=pass_threshold)
+
+    score, passed, _ = evaluator.aggregator(_yes_no_rows(yes, no))
+
+    assert score == yes / (yes + no)
+    assert passed is expected_pass
+
+
+def test_aggregate_by_pass_threshold_fails_a_case_with_no_rows():
+    """No tool calls means nothing was judged, so even a threshold of 0.0 must not pass the case."""
+    evaluator = ThresholdAggregatedEvaluator(pass_threshold=0.0)
+
+    assert evaluator.aggregator([]) == (0.0, False, "No evaluation outputs produced")
+
+
+def test_aggregate_by_pass_threshold_at_default_matches_default_aggregator():
+    evaluator = ThresholdAggregatedEvaluator()
+
+    for rows in (_yes_no_rows(3, 0), _yes_no_rows(2, 1), _yes_no_rows(0, 2)):
+        assert evaluator.aggregator(rows) == Evaluator._default_aggregator(rows)

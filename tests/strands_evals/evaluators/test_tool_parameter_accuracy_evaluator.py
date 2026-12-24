@@ -3,12 +3,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from strands_evals import Case, Experiment
 from strands_evals.evaluators import ToolParameterAccuracyEvaluator
 from strands_evals.evaluators.tool_parameter_accuracy_evaluator import (
     ToolParameterAccuracyRating,
     ToolParameterAccuracyScore,
 )
-from strands_evals.types import EvaluationData
+from strands_evals.types import EvaluationData, EvaluationOutput
 from strands_evals.types.trace import (
     AssistantMessage,
     EvaluationLevel,
@@ -141,3 +142,51 @@ async def test_evaluate_async(mock_agent_class, evaluation_data):
     assert result[0].test_pass is True
     assert result[0].reason == "Parameters are faithful to context"
     assert result[0].label == ToolParameterAccuracyScore.YES
+
+
+def _rows(yes: int, no: int) -> list[EvaluationOutput]:
+    rows = [EvaluationOutput(score=1.0, test_pass=True, reason="yes") for _ in range(yes)]
+    return rows + [EvaluationOutput(score=0.0, test_pass=False, reason="no") for _ in range(no)]
+
+
+@pytest.mark.parametrize(
+    "pass_threshold,yes,no,expected_pass",
+    [
+        (1.0, 4, 0, True),
+        (1.0, 4, 1, False),
+        (0.8, 4, 1, True),
+        (0.8, 3, 2, False),
+    ],
+)
+def test_pass_threshold_applies_to_share_of_correct_calls(pass_threshold, yes, no, expected_pass):
+    evaluator = ToolParameterAccuracyEvaluator(pass_threshold=pass_threshold)
+
+    score, passed, _ = evaluator.aggregator(_rows(yes, no))
+
+    assert score == yes / (yes + no)
+    assert passed is expected_pass
+
+
+def test_pass_threshold_defaults_to_one():
+    assert ToolParameterAccuracyEvaluator().pass_threshold == 1.0
+
+
+def test_invalid_pass_threshold_raises():
+    with pytest.raises(ValueError, match="pass_threshold"):
+        ToolParameterAccuracyEvaluator(pass_threshold=1.5)
+
+
+def test_default_pass_threshold_is_not_serialized():
+    assert "pass_threshold" not in ToolParameterAccuracyEvaluator().to_dict()
+
+
+def test_pass_threshold_round_trips_through_experiment():
+    experiment = Experiment(
+        cases=[Case(name="c", input="i")], evaluators=[ToolParameterAccuracyEvaluator(pass_threshold=0.8)]
+    )
+
+    data = experiment.to_dict()
+    reloaded = Experiment.from_dict(data)
+
+    assert data["evaluators"][0]["pass_threshold"] == 0.8
+    assert reloaded.evaluators[0].pass_threshold == 0.8
