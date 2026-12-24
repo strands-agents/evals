@@ -286,6 +286,18 @@ def test_an_exported_file_tunes_its_skills_list_and_left_out_defaults(exported, 
     assert candidate["caching"] is False and "effort" not in candidate  # only what changed
 
 
+def test_skills_dynamic_tunes_an_exported_files_library_as_one_value(exported, monkeypatch):
+    calls = []
+    real = _agent_file._REAL_CREATE_HARNESS
+    monkeypatch.setattr(_agent_file, "_REAL_CREATE_HARNESS", lambda **kwargs: calls.append(kwargs) or real(**kwargs))
+    factory = _agent_file.load(str(exported), ["skills=dynamic"], tune_instructions=False)
+    assert [(info.key, info.kind) for info in factory.space.params()] == [("skills", "skills")]
+    calls.clear()
+    factory()
+    (baseline,) = calls
+    assert isinstance(baseline["skills"], list) and len(baseline["skills"]) == 1  # passed back as a list of one
+
+
 def test_a_list_choice_tunes_the_tool_set():
     factory = _agent_file.load(str(AGENT_FILE), ['builtin_tools=[[],["read"]]'], tune_instructions=False)
     assert factory.space.param("builtin_tools").options == ("[]", '["read"]')

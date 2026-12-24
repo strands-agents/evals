@@ -155,6 +155,7 @@ def _run(args: argparse.Namespace) -> int:
         constraints=args.constraint_specs or [],
         derived=args.derived or [],
         reflection_model=args.reflection_model,
+        curation_model=args.curation_model,
         reflection_max_tokens=args.reflection_max_tokens,
         reflection_model_attempts=args.reflection_model_attempts,
         reflection_max_retry_delay=args.reflection_max_retry_delay,
@@ -208,7 +209,7 @@ def _check_agent_flags(args: argparse.Namespace) -> str | None:
     """Flags that need another flag, or exclude one: exactly one agent route (`--agent`, `--build-task`, `--config`,
     on the command line or in a run file); `--tune` goes with `--config`; `--build-task` with `--space`; `--rollout`
     with `--agent` or `--config`; `--environment` with `--agent`; `--final-pick` replaces `--n-finalists`,
-    `--search` replaces the `--reflection-*` flags."""
+    `--search` replaces the `--reflection-*` flags and `--curation-model`."""
     routes = [
         flag
         for flag, value in (("--agent", args.agent), ("--build-task", args.build_task), ("--config", args.config))
@@ -397,13 +398,14 @@ def _add_run(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentPa
     )
     parser.add_argument(
         "--tune",
-        metavar="PATH[=JSON_LIST | =int:LO..HI | =float:LO..HI]",
+        metavar="PATH[=JSON_LIST | =int:LO..HI | =float:LO..HI | =dynamic]",
         action="append",
         default=None,
         help=(
             "with --config or an agent file, repeatable: a dotted config path (or create_harness / createHarness "
             "argument) to tune, as text (e.g. 'description', or "
-            "'skills' for its skill folder), with =JSON_LIST as a choice of JSON values, lists and objects "
+            "'skills' for each skill's SKILL.md; 'skills=dynamic' tunes the whole library, so skills can also be "
+            "added and removed), with =JSON_LIST as a choice of JSON values, lists and objects "
             'included (e.g. \'effort=["low","high"]\', or \'builtinTools=[[],["read"]]\' for tool sets), or '
             "with =int:LO..HI / =float:LO..HI as a number in a range (e.g. 'builtinTools.subagent.maxDepth=int:0..3')"
         ),
@@ -550,6 +552,12 @@ def _add_run(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentPa
         "--reflection-model", metavar="MODEL_ID", default=None, help="the model rewriting text values"
     )
     _add_reflection_limits(settings, resume=False)
+    settings.add_argument(
+        "--curation-model",
+        metavar="MODEL_ID",
+        default=None,
+        help="the model curating a dynamic skill library (--tune skills=dynamic)",
+    )
     settings.add_argument("--base-dir", metavar="DIR", default=None, help="parent of run folders")
     settings.add_argument("--name", default=None, help="prefix of the run folder's name")
     parser.set_defaults(func=_before_start(_run), run_parser=parser)
