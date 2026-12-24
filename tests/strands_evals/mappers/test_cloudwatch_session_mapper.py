@@ -34,12 +34,14 @@ def _make_assistant_tool_use_message(tool_name, tool_input, tool_use_id):
     }
 
 
-def _make_tool_result_message(tool_use_id, result_text):
+def _make_tool_result_message(tool_use_id, result_text, **extra):
     """Build a tool result input message with double-encoded content."""
     return {
         "role": "tool",
         "content": {
-            "content": json.dumps([{"toolResult": {"content": [{"text": result_text}], "toolUseId": tool_use_id}}])
+            "content": json.dumps(
+                [{"toolResult": {"content": [{"text": result_text}], "toolUseId": tool_use_id, **extra}}]
+            )
         },
     }
 
@@ -371,3 +373,35 @@ class TestStringEncodedTimestamps:
         session = mapper.map_to_session(records, "sess-1")
         inference = [s for s in session.traces[0].spans if isinstance(s, InferenceSpan)]
         assert [s.span_info.span_id for s in inference] == ["earlier", "later"]
+
+
+# --- Regression tests: a failed tool's toolResult has status "error" ---
+
+
+class TestToolResultStatus:
+    @pytest.mark.parametrize(
+        "extra, error",
+        [({"status": "error"}, "error"), ({"status": "success"}, None), ({"status": "error", "error": "x"}, "x")],
+    )
+    def test_status_sets_error(self, mapper, extra, error):
+        """Strands marks a failed tool with `status: "error"`; a tool's own `error` key wins."""
+        record1 = make_log_record(
+            trace_id="t1",
+            span_id="s1",
+            input_messages=[make_user_message("hi")],
+            output_messages=[_make_assistant_tool_use_message("lookup", {}, "tu-1")],
+            time_nano=1000,
+        )
+        record2 = make_log_record(
+            trace_id="t1",
+            span_id="s2",
+            input_messages=[make_user_message("hi"), _make_tool_result_message("tu-1", "boom", **extra)],
+            output_messages=[make_assistant_text_message("ok")],
+            time_nano=2000,
+        )
+        spans = mapper.map_to_session([record1, record2], "sess-1").traces[0].spans
+        tool_span = next(s for s in spans if isinstance(s, ToolExecutionSpan))
+        inference = next(s for s in spans if isinstance(s, InferenceSpan) and s.span_info.span_id == "s2")
+
+        assert tool_span.tool_result.error == error
+        assert inference.messages[1].content[0].error == error
