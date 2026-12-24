@@ -27,7 +27,12 @@ class ToolParameterAccuracyRating(BaseModel):
 
 
 class ToolParameterAccuracyEvaluator(Evaluator[InputT, OutputT]):
-    """Evaluates whether tool call parameters faithfully use information from the preceding context."""
+    """Evaluates whether tool call parameters faithfully use information from the preceding context.
+
+    Each tool call gets its own YES/NO row, and the case score is the share of calls judged YES.
+    A case passes when that share is at least `pass_threshold`. The default of 1.0 requires every
+    call to be judged YES; 0.8 passes a case when at least 80% of its calls are.
+    """
 
     evaluation_level = EvaluationLevel.TOOL_LEVEL
 
@@ -43,12 +48,15 @@ class ToolParameterAccuracyEvaluator(Evaluator[InputT, OutputT]):
         system_prompt: str | None = None,
         name: str | None = None,
         disclosure: DisclosureMode = "never",
+        pass_threshold: float = 1.0,
     ):
         super().__init__(name=name)
         self.system_prompt = system_prompt if system_prompt is not None else get_template(version).SYSTEM_PROMPT
         self.version = version
         self.model = model
         self.disclosure = self._validate_disclosure(disclosure)
+        self.pass_threshold = self._validate_pass_threshold(pass_threshold)
+        self.aggregator = self._aggregate_by_pass_threshold
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         tool_inputs = self._parse_trajectory(evaluation_case)

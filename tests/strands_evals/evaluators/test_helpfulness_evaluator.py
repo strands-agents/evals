@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from strands_evals import Case, Experiment
 from strands_evals.evaluators import HelpfulnessEvaluator
 from strands_evals.evaluators.helpfulness_evaluator import HelpfulnessRating, HelpfulnessScore
 from strands_evals.types import EvaluationData
@@ -166,3 +167,62 @@ async def test_evaluate_async(mock_agent_class, evaluation_data):
     prompt = call_args[0]
     assert "Tool call: search_web(" in prompt
     assert "Tool result: Paris is the capital and most populous city of France" in prompt
+
+
+@pytest.mark.parametrize(
+    "pass_threshold,score,expected_pass",
+    [
+        (0.667, HelpfulnessScore.NEUTRAL, False),
+        (0.667, HelpfulnessScore.SOMEWHAT_HELPFUL, True),
+        (0.333, HelpfulnessScore.SOMEWHAT_UNHELPFUL, True),
+        (1.0, HelpfulnessScore.VERY_HELPFUL, False),
+    ],
+)
+@patch("strands_evals.evaluators.helpfulness_evaluator.Agent")
+def test_pass_threshold_sets_test_pass(mock_agent_class, evaluation_data, pass_threshold, score, expected_pass):
+    mock_agent = Mock()
+    mock_agent.return_value = Mock(structured_output=HelpfulnessRating(reasoning="Test", score=score))
+    mock_agent_class.return_value = mock_agent
+    evaluator = HelpfulnessEvaluator(pass_threshold=pass_threshold)
+
+    result = evaluator.evaluate(evaluation_data)
+
+    assert result[0].test_pass is expected_pass
+
+
+@pytest.mark.asyncio
+@patch("strands_evals.evaluators.helpfulness_evaluator.Agent")
+async def test_pass_threshold_sets_test_pass_async(mock_agent_class, evaluation_data):
+    mock_agent = Mock()
+    mock_agent.invoke_async = AsyncMock(
+        return_value=Mock(structured_output=HelpfulnessRating(reasoning="Test", score=HelpfulnessScore.NEUTRAL))
+    )
+    mock_agent_class.return_value = mock_agent
+    evaluator = HelpfulnessEvaluator(pass_threshold=0.667)
+
+    result = await evaluator.evaluate_async(evaluation_data)
+
+    assert result[0].test_pass is False
+
+
+def test_pass_threshold_defaults_to_half():
+    assert HelpfulnessEvaluator().pass_threshold == 0.5
+
+
+def test_invalid_pass_threshold_raises():
+    with pytest.raises(ValueError, match="pass_threshold"):
+        HelpfulnessEvaluator(pass_threshold=1.5)
+
+
+def test_default_pass_threshold_is_not_serialized():
+    assert "pass_threshold" not in HelpfulnessEvaluator().to_dict()
+
+
+def test_pass_threshold_round_trips_through_experiment():
+    experiment = Experiment(cases=[Case(name="c", input="i")], evaluators=[HelpfulnessEvaluator(pass_threshold=0.75)])
+
+    data = experiment.to_dict()
+    reloaded = Experiment.from_dict(data)
+
+    assert data["evaluators"][0]["pass_threshold"] == 0.75
+    assert reloaded.evaluators[0].pass_threshold == 0.75
