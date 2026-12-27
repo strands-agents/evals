@@ -26,6 +26,7 @@ from .evaluators.coherence_evaluator import CoherenceEvaluator
 from .evaluators.conciseness_evaluator import ConcisenessEvaluator
 from .evaluators.correctness_evaluator import CorrectnessEvaluator
 from .evaluators.deterministic import (
+    AnswerLeakageEvaluator,
     Contains,
     Equals,
     SkillInvoked,
@@ -124,6 +125,7 @@ def _builtin_evaluator_types() -> dict[str, type[Evaluator]]:
         "Equals": Equals,
         "Contains": Contains,
         "StartsWith": StartsWith,
+        "AnswerLeakageEvaluator": AnswerLeakageEvaluator,
         "StateEquals": StateEquals,
         "StructuredOutputSimilarity": StructuredOutputSimilarity,
         "ToolCalled": ToolCalled,
