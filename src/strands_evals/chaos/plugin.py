@@ -270,10 +270,15 @@ class ChaosPlugin(Plugin):
         return corrupted
 
     def _apply_to_tool_blocks(self, effect: ChaosEffect, blocks: list) -> list:
-        """Apply effect to text blocks in a tool content list."""
+        """Apply effect to the JSON objects in a tool content list.
+
+        An object can arrive as a `json` block or as JSON text in a `text` block; both are corrupted.
+        """
         corrupted_blocks = []
         for block in blocks:
-            if isinstance(block, dict) and "text" in block:
+            if isinstance(block, dict) and isinstance(block.get("json"), dict):
+                block = {**block, "json": effect.apply(block["json"])}
+            elif isinstance(block, dict) and "text" in block:
                 text_data = block["text"]
                 if isinstance(text_data, str):
                     try:
