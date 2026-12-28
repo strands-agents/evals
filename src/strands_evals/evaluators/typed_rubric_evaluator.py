@@ -336,6 +336,9 @@ class TypedRubricEvaluator(Evaluator[InputT, OutputT]):
             RuntimeError: If no decision model is attached.
             TypeError: If a trace field is selected and `actual_trajectory` is not a `Session`.
             ValueError: If the state cannot be built or the response is incomplete or malformed.
+            Exception: The decision model's own error, unchanged: a System One backend rejects a malformed
+                provider response with `DecisionProviderResponseException` on strands-agents 1.71 and
+                later, `StructuredOutputException` before.
         """
         decision_model = self._decision_model
         if decision_model is None:
