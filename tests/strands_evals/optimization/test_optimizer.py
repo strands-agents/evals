@@ -273,6 +273,12 @@ def test_metrics_record_roles_ranges_and_effective_scale():
     assert config["constraints"] == ["Stars >= 3"]
 
 
+def test_a_list_score_range_is_read_as_a_range():
+    experiment = _experiment(evaluators=[Score(), Score(name="Stars", score_range=[1, 5])])
+    optimizer = _optimizer(experiment, objective=Maximize("Stars"))
+    assert optimizer._criteria.registry.range("Stars") == (1.0, 5.0)
+
+
 def test_a_derived_objective_resumes_by_its_name(tmp_path):
     def build(name):
         derived = Derived(name, lambda m: 1 - m["Score"], range=(0, 1))
