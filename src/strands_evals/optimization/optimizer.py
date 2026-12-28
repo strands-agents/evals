@@ -280,9 +280,7 @@ class Optimizer:
                 f"evaluator names must be unique; repeated: {repeated}; pass name=... to tell instances of one "
                 "evaluator class apart"
             )
-        registry = MetricRegistry(
-            {e.get_name(): tuple(getattr(e, "score_range", None) or (0.0, 1.0)) for e in evaluators}
-        )
+        registry = MetricRegistry({e.get_name(): getattr(e, "score_range", None) or (0.0, 1.0) for e in evaluators})
         self._criteria = Criteria(
             objective,
             constraints,
