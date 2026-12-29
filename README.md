@@ -452,6 +452,52 @@ evaluator = TrajectoryEvaluator(
 
 Disclosure requires a `Session` trajectory (`actual_trajectory`): it indexes the session's spans, so a raw message list is inlined as before, and `"always"` logs a warning when it can't build an index. Disclosure replaces only the actual trajectory: a case whose overflow comes from another prompt section, such as a very large `expected_trajectory`, still exceeds the judge window. `OutputEvaluator` scores a final output without a trajectory, so it does not take a `disclosure` argument.
 
+### Environment State Evaluation
+
+When an agent changes something (a database row, a file, an order), check the result instead of asking a judge whether the conversation sounds successful. Return the final state from the task, put the state you expect on the case, and compare them with `StateEquals`. It is deterministic and makes no model calls:
+
+```python
+import copy
+
+from strands import Agent, tool
+from strands_evals import Case, Experiment
+from strands_evals.evaluators import StateEquals
+from strands_evals.types import EnvironmentState
+
+ORDERS = {"1001": {"item": "KB-LINEAR", "status": "delivered"}}
+
+def task_function(case: Case) -> dict:
+    orders = copy.deepcopy(ORDERS)  # every case starts from the same state
+
+    @tool
+    def exchange_item(order_id: str, new_item: str) -> str:
+        """Exchange the item in a delivered order."""
+        orders[order_id].update(item=new_item, status="exchange requested")
+        return "Exchange requested"
+
+    agent = Agent(tools=[exchange_item], callback_handler=None)
+    response = agent(case.input)
+    return {
+        "output": str(response),
+        "environment_state": [EnvironmentState(name="orders", state=orders)],
+    }
+
+case = Case(
+    name="exchange-keyboard",
+    input="Exchange the keyboard in order 1001 for KB-CLICKY",
+    expected_environment_state=[
+        EnvironmentState(name="orders", state={"1001": {"item": "KB-CLICKY", "status": "exchange requested"}}),
+    ],
+)
+experiment = Experiment(cases=[case], evaluators=[StateEquals(name="orders")])
+report = experiment.run_evaluations(task_function)
+```
+
+- **Include records that must not change**, so an unrequested edit fails the case too.
+- **Leave out values that differ on every run**, such as timestamps and generated IDs. The comparison is exact.
+- **Use JSON types** (dicts with string keys, lists, strings, numbers). Tuples and integer keys come back from a saved experiment file as lists and strings, and no longer match.
+- **Check what the agent said separately**, for example with `Contains` or `OutputEvaluator`. `StateEquals` only sees the state.
+
 ### Trace-based Helpfulness Evaluation
 
 Evaluate agent helpfulness using OpenTelemetry traces with seven-level scoring:
@@ -1133,6 +1179,7 @@ These evaluators work directly with inputs and outputs without requiring OpenTel
 - **StructuredOutputSimilarity**: Field-level scoring of structured output against ground truth, with order-independent list matching and per-field metrics (requires the `stickler` extra)
 - **TypedRubricEvaluator**: Typed rubric answered by a decision model in one call, with deterministic scores
 - **Cascade**: Typed rubric first, with uncertain cases escalated to a fallback evaluator such as an LLM judge
+- **StateEquals**: Exact comparison of the environment state the task left behind with the expected state, no model
 - **Custom Evaluators**: Extensible base class for domain-specific logic
 
 ### Trace-Based Evaluators
