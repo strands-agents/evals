@@ -11,12 +11,8 @@ import pytest
 from pydantic import BaseModel
 from strands.decisions import DecisionMetadata, DecisionModel, DecisionResult, Uncertain
 from strands.decisions.typesafe_decision_model import TypeSafeDecisionModel
+from strands.types import exceptions as sdk_exceptions
 from strands.types.exceptions import ModelThrottledException, StructuredOutputException
-
-try:  # a malformed provider response raises this on strands-agents 1.71+, StructuredOutputException before
-    from strands.types.exceptions import DecisionProviderResponseException
-except ImportError:
-    DecisionProviderResponseException = StructuredOutputException
 
 from strands_evals import Case, Experiment
 from strands_evals.evaluators import Choice, Equals, Noul, Scale, TypedRubricEvaluator
@@ -1006,8 +1002,13 @@ async def test_low_confidence_answers_still_score_because_uncertainty_is_disable
     ],
 )
 async def test_malformed_spec_responses_are_rejected_by_the_sdk(answers, message):
+    # strands-agents before 1.71 raises StructuredOutputException here; 1.71 and later raise its own exception.
+    rejected = (
+        StructuredOutputException,
+        getattr(sdk_exceptions, "DecisionProviderResponseException", StructuredOutputException),
+    )
     model, _ = _typesafe(_response(answers))
-    with pytest.raises(DecisionProviderResponseException, match=message):
+    with pytest.raises(rejected, match=message):
         await _contract_rubric(model).evaluate_async(_case())
 
 
