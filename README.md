@@ -1275,8 +1275,8 @@ Evaluation imports code, fetches URLs or reads files based on these inputs, so t
   names and loads its experiment file.
 
 Review any experiment file or run folder you didn't write before you load it, since its Python runs
-with the judge model's credentials. For media you can't review, such as a dataset of URLs on other
-sites, run the evaluation in a container that holds only what the evaluation needs and can't reach
-internal services.
+with the full permissions of the evaluation process. For media you can't review, such as a dataset of
+URLs on other sites, run the evaluation in a container that holds only what the evaluation needs and
+can't reach internal services.
 
 To report a security issue, see [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications).
