@@ -1274,7 +1274,8 @@ Evaluation imports code, fetches URLs or reads files based on these inputs, so t
 - **Optimization run folders**: `strands-evals optimize resume` imports the Python its `cli.json`
   names and loads its experiment file.
 
-Load only files that you or your own tooling wrote. For a dataset you don't control, build the cases
-yourself and pass media as bytes.
+Review any of these you didn't write before you load it. For inputs you can't review, such as a
+dataset whose media URLs point at other sites, run the evaluation in an isolated environment, such as
+a container that holds only what the evaluation needs and can't reach internal services.
 
 To report a security issue, see [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications).
