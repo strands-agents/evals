@@ -752,7 +752,7 @@ print(result.summary())     # what shipped, the validation pick, the test report
 print(result.best.diff())   # the rewritten system prompt, as a unified diff
 ```
 
-The same run works from the command line (`strands-evals optimize run experiment.json --agent agent.py:create_agent`), including Strands harness config files (`--config agent.json`) and agent files exported by the strands CLI (`--agent agent.py` or `--agent agent.ts`). Every trial is saved as it finishes, so a stopped run resumes without paying twice. A run folder is trusted input: `strands-evals optimize resume` imports the agent factory and hooks named in its `cli.json`, so resume only runs that you started. To browse a run's progress, candidates, and trade-offs, even while it runs, use `strands-evals ui .` (runs go under `optimization/runs/` in the working directory by default; `base_dir=` or `--base-dir` puts them elsewhere). The budget counts the agent's rollouts only; the model calls that rewrite text and the LLM judges come on top, and `result.summary()` reports the tokens of each. The [`optimize`](.agents/skills/optimize/SKILL.md) skill walks a coding agent through such a run. Install with `pip install 'strands-agents-evals[optimization]'`; see the [Optimization guide](https://strandsagents.com/docs/user-guide/evals-sdk/optimization/).
+The same run works from the command line (`strands-evals optimize run experiment.json --agent agent.py:create_agent`), including Strands harness config files (`--config agent.json`) and agent files exported by the strands CLI (`--agent agent.py` or `--agent agent.ts`). Every trial is saved as it finishes, so a stopped run resumes without paying twice. To browse a run's progress, candidates, and trade-offs, even while it runs, use `strands-evals ui .` (runs go under `optimization/runs/` in the working directory by default; `base_dir=` or `--base-dir` puts them elsewhere). The budget counts the agent's rollouts only; the model calls that rewrite text and the LLM judges come on top, and `result.summary()` reports the tokens of each. The [`optimize`](.agents/skills/optimize/SKILL.md) skill walks a coding agent through such a run. Install with `pip install 'strands-agents-evals[optimization]'`; see the [Optimization guide](https://strandsagents.com/docs/user-guide/evals-sdk/optimization/).
 
 ### Custom Evaluators with Structured Output
 
@@ -1122,10 +1122,6 @@ report = experiment.run_evaluations(get_response)
 report.run_display()
 ```
 
-Media sources are trusted input. URLs are fetched, redirects included, from the machine that runs
-the evaluation, and file paths are read from its disk. For a dataset you don't control, download
-its media yourself and pass bytes, or run the evaluation where it can't reach internal services.
-
 ## Available Evaluators
 
 ### Output-Based Evaluators
@@ -1198,11 +1194,6 @@ loaded_experiment = Experiment.from_file("./experiment_files/customer_service_ev
 # - Versioning information
 ```
 
-Experiment files are trusted input. Loading and running one imports the Python files and modules it
-names, such as judge `tools` and the `model_cls` of a `StructuredOutputSimilarity` evaluator, and
-fetches or reads the media its cases name. Load only experiment files that you or your own tooling
-wrote, not ones that came with a cloned repository.
-
 ## Evaluation Metrics and Analysis
 
 Track comprehensive metrics across multiple dimensions:
@@ -1274,4 +1265,18 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
 
 ## Security
 
-See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+Some inputs make the machine that runs the evaluation import code or make requests, so treat them
+as trusted input:
+
+- An **experiment file** names Python files and modules that loading or running it imports, such as
+  judge `tools` and the `model_cls` of a `StructuredOutputSimilarity` evaluator.
+- A case's **media source** is fetched if it is a URL, redirects included, and read from disk if it
+  is a file path.
+- An **optimization run folder** names, in its `cli.json`, the agent factory and hooks that
+  `strands-evals optimize resume` imports.
+
+Load only files that you or your own tooling wrote, not ones that came with a cloned repository. For
+a dataset you don't control, build the cases yourself and pass media as bytes, or run the evaluation
+where it can't reach internal services.
+
+To report a security issue, see [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications).
