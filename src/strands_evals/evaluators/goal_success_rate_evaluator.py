@@ -48,6 +48,8 @@ class GoalSuccessRateEvaluator(Evaluator[InputT, OutputT]):
     - **Basic mode**: Evaluates goal success based on conversation analysis alone.
       The judge LLM infers user goals from the conversation and checks whether they were met.
       Uses a Yes/No scoring rubric (Yes=1.0, No=0.0).
+      It can pass an agent that sounds successful but took the wrong action, so prefer
+      assertion mode when the expected outcome is known.
     - **Assertion mode**: When `expected_assertion` is provided on the evaluation case,
       evaluates whether the agent's behavior satisfies the specified success assertions —
       human-authored statements describing expected agent actions, responses, or behaviors.

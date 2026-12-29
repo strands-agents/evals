@@ -1160,6 +1160,21 @@ Evaluate entire conversation sessions:
 - **GoalSuccessRateEvaluator**: Measures if user goals were achieved across the full conversation
 - **ContextUtilizationEvaluator** (experimental): Measures how much of the information the agent gathered it actually used, per tool
 
+Without a reference, `GoalSuccessRateEvaluator` infers the user's goals from the conversation. It can pass an agent that sounds successful but took the wrong action, so avoid gating a release on it alone. When you know the right outcome, set `expected_assertion` on the case and the judge checks the conversation against it:
+
+```python
+case = Case(
+    name="exchange-keyboard",
+    input="Exchange the keyboard in order #1001 for the clicky version",
+    expected_assertion=(
+        "The agent exchanged item KB-LINEAR for KB-CLICKY in order #1001, "
+        "refunded the difference to the original card, and changed nothing else."
+    ),
+)
+```
+
+Name the specific actions, identifiers, and values that must hold, and anything that must not change. If your task can return the final state (a database row, a file), compare it with `StateEquals` instead: it is deterministic and needs no judge model.
+
 ### Multimodal Evaluators
 These evaluators assess multimodal (image-to-text) responses using MLLM-as-a-Judge, with built-in rubrics that support both reference-based and reference-free evaluation:
 
