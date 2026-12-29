@@ -1122,6 +1122,10 @@ report = experiment.run_evaluations(get_response)
 report.run_display()
 ```
 
+Media sources are trusted input. URLs are fetched, redirects included, from the machine that runs
+the evaluation, and file paths are read from its disk. For a dataset you don't control, download
+its media yourself and pass bytes, or run the evaluation where it can't reach internal services.
+
 ## Available Evaluators
 
 ### Output-Based Evaluators
