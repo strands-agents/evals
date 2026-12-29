@@ -17,6 +17,7 @@ EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_BAD_INPUT = 2
 EXIT_RUNTIME_ERROR = 3
+EXIT_INTERRUPTED = 130  # 128 + SIGINT, as shells report Ctrl-C
 
 
 def make_global_parent() -> argparse.ArgumentParser:
