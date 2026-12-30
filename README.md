@@ -1265,4 +1265,18 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
 
 ## Security
 
-See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+Evaluation imports code, fetches URLs or reads files based on these inputs, so treat them as trusted:
+
+- **Experiment files**: the Python they name is imported, such as judge `tools` and a
+  `StructuredOutputSimilarity` `model_cls`.
+- **Case media**: URLs are fetched, redirects included, and file paths are read. The bytes go to the
+  judge model.
+- **Optimization run folders**: `strands-evals optimize resume` imports the Python its `cli.json`
+  names and loads its experiment file.
+
+Review any experiment file or run folder you didn't write before you load it, since its Python runs
+with the full permissions of the evaluation process. For media you can't review, such as a dataset of
+URLs on other sites, run the evaluation in a container that holds only what the evaluation needs and
+can't reach internal services.
+
+To report a security issue, see [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications).
