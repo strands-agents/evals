@@ -104,6 +104,7 @@ def test_run_saves_its_inputs_and_prints_the_result(experiment_path, tmp_path, c
         "reflection_max_tokens": None,
         "reflection_model_attempts": None,
         "reflection_max_retry_delay": None,
+        "curation_model": None,
         "search": None,
         "selection": None,
         "score_model": None,
@@ -489,6 +490,7 @@ def test_an_objective_hook_must_be_an_objective_and_alone(experiment_path, tmp_p
     [
         (["--final-pick", f"{AGENTS}:final_pick", "--n-finalists", "2"], "--final-pick and --n-finalists"),
         (["--search", f"{AGENTS}:search", "--reflection-model", "m"], "--search and --reflection-model"),
+        (["--search", f"{AGENTS}:search", "--curation-model", "m"], "--search and --curation-model"),
         (["--space", f"{AGENTS}:space"], "--build-task and --space go together"),
     ],
 )
@@ -976,6 +978,7 @@ def test_ctrl_c_while_printing_says_the_run_finished(experiment_path, tmp_path, 
     ("file_key", "flag"),
     [
         ('reflection_model = "some-model"\n', ["--search", f"{AGENTS}:search"]),
+        ('curation_model = "some-model"\n', ["--search", f"{AGENTS}:search"]),
         ("n_finalists = 3\n", ["--final-pick", f"{AGENTS}:final_pick"]),
     ],
 )
@@ -1605,3 +1608,99 @@ def test_a_constraint_table_may_set_its_bound_from_the_baseline(experiment_path,
     root = _only_run(tmp_path)
     assert json.loads((root / "cli.json").read_text())["constraints"] == ["tokens<=baseline*1.5"]
     assert json.loads((root / "run.json").read_text())["constraints"] == ["tokens <= baseline * 1.5"]
+
+
+def test_tune_skills_dynamic_declares_the_whole_library(tmp_path):
+    (tmp_path / "skills" / "triage").mkdir(parents=True)
+    (tmp_path / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    path = _write_config(tmp_path, skills="skills")
+    markers, tuned = _harness.declare(path, ["skills=dynamic"], tune_instructions=False)
+    assert type(markers["skills"]).__name__ == "DynamicSkillLibrary" and [t.kind for t in tuned] == ["skills"]
+    per_skill, _ = _harness.declare(path, ["skills"], tune_instructions=False)
+    assert type(per_skill["skills"]).__name__ == "SkillLibrary"
+
+
+def test_only_skills_can_be_dynamic(experiment_path, tmp_path, capsys):
+    args = _config_args(experiment_path, _write_config(tmp_path), tmp_path, "--tune", "instructions=dynamic")
+    assert main(args) == 2
+    assert "only skills can be dynamic" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("entry", "spec"),
+    [({"path": "skills", "dynamic": True}, "skills=dynamic"), ({"path": "skills"}, "skills")],
+)
+def test_a_run_files_tune_table_is_dynamic_with_dynamic_true(entry, spec):
+    assert _optimize._tune_spec("tune[0]", entry) == spec
+    with pytest.raises(ValueError, match="dynamic must be true"):
+        _optimize._tune_spec("tune[0]", {"path": "skills", "dynamic": False})
+
+
+class NoCuration(Proposer):
+    """Stands in for SkillCuration: proposes nothing, so no model is called."""
+
+    kinds = frozenset({"skills"})
+
+    async def propose(self, request):
+        return []
+
+    def observe(self, observation):
+        pass
+
+
+def _write_skills_config(folder: Path) -> Path:
+    (folder / "skills" / "triage").mkdir(parents=True)
+    (folder / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Use when.\n---\nDo.\n")
+    return _write_config(folder, skills="skills")
+
+
+def test_a_run_files_dynamic_skills_table_reaches_the_run(
+    experiment_path, tmp_path, monkeypatch, capsys, scripted_text_proposer
+):
+    monkeypatch.setattr("strands_evals.optimization.search.blocks.SkillCuration", NoCuration)
+    _write_skills_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    body = (
+        SETTINGS
+        + 'objective = ["maximize:Correct"]\nconfig = "agent.json"\n\n[tune.skills]\npath = "skills"\ndynamic = true\n'
+    )
+    assert main(["--json", "optimize", "run", str(_write_run_file(tmp_path, body))]) == 0
+    assert json.loads((_only_run(tmp_path) / "cli.json").read_text())["tune"] == ["skills=dynamic"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "reflections", "curations"),
+    [
+        ([], [], []),
+        (["--reflection-model", "a"], ["a"], []),  # the curator keeps its default model
+        (["--curation-model", "b"], [], ["b"]),
+        (["--reflection-model", "a", "--curation-model", "b"], ["a"], ["b"]),
+    ],
+)
+def test_each_proposers_model_has_its_own_flag(
+    experiment_path, tmp_path, monkeypatch, capsys, scripted_text_proposer, flags, reflections, curations
+):
+    models: dict[str, list] = {"reflection": [], "curation": []}
+    monkeypatch.setattr("strands_evals.optimization.search.blocks.SkillCuration", NoCuration)
+    monkeypatch.setattr(
+        _optimize, "Reflection", lambda model=None: models["reflection"].append(model) or AddInstruction()
+    )
+    monkeypatch.setattr(_optimize, "SkillCuration", lambda model=None: models["curation"].append(model) or NoCuration())
+    config = _write_skills_config(tmp_path)
+    assert main(_config_args(experiment_path, config, tmp_path, "--tune", "skills=dynamic", *flags)) == 0
+    assert models == {"reflection": reflections, "curation": curations}
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (
+            ["--tune", "skills=dynamic", "--no-tune-instructions", "--reflection-model", "a"],
+            "--reflection-model is set, but nothing tuned is text (--curation-model sets the model",
+        ),
+        (["--curation-model", "b"], "--curation-model is set, but no dynamic skill library is tuned"),
+    ],
+)
+def test_a_model_flag_with_nothing_for_its_proposer_is_an_error(experiment_path, tmp_path, capsys, flags, message):
+    assert main(_config_args(experiment_path, _write_skills_config(tmp_path), tmp_path, *flags)) == 2
+    assert message in capsys.readouterr().err

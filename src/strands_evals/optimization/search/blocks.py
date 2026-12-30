@@ -16,6 +16,7 @@ from ...types.optimization import IterationRecord, Values
 from ..declaration.space import ParamInfo, Space
 from .proposer import Proposer
 from .reflection import Reflection
+from .skill_curation import SkillCuration
 from .tpe import TPE
 
 logger = logging.getLogger(__name__)
@@ -493,7 +494,7 @@ class Search:
         `int`, `float`, and `one_of` keys, those under a choice's alternatives included -> `TPE()`
         ("numbers"). So `manager` goes to "structure" and `manager.window.window_size` to "numbers". A
         choice key with one option (a bare `component()`) goes to no block, since nothing can change it.
-        A `DynamicSkillLibrary` key has no default block: put it in a `Block` of your own.
+        A `DynamicSkillLibrary` key -> `SkillCuration()` ("skills").
         Default blocks are appended after the user's blocks, in the order their first key is declared, so
         `Search()` is the default search. `Thompson` is never a default block.
 
@@ -521,7 +522,7 @@ class Search:
                 block; or a `Nested` (given, or in `within`) whose outer block is an unnamed `Block` not in
                 this search, is outside its scope, or has keys that exist only under a choice in one of its
                 inner blocks; or, for the default schedule, structural blocks whose choices depend on each
-                other in a cycle; or a `DynamicSkillLibrary` key in no block.
+                other in a cycle.
         """
         params = space.params()
         order = {info.key: i for i, info in enumerate(params)}
@@ -596,11 +597,8 @@ class Search:
             if info.key in owner:
                 continue
             if info.kind == "skills":
-                raise ValueError(
-                    f"{info.key} is a DynamicSkillLibrary, which no default block proposes; put it in a "
-                    "Block whose proposer's kinds include 'skills'"
-                )
-            if info.kind == "text":
+                defaults.setdefault("skills", []).append(info.key)
+            elif info.kind == "text":
                 defaults.setdefault("text", []).append(info.key)
             elif info.kind == "choice":
                 if _is_structural(info):
@@ -608,9 +606,15 @@ class Search:
             else:
                 defaults.setdefault("numbers", []).append(info.key)
         for group, keys in defaults.items():
-            proposer: Proposer = (
-                Reflection() if group == "text" else TPE(n_startup_trials=2) if group == "structure" else TPE()
-            )
+            proposer: Proposer
+            if group == "text":
+                proposer = Reflection()
+            elif group == "skills":
+                proposer = SkillCuration()
+            elif group == "structure":
+                proposer = TPE(n_startup_trials=2)
+            else:
+                proposer = TPE()
             name = unique(group)
             logger.info(
                 "block=<%s>, proposer=<%s>, keys=<%s> | added a default block", name, type(proposer).__name__, keys
