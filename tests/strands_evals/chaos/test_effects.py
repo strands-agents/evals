@@ -115,6 +115,13 @@ class TestTruncateFields:
         result = effect.apply(response)
         assert result["nested"]["deep_value"] == "abc"
 
+    def test_truncates_strings_in_lists(self):
+        effect = TruncateFields(max_length=3)
+        response = {"results": [{"title": "abcdef", "price": 120}], "tags": ["abcdef", ["ghijkl"], 7]}
+        result = effect.apply(response)
+        assert result == {"results": [{"title": "abc", "price": 120}], "tags": ["abc", ["ghi"], 7]}
+        assert response["results"][0]["title"] == "abcdef"
+
     def test_empty_dict_returns_empty(self):
         effect = TruncateFields(max_length=5)
         assert effect.apply({}) == {}
