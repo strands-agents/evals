@@ -148,7 +148,8 @@ strands-evals/
 │   │   ├── declaration/                      # Markers, tunable / TunableFactory, Space (flat typed keys), files, tools
 │   │   ├── candidate.py                      # Candidate (typed values, content id, parent), diff
 │   │   ├── execution/                        # Trial statuses, default rollout, trace capture, TrialRunner
-│   │   ├── scoring/                          # Metric registry, objectives (incl. Pareto), constraints
+│   │   ├── scoring/                          # Metric registry, objectives (incl. Pareto), constraints; policy.py:
+│   │   │                                     # compliant(metric), a metric counted on policy-compliant runs only
 │   │   ├── score_model/                      # ScoreModel / Fit protocols, BayesBenchModel, effects, the ranking
 │   │   ├── bayesbench/                       # Factor encoder, conjugate posterior, prior-scale averaging, contrasts, held-out
 │   │   │                                     # diagnostics; numpy/scipy only, imported only by score_model/bayesbench.py
