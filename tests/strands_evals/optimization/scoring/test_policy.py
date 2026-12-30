@@ -2,13 +2,19 @@ import pytest
 
 from strands_evals.optimization import (
     AtLeast,
+    AtMost,
     Criteria,
+    Derived,
     Maximize,
     MetricRegistry,
+    Minimize,
+    Pareto,
+    Policy,
+    WeightedSum,
     compliant,
 )
 from strands_evals.optimization.scoring.objectives import score
-from strands_evals.optimization.scoring.policy import POLICY_METRIC
+from strands_evals.optimization.scoring.policy import DEFAULT_FLOOR_OFFSET, POLICY_METRIC, with_policy
 from strands_evals.types.evaluation import NOT_APPLICABLE, EvaluationOutput
 from strands_evals.types.optimization import CaseSplit, TrialRecord, TrialStatus, Usage
 
@@ -116,3 +122,80 @@ def test_a_crashed_run_counts_as_the_worst_of_both():
     train = score("c1", records, criteria, SPLITS).train
     assert train.metrics_by_case["a"]["CompliantTaskSuccess"] == 0.0
     assert train.metrics_by_case["a"][POLICY] == 0.0
+
+
+# ---- `Policy(...)` items: the goals they make --------------------------------------------------------------------
+
+
+def test_a_policy_item_holds_the_rule_as_given():
+    rule = "  Never state a **fee**\nthat no tool result gives.  "
+    assert Policy(rule).text == rule  # never stripped or reworded
+    assert str(Policy("Ask first.")) == "Policy('Ask first.')"
+    assert (Policy().text, str(Policy())) == ("", "Policy()")
+    assert Policy("Ask first.") == Policy("Ask first.") != Policy()
+
+
+def test_a_policy_item_rejects_what_is_not_a_rule():
+    with pytest.raises(TypeError, match="as a text, got list"):
+        Policy(["Ask first."])
+    with pytest.raises(ValueError, match="blank"):
+        Policy("  \n")
+
+
+def test_the_objective_is_wrapped_and_the_default_floor_added():
+    objective, constraints, wrapped = with_policy(Maximize("TaskSuccess"), [AtMost("tokens", 3000)], REGISTRY)
+    assert str(objective) == "Maximize(CompliantTaskSuccess)" and wrapped == ("TaskSuccess",)
+    floor = constraints[-1]
+    assert isinstance(floor, AtLeast) and floor.metric == POLICY
+    assert floor.baseline_offset == DEFAULT_FLOOR_OFFSET == -0.05
+    assert [type(c).__name__ for c in constraints] == ["AtMost", "AtLeast"]
+    criteria = Criteria(objective, constraints, REGISTRY)
+    assert criteria.goal_metrics == ("CompliantTaskSuccess", "tokens", POLICY)
+
+
+def test_a_floor_the_user_wrote_replaces_the_default():
+    own = AtLeast(POLICY_METRIC, 0.95)
+    _, constraints, _ = with_policy(Maximize("TaskSuccess"), [own], REGISTRY)
+    assert constraints == (own,)
+
+
+def test_only_maximized_evaluator_metrics_are_wrapped():
+    own = Derived("double", lambda m: 2 * m["Stars"], range=(2, 10))
+    objective, _, wrapped = with_policy(
+        WeightedSum(
+            Maximize("TaskSuccess", weight=2),
+            Maximize("Stars"),
+            Maximize(own),
+            Minimize("tokens", scale=1000),
+            Maximize(POLICY),
+        ),
+        [],
+        REGISTRY,
+    )
+    assert isinstance(objective, WeightedSum) and wrapped == ("TaskSuccess", "Stars")
+    assert [str(o) for o in objective.objectives] == [
+        "Maximize(CompliantTaskSuccess, weight=2)",
+        "Maximize(CompliantStars)",
+        "Maximize(double)",
+        "Minimize(tokens, scale=1000)",
+        f"Maximize({POLICY})",
+    ]
+    assert objective.objectives[1].derived.range == (1.0, 5.0)  # a wrapped metric keeps its own range
+    pareto, _, _ = with_policy(Pareto(Maximize("TaskSuccess"), Minimize("tokens")), [], REGISTRY)
+    assert isinstance(pareto, Pareto) and str(pareto) == "Pareto(Maximize(CompliantTaskSuccess), Minimize(tokens))"
+    lone, _, wrapped = with_policy(Minimize("tokens"), [AtLeast("TaskSuccess", 0.9)], REGISTRY)
+    assert str(lone) == "Minimize(tokens)" and wrapped == ()  # a cost objective: the floor alone carries the policy
+
+
+def test_without_an_objective_every_other_evaluator_counts_in_its_compliant_form():
+    objective, _, wrapped = with_policy(None, [], REGISTRY)
+    assert str(objective) == "WeightedSum(Maximize(CompliantTaskSuccess), Maximize(CompliantStars))"
+    assert wrapped == ("TaskSuccess", "Stars")
+    alone, _, wrapped = with_policy(None, [], MetricRegistry({POLICY: (0.0, 1.0)}))
+    assert str(alone) == f"Maximize({POLICY})" and wrapped == ()
+
+
+def test_a_shorthand_name_is_resolved_before_it_is_wrapped():
+    registry = MetricRegistry({"HelpfulnessEvaluator": (0.0, 1.0), POLICY: (0.0, 1.0)})
+    objective, _, wrapped = with_policy(Maximize("Helpfulness"), [], registry)
+    assert str(objective) == "Maximize(CompliantHelpfulnessEvaluator)" and wrapped == ("HelpfulnessEvaluator",)

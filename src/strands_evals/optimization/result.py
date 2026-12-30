@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..case import Case
 from ..evaluators.evaluator import Evaluator
-from ..types.evaluation import EvaluationData
+from ..types.evaluation import NOT_APPLICABLE, EvaluationData
 from ..types.evaluation_report import EvaluationReport
 from ..types.optimization import (
     LABEL_OUTCOMES,
@@ -206,6 +206,94 @@ class RunCost(BaseModel):
         return sum((spend.usage for spend in spends), sum(self.benchmark.values(), Usage.zero()))
 
 
+class PolicyCounts(BaseModel):
+    """How one candidate's runs on one split stood against the policy.
+
+    Attributes:
+        judged: Runs the policy evaluator gave a verdict on.
+        compliant: Of those, the runs with no counted finding.
+        findings: Per rule given to the evaluator (`PolicySummary.constraints`), in order: the judged runs with a
+            counted finding under it.
+        sources: Where the items the counted findings cite come from ("constraint 1", "system prompt", "original
+            text of <name>"; "rewritable text" for a text's conflict with itself) -> the judged runs with such a
+            finding.
+        kinds: What the counted findings are about ("behaviour", or what a rewritable text does to the policy)
+            -> the judged runs with such a finding.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    judged: int
+    compliant: int
+    findings: list[int]
+    sources: dict[str, int] = {}
+    kinds: dict[str, int] = {}
+
+
+class PolicySummary(BaseModel):
+    """The run's policy and how the baseline and the champion stood against it.
+
+    Attributes:
+        evaluator: The policy evaluator's name, the compliance metric.
+        constraints: The rules given to the evaluator beyond the agent's own texts (`PolicyEvaluator.policy`),
+            verbatim; empty when the agent's own texts are the whole policy.
+        compliant_metrics: The evaluator metrics the objective counted on compliant runs only; empty in a run
+            without `Policy(...)` items, whose goals are as the user wrote them.
+        candidates: Candidate id -> split -> its counts, for the baseline and the champion on every split they
+            have judged runs on.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    evaluator: str
+    constraints: list[str]
+    compliant_metrics: list[str]
+    candidates: dict[str, dict[SplitName, PolicyCounts]]
+
+
+def policy_summary(
+    records: Mapping[str, Mapping[Any, TrialRecord]],
+    *,
+    evaluator: str,
+    constraints: Sequence[str],
+    compliant_metrics: Sequence[str],
+    ids: Iterable[str],
+) -> PolicySummary:
+    """Count, per candidate in `ids` and split, the runs the policy evaluator judged, those it found compliant, and
+    per rule those with a counted finding (read from each run's `details[evaluator]` rows' `metadata`)."""
+    candidates: dict[str, dict[SplitName, PolicyCounts]] = {}
+    for candidate in ids:
+        by_split: dict[SplitName, dict[str, Any]] = {}
+        for record in records.get(candidate, {}).values():
+            rows = [row for row in record.details.get(evaluator, []) if row.label != NOT_APPLICABLE]
+            if evaluator not in record.evaluations or not rows:
+                continue
+            counts = by_split.setdefault(
+                record.split,
+                {"judged": 0, "compliant": 0, "findings": [0] * len(constraints), "sources": {}, "kinds": {}},
+            )
+            counts["judged"] += 1
+            counts["compliant"] += record.evaluations[evaluator].score >= 1.0
+            counted = [
+                finding for row in rows for finding in (row.metadata or {}).get("findings", []) if finding.get("counts")
+            ]
+            for index in {finding.get("constraint") for finding in counted}:
+                if isinstance(index, int) and 1 <= index <= len(constraints):
+                    counts["findings"][index - 1] += 1
+            for source in {finding.get("source") or "rewritable text" for finding in counted}:
+                counts["sources"][source] = counts["sources"].get(source, 0) + 1
+            for kind in {finding.get("kind") for finding in counted} - {None}:
+                counts["kinds"][kind] = counts["kinds"].get(kind, 0) + 1
+        if by_split:
+            candidates[candidate] = {split: PolicyCounts(**counts) for split, counts in by_split.items()}
+    return PolicySummary(
+        evaluator=evaluator,
+        constraints=list(constraints),
+        compliant_metrics=list(compliant_metrics),
+        candidates=candidates,
+    )
+
+
 class OptimizationResult(BaseModel):
     """What a run returns, saved and reloaded whole (`to_file` / `from_file`; the run writes `<run>/result.json`).
 
@@ -256,6 +344,8 @@ class OptimizationResult(BaseModel):
             `load_transcript(row["transcript"])` reads one back. So `display(include_actual_trajectory=True)`
             shows None. Display only: nothing in the run reads it.
         rows: Every grain's rows (`to_rows`), computed when the result was built.
+        policy: The run's policy and how the baseline and the champion stood against it; None in a run without
+            a policy evaluator.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -282,6 +372,7 @@ class OptimizationResult(BaseModel):
     # Left out of the repr: every trial's rows and evaluation data, hundreds of kilobytes on a real run.
     reports: dict[str, dict[SplitName, EvaluationReport]] = Field(repr=False)
     rows: dict[Grain, list[dict[str, Any]]] = Field(repr=False)
+    policy: PolicySummary | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -321,6 +412,38 @@ class OptimizationResult(BaseModel):
         """
         return self.validation.champion_id != self.baseline_id
 
+    def _policy_lines(self) -> list[tuple[str, str]]:
+        """The header lines of a run with a policy evaluator: how many rules it was given, and per split the
+        compliant runs and the findings per rule, the baseline's then the champion's."""
+        policy = self.policy
+        if policy is None:
+            return []
+        n = len(policy.constraints)
+        rules = f"{n} rule{'' if n == 1 else 's'} and the agent's own texts" if n else "the agent's own texts"
+        lines = [("Policy", f"{rules}, judged by {policy.evaluator}")]
+        shown = list(dict.fromkeys([self.baseline_id, self.best.id]))
+        for split in ("train", "validation", "test"):
+            counts = [(c, policy.candidates.get(c, {}).get(split)) for c in shown]  # type: ignore[call-overload]
+            if not any(found for _, found in counts):
+                continue
+            runs = "; ".join(f"{self._label(c)} {found.compliant}/{found.judged}" for c, found in counts if found)
+            lines.append((f"Compliant runs, {split}", runs))
+            if n:
+                by_constraint = "; ".join(
+                    f"{self._label(c)} " + ", ".join(f"#{i + 1}: {k}" for i, k in enumerate(found.findings))
+                    for c, found in counts
+                    if found
+                )
+                lines.append((f"Runs with a finding, {split}", by_constraint))
+            if any(found.sources for _, found in counts if found):
+                by_source = "; ".join(
+                    f"{self._label(c)} " + (", ".join(f"{s}: {k}" for s, k in sorted(found.sources.items())) or "none")
+                    for c, found in counts
+                    if found
+                )
+                lines.append((f"Runs with a finding by source, {split}", by_source))
+        return lines
+
     def summary(self) -> str:
         """The run as a header of recorded values, then tables: validation (one row per candidate, or per
         candidate and goal when there are several goals), why each candidate that can't ship can't, the test
@@ -334,6 +457,7 @@ class OptimizationResult(BaseModel):
             first += [("Constraints", "; ".join(self.constraints)), ("P(met) >=", threshold)]
             if v.constraints and v.constraints != self.constraints:
                 first += [("On validation", "; ".join(v.constraints))]
+        first += self._policy_lines()
         rollouts = f"{self.rollouts_spent:,}" + ("" if self.max_rollouts is None else f" / {self.max_rollouts:,}")
         pairs = [
             ("Stop reason", self.stop_reason, "Rollouts", rollouts),

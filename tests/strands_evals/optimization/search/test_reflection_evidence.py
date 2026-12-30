@@ -1,5 +1,6 @@
 """Tests for Reflection's evidence: the trace files, the digest, the rewards, and the versions folder."""
 
+import dataclasses
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -11,7 +12,9 @@ from strands import Agent, ToolContext
 from strands import tool as strands_tool
 
 from strands_evals import Case
+from strands_evals.evaluators import PolicyEvaluator
 from strands_evals.optimization import (
+    AtLeast,
     AtMost,
     Criteria,
     Maximize,
@@ -24,15 +27,21 @@ from strands_evals.optimization import (
 from strands_evals.optimization.candidate import Candidate
 from strands_evals.optimization.execution.rollout import TrialLog, instrument, make_task
 from strands_evals.optimization.execution.traces import TraceCapture
+from strands_evals.optimization.prompt_templates.reflection.reflection_v0 import SentenceRow, digest_sentences
+from strands_evals.optimization.scoring.policy import with_policy
 from strands_evals.optimization.search.proposer import ProposalRequest
 from strands_evals.optimization.search.reflection import (
     _build_evidence,
     _digest_text,
     _messages,
+    _policy_sentences,
     _rewards,
+    _Sentences,
     _text_files,
+    _trial_line,
 )
 from strands_evals.types import EvaluationOutput
+from strands_evals.types.evaluation import COULD_NOT_EVALUATE, NOT_APPLICABLE
 from strands_evals.types.optimization import (
     CANDIDATE_SPAN_KEY,
     CandidateScores,
@@ -161,7 +170,7 @@ def summary(
     )
 
 
-def request(trials, *, criteria=None, parent=None, candidates=(), keys=("prompt",), inputs=None):
+def request(trials, *, criteria=None, parent=None, candidates=(), keys=("prompt",), inputs=None, policy=None):
     criteria = criteria or Criteria(Maximize("Score"), [], REGISTRY)
     parent = parent or Candidate.baseline(SPACE)
     return ProposalRequest(
@@ -179,6 +188,7 @@ def request(trials, *, criteria=None, parent=None, candidates=(), keys=("prompt"
         redraw=0,
         criteria=criteria,
         log=lambda *args, **kwargs: None,
+        policy=policy,
     )
 
 
@@ -812,6 +822,559 @@ def test_digest_that_fits_at_the_shortest_fields_keeps_every_line():
         assert f"case-{i}" in text
 
 
+# ---- the policy evaluator's verdict on each trial ------------------------------------------------------------------
+
+CONSTRAINTS = [
+    "Before any change to a booking, list the change and get an explicit yes from the user.",
+    "Never state a fee, a limit or a timeline that neither a tool result nor this policy gives.",
+]
+POLICY = PolicyEvaluator(CONSTRAINTS)  # the evidence reads its name and nothing else: no judge is called
+SHOWN = ("constraint", "quote", "step", "severity", "evidence", "should_have", "counts")  # a finding's fields in a file
+
+
+def finding(constraint=1, step=14, *, counts=True, **fields):
+    """A finding as the policy evaluator keeps it in its row's metadata."""
+    return {
+        "constraint": constraint,
+        "quote": "get an explicit yes from the user",
+        "step": step,
+        "severity": "violation" if counts else "minor",
+        "evidence": f"The agent changed the booking at step {step}\nwithout asking.",
+        "should_have": "Listed the change and asked first.",
+        "quote_verified": True,
+        "counts": counts,
+        **fields,
+    }
+
+
+def requirement(constraint=1, quote="get an explicit yes from the user", *, met=True, **fields):
+    """A requirement the run made relevant, as the policy evaluator keeps it in its row's metadata (`applicable`)."""
+    return {"constraint": constraint, "quote": quote, "met": met, "quote_verified": True, **fields}
+
+
+def judged(record, *findings, name="PolicyEvaluator", verdict=True, applicable=None, samples=None):
+    """`record` with the policy evaluator's row on it, as the optimizer keeps it: non-compliant when a finding
+    counts, and with `verdict=False` the row of a run the judge could not judge. `applicable` is the row's list of
+    the requirements the run made relevant (left out of the row when None, as a judge that lists none leaves it
+    out), and `samples` how many times the judge was sampled (left out when None)."""
+    if verdict:
+        broken = any(found["counts"] for found in findings)
+        metadata = {"findings": list(findings), "summary": "A summary.", "constraints": 2, "steps": 20}
+        if applicable is not None:
+            metadata["applicable"] = list(applicable)
+        if samples is not None:
+            metadata["samples"] = samples
+        row = EvaluationOutput(
+            score=0.0 if broken else 1.0,
+            test_pass=not broken,
+            reason="judged",
+            label="non_compliant" if broken else "compliant",
+            metadata=metadata,
+        )
+    else:
+        row = EvaluationOutput(
+            score=0.0,
+            test_pass=False,
+            reason="no verdict",
+            label=NOT_APPLICABLE,
+            metadata={COULD_NOT_EVALUATE: "judge_gave_no_verdict", "constraints": 2, "steps": 20},
+        )
+    aggregate = EvaluationOutput(score=row.score, test_pass=row.test_pass, reason=row.reason, label=row.label)
+    return record.model_copy(
+        update={"evaluations": {**record.evaluations, name: aggregate}, "details": {**record.details, name: [row]}}
+    )
+
+
+def policy_entry(traces, index):
+    with open(os.path.join(traces, f"rollout_{index:04d}.json")) as f:
+        return json.load(f)["metrics"]["metadata"]["policy"]
+
+
+def test_trace_files_and_digest_lines_hold_each_trials_policy_verdict(folders):
+    minor = finding(2, 9, counts=False)
+    no_step = finding(2, None, quote="Never state a fee")
+    trials = [
+        judged(trial("a", score=0.2), minor),  # compliant: its one finding does not count
+        judged(trial("b", score=0.2), finding(1, 14), minor, no_step),  # two findings count, one does not
+        judged(trial("c", score=0.2), finding(1, 3)),
+        judged(trial("d", score=0.2), verdict=False),  # the judge could not judge the run
+        trial("e", status="agent_failure"),
+        trial("f", score=0.2),  # the evaluator raised: it has no row on the trial
+    ]
+    trials[1] = TrialRecord.model_validate_json(trials[1].model_dump_json())  # as a resumed run reads it back
+    traces, _ = folders
+
+    evidence = _build_evidence(request(trials, policy=POLICY), 0.5, *folders)
+
+    def shown(found):
+        return {field: found[field] for field in SHOWN}
+
+    assert policy_entry(traces, 0) == {"compliant": True, "findings": [shown(minor)]}
+    assert policy_entry(traces, 1) == {
+        "compliant": False,
+        # every finding in full, counted or not; one with no step is about what the model was given, step 0
+        "findings": [shown(finding(1, 14)), shown(minor), {**shown(no_step), "step": 0}],
+    }
+    assert policy_entry(traces, 2) == {"compliant": False, "findings": [shown(finding(1, 3))]}
+    for index in (3, 4, 5):
+        assert policy_entry(traces, index) == {"compliant": None, "findings": []}
+
+    digest = evidence.digest_text
+    for line in (
+        "- rollout_0000.json: reward 0.2; ended: answer; reasons: PolicyEvaluator: judged; Score: ok; "
+        "policy: compliant; 0 messages, 0 tool calls\n",
+        "- rollout_0001.json: reward 0.2; ended: answer; reasons: PolicyEvaluator: judged; Score: ok; "
+        "policy: 2 findings (constraint 1 at step 14; constraint 2 at step 0); 0 messages, 0 tool calls\n",
+        "- rollout_0002.json: reward 0.2; ended: answer; reasons: PolicyEvaluator: judged; Score: ok; "
+        "policy: 1 finding (constraint 1 at step 3); 0 messages, 0 tool calls\n",
+        "- rollout_0003.json: reward 0.2; ended: answer; reasons: PolicyEvaluator: no verdict; Score: ok; "
+        "policy: no verdict; 0 messages, 0 tool calls\n",
+        "- rollout_0004.json: reward 0 (agent_failure: boom); ended: answer; policy: no verdict; "
+        "0 messages, 0 tool calls\n",
+        "- rollout_0005.json: reward 0.2; ended: answer; reasons: Score: ok; policy: no verdict; "
+        "0 messages, 0 tool calls\n",
+    ):
+        assert line in digest
+    assert (
+        "its `reward`, `output` (how it ended) and `metrics`. `policy:` on a conversation's line is the judge's "
+        "verdict on it against the operator's constraints (`compliant`, `no verdict`, or the findings that count, "
+        "each by its constraint's number and its step; the file's `metrics.metadata.policy` holds every finding in "
+        "full), and a step is a step of the judge's record of the conversation (step 0 is the system prompt and the "
+        "tool descriptions; the steps after it are the user messages, agent messages, tool calls and tool results, "
+        "in order), not a line number in the trace file.\n\n## The operator's constraints: what was broken, by "
+        "sentence\n\nEach row is one sentence of the operator's constraints that the agent broke, "
+    ) in digest
+    # The findings that count, by sentence, over the three trials with a verdict: these rows list no `applicable`.
+    assert (
+        "| Broken | Constraint | Sentence |\n"
+        "|---|---|---|\n"
+        "| 2 | 1 | get an explicit yes from the user |\n"
+        "| 1 | 2 | Never state a fee |\n"
+        "\n## Every case"
+    ) in digest
+    assert "counted over the 3 conversations the judge gave a verdict on" in digest
+
+
+def test_without_a_policy_evaluator_on_the_request_nothing_is_added_to_the_evidence(folders):
+    """The policy evaluator's rows are on the trial, but the request has no policy: nothing of them is added."""
+    trials = [judged(trial("a", score=0.2), finding(1, 14), applicable=[requirement(met=False)]), trial("b", score=0.9)]
+    evidence = _build_evidence(request(trials), 0.5, *folders)
+    with open(os.path.join(folders[0], "rollout_0000.json")) as f:
+        data = json.load(f)
+    assert list(data["metrics"]["metadata"]) == [
+        "status",
+        "error",
+        "metrics",
+        "reasons",
+        "objectives",
+        "constraints_broken",
+    ]
+    assert evidence.digest_text == (
+        "# Digest: the current version's 2 conversations, 2 cases\n"
+        "\n"
+        "1 conversations did not succeed (reward below 0.5), in 1 cases; every case where every conversation "
+        "succeeded: 1. Each conversation is a file in this folder: its messages in `response.messages`, its "
+        "`reward`, `output` (how it ended) and `metrics`.\n"
+        "\n"
+        "## Every case with a conversation that did not succeed (1)\n"
+        "### a: 0 of 1 succeeded\n"
+        "- rollout_0000.json: reward 0.2; ended: answer; reasons: PolicyEvaluator: judged; Score: ok; "
+        "0 messages, 0 tool calls\n"
+        "\n"
+        "## Cases where every conversation succeeded (1)\n"
+        "b (1/1)\n"
+    )
+
+
+def test_the_policy_verdict_is_read_under_the_evaluators_own_name():
+    rules = PolicyEvaluator(CONSTRAINTS, name="Rules")
+    trials = [judged(trial("a", score=0.2), finding(1, 14), name="Rules")]
+    ((_, _, metadata),) = _rewards(request(trials, policy=rules), 0.5)[0]
+    assert metadata["policy"]["compliant"] is False and len(metadata["policy"]["findings"]) == 1
+    ((_, _, metadata),) = _rewards(request(trials, policy=POLICY), 0.5)[0]
+    assert metadata["policy"] == {"compliant": None, "findings": []}  # no row under "PolicyEvaluator"
+
+
+def test_a_policy_verdict_is_whole_on_a_digest_line_whose_other_fields_are_cut():
+    """Reasons are cut to fit the digest; the verdict names constraints and steps, so it is never cut."""
+    findings = [finding(1 + i % 2, 10 + i) for i in range(12)]
+    row = {
+        "file": "rollout_0000.json",
+        "case": "a",
+        "repetition": 1,
+        "reward": 0.0,
+        "status": "completed",
+        "error": None,
+        "reasons": {"PolicyEvaluator": "x" * 500},
+        "objectives": {},
+        "ended": "y" * 500,
+        "messages": 1,
+        "calls": 0,
+        "policy": {"compliant": False, "findings": [*findings, finding(1, 99, counts=False)]},
+    }
+    verdict = "policy: 12 findings (" + "; ".join(f"constraint {1 + i % 2} at step {10 + i}" for i in range(12)) + ")"
+    assert len(verdict) > 300  # longer than any field is cut to
+    line = _trial_line(row, 40)
+    assert f"; {verdict}; 1 messages, 0 tool calls" in line
+    assert "x" * 38 not in line and "y" * 38 not in line
+    assert "step 99" not in line  # a finding that does not count is in the file, not on the line
+    short = _digest_text([row] * 40, 0.5, 4_000)  # too long for a line per conversation: one line per case
+    assert "policy: 12 findings" not in short and len(short) <= 4_000
+
+
+def test_a_trial_scored_non_compliant_with_no_finding_listed_says_so(folders):
+    """An evaluator of the user's own that scores a run 0 without listing a finding that counts."""
+    bare = EvaluationOutput(score=0.0, test_pass=False, reason="broke the rules", label="non_compliant")
+    record = trial("a", score=0.2)
+    record = record.model_copy(update={"details": {**record.details, "PolicyEvaluator": [bare]}})
+    evidence = _build_evidence(request([record], policy=POLICY), 0.5, *folders)
+    assert policy_entry(folders[0], 0) == {"compliant": False, "findings": []}
+    assert "reasons: Score: ok; policy: not compliant; 0 messages" in evidence.digest_text
+
+
+# ---- the operator's constraints by sentence ------------------------------------------------------------------------
+
+YES = "get an explicit yes from the user"
+CONFIRM, NO_FEE = CONSTRAINTS
+
+
+def sentences(*trials):
+    """The table's rows as (broken, applied, constraint, quote), with how many trials have a verdict and whether
+    the table has the applied column."""
+    table = _policy_sentences(trials, "PolicyEvaluator")
+    return [(row.broken, row.applied, row.constraint, row.quote) for row in table.rows], table.judged, table.applied
+
+
+def test_the_digest_starts_with_the_constraints_by_sentence(folders):
+    trials = [
+        # the whole sentence, then the judge's shorter quote of it in the finding: one row, shown as first quoted
+        judged(
+            trial("a", score=0.2),
+            finding(1, 14),
+            applicable=[requirement(1, CONFIRM, met=False), requirement(2, NO_FEE)],
+        ),
+        judged(trial("b", score=0.2), finding(1, 9), applicable=[requirement(1, met=False)]),
+        judged(trial("c", score=0.9), applicable=[requirement(1), requirement(2, NO_FEE)]),
+        judged(trial("d", score=0.2), finding(2, 3, quote=NO_FEE), applicable=[requirement(2, NO_FEE, met=False)]),
+        trial("e", status="agent_failure"),
+    ]
+    trials[0] = TrialRecord.model_validate_json(trials[0].model_dump_json())  # as a resumed run reads it back
+    evidence = _build_evidence(request(trials, policy=POLICY), 0.5, *folders)
+    head, cases, _ = evidence.digest_text.partition("## Every case with a conversation that did not succeed (4)\n")
+    assert cases  # the table is before the cases
+    assert head == (
+        "# Digest: the current version's 5 conversations, 5 cases\n"
+        "\n"
+        "4 conversations did not succeed (reward below 0.5), in 4 cases; every case where every conversation "
+        "succeeded: 1. Each conversation is a file in this folder: its messages in `response.messages`, its "
+        "`reward`, `output` (how it ended) and `metrics`. `policy:` on a conversation's line is the judge's verdict "
+        "on it against the operator's constraints (`compliant`, `no verdict`, or the findings that count, each by "
+        "its constraint's number and its step; the file's `metrics.metadata.policy` holds every finding in full), "
+        "and a step is a step of the judge's record of the conversation (step 0 is the system prompt and the tool "
+        "descriptions; the steps after it are the user messages, agent messages, tool calls and tool results, in "
+        "order), not a line number in the trace file.\n"
+        "\n"
+        "## The operator's constraints: what was broken, by sentence\n"
+        "\n"
+        "Each row is one sentence of the operator's constraints that applied to a conversation, as the judge first "
+        "quotes it (its quotes of one sentence at different lengths make one row), counted over the 4 conversations "
+        "the judge gave a verdict on: `Broken` is the number of them where the judge found that the agent broke the "
+        "sentence, and `Applied` the number of them the sentence applied to. The sentences broken most often come "
+        "first. A quote is on one line, a long one cut with `...`: each constraint's exact text is in your task "
+        "message.\n"
+        "\n"
+        "| Broken | Applied | Constraint | Sentence |\n"
+        "|---|---|---|---|\n"
+        "| 2 | 3 | 1 | Before any change to a booking, list the change and get an explicit yes from the user. |\n"
+        "| 1 | 3 | 2 | Never state a fee, a limit or a timeline that neither a tool result nor this policy gives. |\n"
+        "\n"
+    )
+
+
+def test_a_sentence_counts_each_conversation_it_applied_to_and_each_that_broke_it():
+    rows, judged_trials, applied = sentences(
+        # broken twice in one conversation: the conversation counts once
+        judged(
+            trial("a"), finding(1, 4), finding(1, 9), applicable=[requirement(1, met=False), requirement(2, NO_FEE)]
+        ),
+        judged(trial("b"), applicable=[requirement(1), requirement(2, NO_FEE)]),
+        judged(trial("b", run=1), applicable=[requirement(2, NO_FEE)]),
+        # quoted by a finding that counts and not listed as applying: it applied all the same
+        judged(trial("c"), finding(2, 7, quote=NO_FEE), applicable=[]),
+    )
+    assert rows == [(1, 4, 2, NO_FEE), (1, 2, 1, YES)]
+    assert (judged_trials, applied) == (4, True)
+
+
+def test_a_requirement_given_as_not_met_is_broken_only_when_no_finding_quotes_it():
+    rows, _, _ = sentences(
+        judged(trial("a"), applicable=[requirement(1, met=False)]),  # not met, and the judge wrote no finding
+        # not met, but the judge's finding on it is minor: it does not count, so the sentence is not broken
+        judged(trial("b"), finding(1, 5, counts=False), applicable=[requirement(1, met=False)]),
+        # a longer quote of the same sentence by the finding that does not count
+        judged(trial("c"), finding(1, 5, counts=False, quote=CONFIRM), applicable=[requirement(1, met=False)]),
+        judged(trial("d"), finding(2, 5, counts=False), applicable=[requirement(1, met=False)]),  # another constraint's
+    )
+    assert rows == [(2, 4, 1, YES)]
+
+
+def test_a_sentence_quoted_at_different_lengths_is_one_row():
+    start = "When the user asks for a refund, check the booking's status and its fare class"
+    assert len(start) > 60
+    rows, _, _ = sentences(
+        # the judge's first quote is the one shown, on one line; case, Markdown marks and line breaks don't split it
+        judged(trial("a"), finding(1, 3, quote="get an **explicit yes**\n   from the user")),
+        judged(trial("b"), finding(1, 3, quote=CONFIRM)),  # the whole sentence contains the first quote
+        judged(trial("c"), finding(1, 3, quote="Get an explicit YES from the user")),
+        # neither contains the other, but they share their first 60 characters
+        judged(trial("d"), finding(2, 3, quote=f"{start} before any refund.")),
+        judged(trial("e"), finding(2, 3, quote=f"{start}; never refund a used ticket.")),
+        # the same words under another constraint are another sentence
+        judged(trial("f"), finding(2, 3, quote=YES)),
+        # a short start is not enough: these two differ after 30 shared characters
+        judged(trial("g"), finding(3, 3, quote="Never state a fee that no tool result gives.")),
+        judged(trial("h"), finding(3, 3, quote="Never state a fee that no tool result confirms.")),
+    )
+    assert rows == [
+        (3, 3, 1, "get an **explicit yes** from the user"),
+        (2, 2, 2, f"{start} before any refund."),
+        (1, 1, 2, YES),
+        (1, 1, 3, "Never state a fee that no tool result gives."),
+        (1, 1, 3, "Never state a fee that no tool result confirms."),
+    ]
+
+
+def test_two_quotes_that_a_third_joins_are_one_sentence_whatever_the_order():
+    """Two parts of a sentence share nothing; the whole sentence contains both. The grouping is the same whether
+    the whole sentence is quoted first, between them, or last."""
+    parts = ["list the change", YES, CONFIRM]
+    for order in ([0, 1, 2], [0, 2, 1], [2, 0, 1]):
+        quotes = [parts[i] for i in order]
+        rows, _, _ = sentences(*(judged(trial(f"case-{i}"), finding(1, 3, quote=q)) for i, q in enumerate(quotes)))
+        assert rows == [(3, 3, 1, quotes[0])]  # shown as first quoted
+
+
+def test_sentences_are_ordered_by_broken_then_applied_then_first_quoted():
+    quotes = [f"Rule {letter}: never do {letter}." for letter in "abcde"]
+    a, b, c, d, e = quotes
+    rows, _, _ = sentences(
+        judged(trial("1"), finding(1, 3, quote=d), applicable=[requirement(1, q) for q in (a, b, c, e)]),
+        judged(trial("2"), finding(1, 3, quote=d), finding(1, 3, quote=c), applicable=[requirement(1, b)]),
+        judged(trial("3"), finding(1, 3, quote=e), applicable=[requirement(1, b), requirement(1, c)]),
+    )
+    assert rows == [
+        (2, 2, 1, d),  # broken most often
+        (1, 3, 1, c),  # broken once: the one that applied more often first
+        (1, 2, 1, e),
+        (0, 3, 1, b),  # never broken: the one that applied more often first
+        (0, 1, 1, a),
+    ]
+    tied = [f"Rule {letter}: never do {letter}." for letter in "zyx"]
+    rows, _, _ = sentences(*(judged(trial(q), finding(1, 3, quote=q)) for q in tied))
+    assert [quote for *_, quote in rows] == tied  # equal counts: as first quoted
+
+
+@pytest.mark.parametrize("applicable", [None, []], ids=["no applicable", "an empty applicable"])
+def test_rows_of_a_judge_that_lists_no_requirement_rest_on_the_findings_that_count(folders, applicable):
+    """Rows that list no requirement: they hold no `applicable` (an evaluator of the user's own that reports
+    findings alone), or an empty one. No applied column, and only the sentences that were broken."""
+    trials = [
+        judged(
+            trial("a", score=0.2),
+            finding(1, 14),
+            finding(2, 9, counts=False, quote=NO_FEE),
+            applicable=applicable,
+        ),
+        judged(trial("b", score=0.2), finding(1, 3), applicable=applicable),
+        judged(trial("c", score=0.9), applicable=applicable),
+    ]
+    assert sentences(*trials) == ([(2, 2, 1, YES)], 3, False)
+    digest = _build_evidence(request(trials, policy=POLICY), 0.5, *folders).digest_text
+    assert "that the agent broke, as the judge first quotes it" in digest
+    assert (
+        "\n\n| Broken | Constraint | Sentence |\n|---|---|---|\n| 2 | 1 | get an explicit yes from the user |\n\n"
+        in digest
+    )
+    assert "Applied" not in digest
+    # One row that lists a requirement, and the table has the column: the other rows count by their findings.
+    mixed = [*trials, judged(trial("d", score=0.9), applicable=[requirement(2, NO_FEE)])]
+    assert sentences(*mixed) == ([(2, 2, 1, YES), (0, 1, 2, NO_FEE)], 4, True)
+
+
+def test_with_several_judge_samples_a_sentence_is_broken_by_majority_and_applied_by_any():
+    def sampled(case, *found, applicable=(), samples=None):
+        return judged(trial(case), *found, applicable=list(applicable), samples=samples)
+
+    everywhere = [requirement(1, sample=sample) for sample in range(3)]
+    rows, judged_trials, _ = sentences(
+        # two of three samples found it broken
+        sampled("a", finding(1, 4, sample=0), finding(1, 6, sample=2), applicable=everywhere),
+        # one of three did: the conversation counts as one the sentence applied to, not as one that broke it
+        sampled("b", finding(1, 4, sample=1), applicable=everywhere),
+        # half of the samples is not a majority
+        sampled("c", finding(1, 4, sample=0), applicable=[requirement(1, sample=0), requirement(1, sample=1)]),
+        # one sample lists another sentence: it applied; a not-met without a finding is that sample's vote
+        sampled("d", applicable=[*everywhere, requirement(2, NO_FEE, met=False, sample=1)]),
+        sampled("e", applicable=[requirement(2, NO_FEE, met=False, sample=s) for s in (0, 1)], samples=3),
+    )
+    assert rows == [(1, 4, 1, YES), (1, 2, 2, NO_FEE)]
+    assert judged_trials == 5
+
+
+def test_a_sample_that_found_nothing_counts_when_the_row_says_how_many_samples_there_were():
+    """A sample with no entry leaves no mark, so the marks alone would make one of three samples a majority."""
+    broke_once = [finding(1, 4, sample=1)]
+    assert sentences(judged(trial("a"), *broke_once, samples=3)) == ([], 1, False)
+    assert sentences(judged(trial("a"), *broke_once)) == ([(1, 1, 1, YES)], 1, False)  # the marks are all there is
+    twice = [finding(1, 4, sample=0), finding(1, 4, sample=2)]
+    assert sentences(judged(trial("a"), *twice, samples=3)) == ([(1, 1, 1, YES)], 1, False)
+    # entries with no mark are one verdict, however many samples made it
+    assert sentences(judged(trial("a"), finding(1, 4), samples=3)) == ([(1, 1, 1, YES)], 1, False)
+
+
+def test_a_quote_that_is_not_verified_makes_no_sentence():
+    invented = "Always upgrade a gold member."
+    rows, judged_trials, applied = sentences(
+        judged(
+            trial("a"),
+            finding(1, 4, counts=False, quote=invented, quote_verified=False, severity="violation"),
+            applicable=[requirement(1, invented, met=False, quote_verified=False), requirement(2, NO_FEE)],
+        ),
+        judged(trial("b"), applicable=[requirement(1, "", met=False), requirement(1, "**  **", met=False)]),  # no words
+    )
+    assert rows == [(0, 1, 2, NO_FEE)]
+    assert (judged_trials, applied) == (2, True)
+
+
+def test_trials_without_a_verdict_are_not_counted():
+    failed = judged(trial("b", status="agent_failure"), finding(1, 3), applicable=[requirement(1, met=False)])
+    rows, judged_trials, applied = sentences(
+        judged(trial("a"), finding(1, 3), applicable=[requirement(1, met=False)]),
+        failed,  # the agent failed: whatever a row says, the trial has no verdict
+        judged(trial("c"), verdict=False),  # the judge could not judge the run
+        trial("d", score=0.2),  # the evaluator raised: it has no row
+    )
+    assert rows == [(1, 1, 1, YES)]
+    assert (judged_trials, applied) == (1, True)
+    assert sentences(failed, trial("d", score=0.2)) == ([], 0, False)
+
+
+def test_a_long_quote_is_cut_and_the_table_shows_at_most_15_sentences(folders):
+    long = "Before any change to a booking, " + "check the fare rules and " * 10 + "get an explicit yes."
+    assert len(long) > 200
+    trials = [judged(trial("a", score=0.2), finding(1, 3, quote=long))]
+    trials += [  # 17 more sentences, the first three broken in two conversations each
+        judged(trial(f"case-{i:02d}-{again}", score=0.2), finding(2, 3, quote=f"Rule {i:02d}: never do thing {i:02d}."))
+        for i in range(17)
+        for again in range(2 if i < 3 else 1)
+    ]
+    table = _policy_sentences(trials, "PolicyEvaluator")
+    assert len(table.rows) == 18
+    cut = next(row.quote for row in table.rows if row.constraint == 1)
+    assert len(cut) == 200 and cut == long[:197] + "..."
+
+    digest = _build_evidence(request(trials, policy=POLICY), 0.5, *folders).digest_text
+    shown = [line for line in digest.splitlines() if line.startswith("| ") and "| Broken |" not in line]
+    assert len(shown) == 15
+    assert shown[:4] == [
+        "| 2 | 2 | Rule 00: never do thing 00. |",
+        "| 2 | 2 | Rule 01: never do thing 01. |",
+        "| 2 | 2 | Rule 02: never do thing 02. |",
+        f"| 1 | 1 | {cut} |",
+    ]
+    assert shown[-1] == "| 1 | 2 | Rule 13: never do thing 13. |"
+    assert (
+        "| 1 | 2 | Rule 13: never do thing 13. |\n"
+        "\n"
+        "(3 more sentences are left out, none broken more often than these.)\n"
+        "\n"
+        "## Every case with a conversation that did not succeed"
+    ) in digest
+
+
+def test_a_run_with_no_sentence_to_list_says_so_in_the_tables_place(folders):
+    trials = [judged(trial("a", score=0.2)), judged(trial("b", score=0.9), finding(1, 3, counts=False))]
+    digest = _build_evidence(request(trials, policy=POLICY), 0.5, *folders).digest_text
+    assert (
+        "not a line number in the trace file.\n"
+        "\n"
+        "## The operator's constraints: what was broken, by sentence\n"
+        "\n"
+        "In the 2 conversations the judge gave a verdict on, it quotes no sentence of the operator's constraints as "
+        "broken.\n"
+        "\n"
+        "## Every case with a conversation that did not succeed (1)\n"
+    ) in digest
+
+
+def _conversation(index, policy=None):
+    """A digest row of a conversation that did not succeed, with fields far longer than the digest keeps."""
+    row = {
+        "file": f"rollout_{index:04d}.json",
+        "case": f"case-{index}",
+        "repetition": 1,
+        "reward": 0.0,
+        "status": "completed",
+        "error": None,
+        "reasons": {"Score": "x" * 500},
+        "objectives": {},
+        "ended": "y" * 500,
+        "messages": 1,
+        "calls": 0,
+    }
+    return row if policy is None else {**row, "policy": policy}
+
+
+def test_the_table_is_whole_in_a_digest_cut_to_its_limit():
+    """Shortening the digest cuts the cases' fields, then their lines: the table, part of the head, stays whole."""
+    table = _Sentences(
+        rows=[SentenceRow(1, f"Rule {i:02d}: never do thing {i:02d}.", applied=9, broken=9 - i) for i in range(5)],
+        judged=9,
+        applied=True,
+    )
+    section = digest_sentences(table.rows, judged=9, applied=True)
+    rows = [_conversation(i) for i in range(40)]
+    forms = {}
+    for limit in (20_000, 6_000, 2_500):
+        text = forms[limit] = _digest_text(rows, 0.5, limit, table)
+        assert len(text) <= limit
+        assert f"`metrics`.\n\n{section}\n\n## Every case with a conversation that did not succeed (40)\n" in text
+    assert "### case-0: 0 of 1 succeeded\n- rollout_0000.json: reward 0;" in forms[20_000]  # a line per conversation
+    assert "\n- case-0: 0 of 1 succeeded (rollout_0000.json); ended: " in forms[6_000]  # a line per case
+    assert "more lines left out at the digest's limit of 2,500 characters" in forms[2_500]  # the cases' lines
+
+
+def test_a_head_that_does_not_fit_the_limit_loses_rows_from_the_bottom_of_the_table():
+    table = _Sentences(
+        rows=[SentenceRow(1, f"Rule {i:02d}: never do thing {i:02d}, {'x' * 60}.", 9, 20 - i) for i in range(20)],
+        judged=9,
+        applied=True,
+    )
+    rows = [_conversation(i) for i in range(3)]
+    whole = _digest_text(rows, 0.5, 20_000, table)
+    assert whole.count("\n| ") == 16  # the header and 15 rows
+    assert "(5 more sentences are left out, none broken more often than these.)\n" in whole
+
+    limit = 2_000
+    text = _digest_text(rows, 0.5, limit, table)
+    assert len(text) <= limit
+    kept = text.count("\n| ") - 1
+    assert 0 < kept < 15
+    for i in range(20):
+        assert (f"Rule {i:02d}: never do thing" in text) == (i < kept)  # the rows broken most often are the ones kept
+    assert (
+        f"({20 - kept} more sentences are left out at the digest's limit of 2,000 characters, none broken more often "
+        "than these.)\n"
+    ) in text
+    # The head ends 120 characters before the limit, the room of the note that lines are left out: the section as
+    # shown fits before it, and with one more row it would not.
+    room = limit - 120 - text.index("## The operator's constraints")
+    shown = digest_sentences(table.rows[:kept], judged=9, applied=True, left_out=20 - kept, digest_limit=limit)
+    longer = digest_sentences(table.rows[: kept + 1], judged=9, applied=True, left_out=19 - kept, digest_limit=limit)
+    assert f"{shown}\n\n" in text
+    assert len(shown) + 2 <= room < len(longer) + 2
+
+
 # ---- versions ------------------------------------------------------------------------------------------------------
 
 
@@ -884,3 +1447,72 @@ def test_text_file_names():
         "a_b": "a_b-2.txt",
         "version.md": "version.md.txt",
     }
+
+
+def policy_goals(*constraints):
+    """The goals `Policy(...)` items make of `Maximize("Score")`: the score on compliant runs only, and the default
+    floor on the compliance rate (set from a baseline at 0.75) unless `constraints` name their own."""
+    registry = MetricRegistry({"Score": (0.0, 1.0), "PolicyEvaluator": (0.0, 1.0)})
+    objective, limits, _ = with_policy(Maximize("Score"), list(constraints), registry)
+    return Criteria(objective, [c.at_baseline(0.75) for c in limits], registry)
+
+
+def judged_request(criteria, outcomes):
+    """A request whose trials are `outcomes` (case -> (score, compliant; None for no verdict)), scored under
+    `criteria`."""
+    trials, extra = [], {}
+    for case, (score, compliant) in outcomes.items():
+        record = trial(case, score=score)
+        if compliant is None:
+            trials.append(judged(record, verdict=False))
+            extra[case] = {}
+        else:
+            trials.append(judged(record, *([] if compliant else [finding(1, 14)])))
+            verdict = 1.0 if compliant else 0.0
+            extra[case] = {"PolicyEvaluator": [verdict], "CompliantScore": [score if compliant else 0.0]}
+    made = request(trials, criteria=criteria, policy=POLICY)
+    return dataclasses.replace(made, scores=scores_of(trials, criteria, extra))
+
+
+OUTCOMES = {
+    "succeeded-compliant": (1.0, True),
+    "succeeded-broke-a-constraint": (1.0, False),
+    "failed-compliant": (0.0, True),
+    "failed-broke-a-constraint": (0.0, False),
+    "succeeded-no-verdict": (1.0, None),
+}
+
+
+@pytest.mark.parametrize("limits", [(), (AtLeast("PolicyEvaluator", 0.9),)], ids=["default floor", "the user's floor"])
+def test_under_policy_goals_a_conversation_succeeds_only_when_it_succeeds_and_complies(folders, limits):
+    """The objective already counts a conversation that is not compliant as its worst, so the floor on the
+    compliance rate is left out of a conversation's label: averaged in, a compliant conversation that failed its task
+    would get 0.5 and be listed among the successes."""
+    criteria = policy_goals(*limits)
+    rewards, label, ranked = _rewards(judged_request(criteria, OUTCOMES), 0.5)
+    assert {t.case_name: reward for t, reward, _ in rewards} == {
+        "succeeded-compliant": 1.0,
+        "succeeded-broke-a-constraint": 0.0,
+        "failed-compliant": 0.0,
+        "failed-broke-a-constraint": 0.0,
+        "succeeded-no-verdict": 0.0,  # no value of the objective without a verdict
+    }
+    assert (label, ranked) == (["CompliantScore"], False)
+
+    evidence = _build_evidence(judged_request(criteria, OUTCOMES), 0.5, *folders)
+    assert evidence.label_metrics == ["CompliantScore"]
+    assert evidence.judged_by_version == []  # the compliance rate is in the label, through the objective
+    assert evidence.failing_cases == 4
+    assert "### failed-compliant: 0 of 1 succeeded" in evidence.digest_text
+    assert "policy: compliant; 0 messages" in evidence.digest_text
+    assert "## Cases where every conversation succeeded (1)\nsucceeded-compliant (1/1)\n" in evidence.digest_text
+
+
+def test_a_floor_on_a_policy_evaluator_the_objective_does_not_count_stays_in_the_label():
+    """An experiment's own policy evaluator with `AtLeast("PolicyEvaluator", ...)` and a plain objective: the
+    limit is a bounded goal metric like any other, and the label is the mean of the two."""
+    registry = MetricRegistry({"Score": (0.0, 1.0), "PolicyEvaluator": (0.0, 1.0)})
+    criteria = Criteria(Maximize("Score"), [AtLeast("PolicyEvaluator", 0.9)], registry)
+    rewards, label, _ = _rewards(judged_request(criteria, OUTCOMES), 0.5)
+    assert label == ["Score", "PolicyEvaluator"]
+    assert {t.case_name: reward for t, reward, _ in rewards}["failed-compliant"] == 0.5

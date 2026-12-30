@@ -62,7 +62,8 @@ class Usage(BaseModel):
             is part of it. 0 in `benchmark_usage`.
         models: Model ids that made the calls, first use first, from each `chat` span's
             `gen_ai.request.model`; `[]` when no span has it. Summing two usages joins the lists in
-            first-use order. For `Patch.usage`, the proposer agent's configured model id.
+            first-use order. For `Patch.usage`, the proposer agent's configured model id, then the policy
+            judge's when it checked the submitted texts.
     """
 
     model_config = ConfigDict(frozen=True)

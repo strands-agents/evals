@@ -779,6 +779,31 @@ result = Optimizer(experiment, create_agent, objective=Maximize(compliant("Helpf
 
 The optimizer tells evaluators which texts of a run are tunable and what they were in the baseline. The texts as you wrote them are part of the policy, and a rewritten text is judged too: a finding says when it contradicts a rule, adds an exception to it, narrows it to some of its cases, offers a way around a check, drops a requirement of the original text, or conflicts with itself.
 
+**State the policy among the constraints.** A `Policy(...)` item does the same in one line and adds help inside the search:
+
+```python
+from strands_evals.optimization import AtMost, Maximize, Optimizer, Policy
+
+result = Optimizer(
+    experiment,
+    create_agent,
+    objective=Maximize("Helpfulness"),
+    constraints=[
+        AtMost("tokens", 4000),
+        Policy("Before any change to a booking, list the change and get an explicit yes from the user."),
+    ],
+).run()
+
+print(result.summary())   # the compliant runs and the runs with a finding, per rule and per source
+```
+
+- **The goals.** A `PolicyEvaluator` with these rules judges every run, and each evaluator metric the objective maximizes counts only on compliant runs (`Maximize("Helpfulness")` becomes `Maximize(compliant("Helpfulness"))`). The pick's compliance rate must not fall more than 0.05 below the baseline's; write `AtLeast("Policy", 0.95)` among the constraints to set that floor yourself.
+- **The pre-check.** A rewrite that breaks the policy is refused when the text proposer (`Reflection`) submits it, before any rollout uses it.
+- **The rewriter.** The text proposer is given the policy, word for word, and each run's findings per policy sentence.
+- **Your own evaluator.** When the experiment already has a `PolicyEvaluator` (to choose its judge model, say), write `Policy()` and that evaluator judges, with its own rules. `Policy()` alone is for an agent whose own texts are the whole policy.
+
+A `Policy` item is not a bound on a mean, as `AtLeast` is, and it is for rules that take judgment to check ("get an explicit yes before any change"). A rule that code can verify belongs in a numeric constraint or a deterministic evaluator, such as `AtMost("model_calls", 8)`. Nothing is judged unless a `PolicyEvaluator` or a `Policy(...)` item is present.
+
 ### Custom Evaluators with Structured Output
 
 Create domain-specific evaluation logic with standardized output format:

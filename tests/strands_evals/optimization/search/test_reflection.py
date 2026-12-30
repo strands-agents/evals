@@ -526,6 +526,19 @@ def test_leak_skips_plain_words_and_acronyms(name):
     assert _leak(f"Handle {name} first.", "", [name], []) is None
 
 
+def test_leak_does_not_count_a_run_of_a_policy_constraints_words():
+    """A shown trial holds the constraint's words (the agent recited its policy): quoting the constraint is not
+    copying the trial, while a run that goes on past the constraint's words into the trial's still is."""
+    constraint = "Before any change to a booking, list the change and get an explicit yes from the user."
+    said = f'Our policy says: "{constraint}" I have cancelled booking B7 for you, as you asked me to.'
+    quoting = f"Follow this rule exactly:\n{constraint}"
+    assert _leak(quoting, "", [], [said]).startswith("copies 40 characters from a shown trial verbatim")
+    assert _leak(quoting, "", [], [said], [constraint]) is None
+    assert _leak(quoting, "", [], [said], ["Never state a fee no tool result gives.", constraint]) is None
+    beyond = 'yes from the user." I have cancelled booking B7 for you'
+    assert _leak(f"Say: {beyond}", "", [], [said], [constraint]) is not None
+
+
 @posix_only
 @pytest.mark.parametrize(
     "command",
