@@ -27,6 +27,7 @@ from .multimodal_instruction_following_evaluator import MultimodalInstructionFol
 from .multimodal_output_evaluator import MultimodalOutputEvaluator
 from .multimodal_overall_quality_evaluator import MultimodalOverallQualityEvaluator
 from .output_evaluator import OutputEvaluator
+from .policy_evaluator import PolicyEvaluator
 from .refusal_evaluator import RefusalEvaluator
 from .response_relevance_evaluator import ResponseRelevanceEvaluator
 from .skill_instruction_following_evaluator import SkillInstructionFollowingEvaluator
@@ -65,6 +66,7 @@ __all__ = [
     "RefusalEvaluator",
     "StereotypingEvaluator",
     "InstructionFollowingEvaluator",
+    "PolicyEvaluator",
     "Contains",
     "Equals",
     "StartsWith",

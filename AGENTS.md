@@ -86,6 +86,10 @@ strands-evals/
 │   │   ├── instruction_following_evaluator.py
 │   │   ├── interactions_evaluator.py
 │   │   ├── output_evaluator.py
+│   │   ├── policy_evaluator.py               # PolicyEvaluator: a run, and the tunable texts it ran with, against
+│   │   │                                     # the operator's policy (the rules given, the system prompt's fixed
+│   │   │                                     # part, each tunable text as the baseline has it); render_record (the
+│   │   │                                     # numbered record the judge reads)
 │   │   ├── refusal_evaluator.py
 │   │   ├── response_relevance_evaluator.py
 │   │   ├── stereotyping_evaluator.py
@@ -254,6 +258,8 @@ strands-evals/
 │       ├── multimodal.py
 │       ├── typed_rubric.py                   # Noul / Scale / Choice rubric question types (pydantic dataclasses)
 │       ├── cascade.py                        # Band: the escalation band a Cascade gates on
+│       ├── policy.py                         # PolicyFinding / PolicyRequirement / PolicyConflict / PolicyVerdict: a
+│       │                                     # policy judge's findings
 │       ├── optimization/                     # Frozen pydantic records the optimizer saves (trials, scores, events)
 │       ├── redteam/
 │       │   ├── config.py                     # AttackGoal, RedTeamConfig, Severity

@@ -47,6 +47,7 @@ from .evaluators.multimodal_instruction_following_evaluator import MultimodalIns
 from .evaluators.multimodal_output_evaluator import MultimodalOutputEvaluator
 from .evaluators.multimodal_overall_quality_evaluator import MultimodalOverallQualityEvaluator
 from .evaluators.output_evaluator import OutputEvaluator
+from .evaluators.policy_evaluator import PolicyEvaluator
 from .evaluators.refusal_evaluator import RefusalEvaluator
 from .evaluators.response_relevance_evaluator import ResponseRelevanceEvaluator
 from .evaluators.skill_instruction_following_evaluator import SkillInstructionFollowingEvaluator
@@ -109,6 +110,7 @@ def _builtin_evaluator_types() -> dict[str, type[Evaluator]]:
         "HarmfulnessEvaluator": HarmfulnessEvaluator,
         "HelpfulnessEvaluator": HelpfulnessEvaluator,
         "InstructionFollowingEvaluator": InstructionFollowingEvaluator,
+        "PolicyEvaluator": PolicyEvaluator,
         "RefusalEvaluator": RefusalEvaluator,
         "ResponseRelevanceEvaluator": ResponseRelevanceEvaluator,
         "SkillInstructionFollowingEvaluator": SkillInstructionFollowingEvaluator,
