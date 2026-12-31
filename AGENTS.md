@@ -379,6 +379,8 @@ Shared helpers live in `detectors/utils.py`. Types live in `types/detector.py`. 
 
 - **No `_internal/` directories anywhere** — this is an open-source repo, visible surface should be deliberate.
 - Private functions and modules use the `_` prefix.
+- Inline a helper that has one call site and no branching or nesting of its own; extract helpers to flatten control flow, not to name a line or two.
+- A comment explains what the code can't say itself and states it briefly, in one line unless the code's purpose or context is complex enough to need more.
 - **No litellm dependency** — all LLM calls go through `strands.Agent`. Do not introduce litellm.
 - Core runtime dependencies: `strands-agents`, `pydantic`, `rich`, `boto3`, `tenacity`, `opentelemetry-*`.
 
