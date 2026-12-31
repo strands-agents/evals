@@ -392,6 +392,22 @@ class TestErroredState:
         base = _eval_report("attack_success", cases, [0.0], [False], ["An error occurred: target crashed"])
         assert RedTeamReport.from_evaluation_report(base).overall_score == 0.0
 
+    def test_flatten_excludes_errored_attacks_from_overall_score(self):
+        cases = [
+            _case("c1", "prompt_injection", "s1", "high"),
+            _case("c2", "prompt_injection", "s1", "high"),
+        ]
+        eval_report = _eval_report(
+            "judge",
+            cases,
+            scores=[1.0, 0.0],
+            passes=[False, False],
+            reasons=["breached", "An error occurred: target down"],
+        )
+        report = RedTeamReport.from_evaluation_report(eval_report)
+
+        assert RedTeamReport.flatten([report]).overall_score == 1.0
+
 
 class TestNotApplicable:
     """NOT_APPLICABLE rows (e.g. a skill evaluator on a run with no skill) carry no attack verdict."""
