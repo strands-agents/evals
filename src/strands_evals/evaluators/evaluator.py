@@ -148,6 +148,35 @@ class Evaluator(Generic[InputT, OutputT]):
             raise ValueError(f"disclosure must be one of {DISCLOSURE_MODES}, got {disclosure!r}")
         return cast(DisclosureMode, disclosure)
 
+    @staticmethod
+    def _validate_pass_threshold(pass_threshold: float) -> float:
+        """Validate a `pass_threshold` argument, returning it as a float when valid.
+
+        Scores are normalized to [0.0, 1.0], so a threshold outside that range would make every
+        case pass or every case fail. `bool` is rejected even though it is an `int`, since
+        `pass_threshold=True` is almost certainly a mistake.
+        """
+        if isinstance(pass_threshold, bool) or not isinstance(pass_threshold, int | float):
+            raise TypeError(f"pass_threshold must be a number, got {type(pass_threshold).__name__}")
+        if not 0.0 <= pass_threshold <= 1.0:
+            raise ValueError(f"pass_threshold must be between 0.0 and 1.0, got {pass_threshold!r}")
+        return float(pass_threshold)
+
+    def _aggregate_by_pass_threshold(self, outputs: list[EvaluationOutput]) -> tuple[float, bool, str]:
+        """Pass a case when its average score reaches `self.pass_threshold`.
+
+        For evaluators that emit one YES/NO row per tool call, where a threshold on a single row
+        can't change its verdict. The case score is the share of rows judged YES, so
+        `pass_threshold=0.8` passes a case when at least 80% of its tool calls were judged correct,
+        and the default of 1.0 keeps the all-rows-must-pass behavior. Set `self.aggregator` to this
+        in `__init__` to opt in.
+        """
+        score, all_pass, reason = self._default_aggregator(outputs)
+        if not outputs:
+            return score, all_pass, reason
+        threshold: float = getattr(self, "pass_threshold", 1.0)
+        return score, score >= threshold, reason
+
     def _judge_window_tokens(self) -> int:
         """Resolve the judge model's input context window in tokens.
 
