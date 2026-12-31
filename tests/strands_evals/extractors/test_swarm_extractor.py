@@ -152,3 +152,25 @@ def test_swarm_extractor_extract_interactions_empty():
     result = extract_swarm_interactions(mock_swarm_result)
 
     assert result == []
+
+
+def test_swarm_extractor_extract_handoffs_skips_non_text_blocks():
+    """A reasoning model's final message carries a reasoningContent block with no "text" key."""
+    mock_swarm_result = Mock()
+    mock_swarm_result.results = {
+        "agent1": Mock(
+            result=Mock(
+                message={
+                    "content": [
+                        {"reasoningContent": {"reasoningText": {"text": "thinking", "signature": "sig"}}},
+                        {"text": "Hello from agent1"},
+                    ]
+                },
+                metrics=Mock(tool_metrics={}),
+            )
+        )
+    }
+
+    result = extract_swarm_handoffs(mock_swarm_result)
+
+    assert result[0]["messages"] == ["Hello from agent1"]

@@ -107,3 +107,21 @@ def test_graph_extractor_extract_interactions_empty_messages():
     assert result[0]["node_name"] == "node1"
     assert result[0]["messages"] == []
     assert result[0]["dependencies"] == []
+
+
+def test_graph_extractor_extract_interactions_skips_non_text_blocks():
+    """A reasoning model's final message carries a reasoningContent block with no "text" key."""
+    mock_node = _create_mock_node("node1", [])
+    mock_node.result.result.message = {
+        "content": [
+            {"reasoningContent": {"reasoningText": {"text": "thinking", "signature": "sig"}}},
+            {"text": "Final answer"},
+        ]
+    }
+
+    mock_graph_result = Mock()
+    mock_graph_result.execution_order = [mock_node]
+
+    result = extract_graph_interactions(mock_graph_result)
+
+    assert result[0]["messages"] == ["Final answer"]

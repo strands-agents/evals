@@ -16,7 +16,8 @@ def extract_swarm_handoffs(swarm_result: SwarmResult) -> list[dict]:
     for node_name, node_info in swarm_result.results.items():
         if isinstance(node_info.result, Exception) or isinstance(node_info.result, MultiAgentResult):
             continue
-        messages = [m["text"] for m in node_info.result.message["content"]]
+        # Keep only text blocks: a reasoning model also puts reasoningContent blocks in the message.
+        messages = [m["text"] for m in node_info.result.message["content"] if "text" in m]
         added = False
         for tool_name, tool_info in node_info.result.metrics.tool_metrics.items():
             if tool_name == "handoff_to_agent":

@@ -24,7 +24,8 @@ def extract_graph_interactions(graph_result: GraphResult):
             continue
 
         node_name = node.node_id
-        node_messages = [m["text"] for m in node.result.result.message["content"]]
+        # Keep only text blocks: a reasoning model also puts reasoningContent blocks in the message.
+        node_messages = [m["text"] for m in node.result.result.message["content"] if "text" in m]
         dependencies = [n.node_id for n in node.dependencies]
         message_info.append({"node_name": node_name, "dependencies": dependencies, "messages": node_messages})
     return message_info
