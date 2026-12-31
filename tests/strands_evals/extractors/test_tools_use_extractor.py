@@ -235,6 +235,46 @@ def test_tools_use_extractor_extract_from_messages_malformed_tool_result():
     assert result[0]["tool_result"] is None
 
 
+def _messages_with_tool_result_content(content):
+    return [
+        {
+            "role": "assistant",
+            "content": [{"toolUse": {"toolUseId": "t1", "name": "lookup", "input": {"id": 7}}}],
+        },
+        {
+            "role": "user",
+            "content": [{"toolResult": {"status": "success", "content": content, "toolUseId": "t1"}}],
+        },
+    ]
+
+
+def test_tools_use_extractor_extract_from_messages_keeps_every_text_block():
+    """A tool result split across several text blocks (common for MCP tools) is kept whole."""
+    messages = _messages_with_tool_result_content([{"text": "Line one"}, {"text": "Line two"}])
+
+    result = extract_agent_tools_used_from_messages(messages)
+
+    assert result[0]["tool_result"] == "Line one\nLine two"
+
+
+def test_tools_use_extractor_extract_from_messages_reads_json_blocks():
+    """A tool result returned as a json block is serialized rather than dropped."""
+    messages = _messages_with_tool_result_content([{"json": {"status": "shipped", "count": 2}}])
+
+    result = extract_agent_tools_used_from_messages(messages)
+
+    assert result[0]["tool_result"] == '{"count": 2, "status": "shipped"}'
+
+
+def test_tools_use_extractor_extract_from_messages_empty_tool_result_content():
+    """A tool result with no content blocks still reports no result."""
+    messages = _messages_with_tool_result_content([])
+
+    result = extract_agent_tools_used_from_messages(messages)
+
+    assert result[0]["tool_result"] is None
+
+
 def test_tools_use_extractor_extract_from_metrics():
     """Test extracting tool usage from agent metrics"""
     mock_agent_result = Mock()

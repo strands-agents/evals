@@ -2,6 +2,7 @@ from typing import cast
 
 from strands import Agent
 
+from ..mappers.utils import join_tool_result_content
 from ..types.trace import Session, ToolLevelInput
 from .trace_extractor import TraceExtractor
 
@@ -51,11 +52,11 @@ def extract_agent_tools_used_from_messages(agent_messages):
                     # Find the matching tool result block
                     tool_result_dict = tool_results_by_id.get(tool_id)
                     if tool_result_dict:
-                        tool_result_content = tool_result_dict.get("content", [])
-                        for result_item in tool_result_content:
-                            if isinstance(result_item, dict) and "text" in result_item:
-                                tool_result = result_item.get("text")
-                                break
+                        # Join every block, as the trace mappers do, so a result split across
+                        # several text blocks or returned as json is not cut to its first text block.
+                        tool_result_content = tool_result_dict.get("content")
+                        if tool_result_content:
+                            tool_result = join_tool_result_content(tool_result_content)
                         is_error = tool_result_dict.get("status") == "error"
 
                     tools_used.append(
