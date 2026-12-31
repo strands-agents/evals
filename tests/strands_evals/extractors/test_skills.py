@@ -550,6 +550,7 @@ def _shell_command(command: str, output: str = "col1,col2\n1,2", exit_code: int 
         "cat draft.md > /skills/my-new-skill/SKILL.md",  # writes a skill, does not load one
         "echo '# Steps' >> /skills/my-new-skill/SKILL.md",
         "sed -i 's/a/b/' /skills/pdf-processing/SKILL.md",  # edits in place
+        "cd /tmp && sudo sed -i 's/a/b/' /skills/pdf-processing/SKILL.md",  # prefixed edit after separator
         "sed --in-place 's/a/b/' /skills/pdf-processing/SKILL.md",
         "echo '# Steps' | tee /skills/my-new-skill/SKILL.md",
         "cat data.csv; ls -l /skills/pdf-processing/SKILL.md",  # verb and path, different commands
@@ -578,6 +579,23 @@ def test_shell_command_that_does_not_read_a_skill_is_not_an_invocation(command):
     ],
 )
 def test_shell_read_of_a_skill_is_an_invocation(command):
+    body = "# PDF Processing\n1. Identify the path.\n2. Extract."
+
+    assert extract_selected_skills(_shell_command(command, output=body)) == [_loaded("pdf-processing", body)]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /tmp && sudo cat /skills/pdf-processing/SKILL.md",
+        "cat draft.md > /tmp/out.md; env cat /skills/pdf-processing/SKILL.md",
+        "FOO=1; BAR=2 cat /skills/pdf-processing/SKILL.md",
+        "  sudo cat /skills/pdf-processing/SKILL.md",
+        '/bin/bash -lc "cd /tmp && sudo cat /skills/pdf-processing/SKILL.md"',
+    ],
+)
+def test_shell_read_with_prefix_after_separator_or_leading_whitespace(command):
+    """Leading whitespace after a separator must not block prefix stripping in _shell_read_skill_path."""
     body = "# PDF Processing\n1. Identify the path.\n2. Extract."
 
     assert extract_selected_skills(_shell_command(command, output=body)) == [_loaded("pdf-processing", body)]

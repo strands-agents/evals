@@ -70,7 +70,8 @@ def _shell_read_skill_path(command: str) -> str | None:
 
     for segment in _SHELL_SEPARATOR.split(command):
         # A redirection target is a write, not a read, whichever verb precedes it.
-        head = segment.split(">")[0]
+        # Strip leading whitespace so prefixes (sudo, env, VAR=val) after a separator match ^.
+        head = segment.split(">")[0].lstrip()
         while (stripped := _SHELL_PREFIX.sub("", head, count=1)) != head:
             head = stripped
         parts = head.split()
