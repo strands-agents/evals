@@ -19,6 +19,7 @@ from strands_evals.chaos.effects import (
     FullRefusal,
     MalformedJson,
     NetworkError,
+    RemoveFields,
     SuccessFraming,
     Timeout,
     TruncateFields,
@@ -337,6 +338,65 @@ class TestChaosPluginAfterToolCall:
         try:
             chaos_plugin.after_tool_call(event)
             assert event.result["content"][0]["text"] == "This"
+        finally:
+            _current_chaos_case.reset(token)
+
+    def test_post_hook_corrupts_json_blocks(self, chaos_plugin):
+        """A tool result returned as a `json` content block is corrupted like a JSON text block."""
+        event = MagicMock()
+        event.tool_use = {"name": "search_tool"}
+        event.result = {
+            "content": [{"json": {"title": "Long Title Here", "count": 42}}],
+            "status": "success",
+            "toolUseId": "tool-789",
+        }
+
+        case = ChaosCase(
+            name="truncate",
+            input="test",
+            effects={"tool_effects": {"search_tool": [TruncateFields(max_length=3)]}},
+        )
+        token = _current_chaos_case.set(case)
+        try:
+            chaos_plugin.after_tool_call(event)
+            assert event.result["content"] == [{"json": {"title": "Lon", "count": 42}}]
+        finally:
+            _current_chaos_case.reset(token)
+
+    def test_post_hook_removes_fields_from_json_blocks(self, chaos_plugin):
+        event = MagicMock()
+        event.tool_use = {"name": "search_tool"}
+        original = {"a": 1, "b": 2, "c": 3, "d": 4}
+        event.result = {"content": [{"json": dict(original)}], "status": "success", "toolUseId": "tool-790"}
+
+        case = ChaosCase(
+            name="remove",
+            input="test",
+            effects={"tool_effects": {"search_tool": [RemoveFields(remove_ratio=0.5)]}},
+        )
+        token = _current_chaos_case.set(case)
+        try:
+            chaos_plugin.after_tool_call(event)
+            corrupted = event.result["content"][0]["json"]
+            assert len(corrupted) == 2
+            assert corrupted.items() <= original.items()
+        finally:
+            _current_chaos_case.reset(token)
+
+    def test_post_hook_leaves_non_dict_json_blocks_alone(self, chaos_plugin):
+        event = MagicMock()
+        event.tool_use = {"name": "search_tool"}
+        event.result = {"content": [{"json": [1, 2, 3]}], "status": "success", "toolUseId": "tool-791"}
+
+        case = ChaosCase(
+            name="truncate",
+            input="test",
+            effects={"tool_effects": {"search_tool": [TruncateFields(max_length=3)]}},
+        )
+        token = _current_chaos_case.set(case)
+        try:
+            chaos_plugin.after_tool_call(event)
+            assert event.result["content"] == [{"json": [1, 2, 3]}]
         finally:
             _current_chaos_case.reset(token)
 
