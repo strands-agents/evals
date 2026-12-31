@@ -1,6 +1,7 @@
 """Converters for transforming telemetry data to Session format."""
 
 from .adk_otel_session_mapper import ADKOtelSessionMapper
+from .atif_session_mapper import ATIFSessionMapper
 from .cloudwatch_parser import CloudWatchLogsParser, parse_cloudwatch_logs
 from .cloudwatch_session_mapper import CloudWatchSessionMapper
 from .generic_gen_ai_session_mapper import GenericGenAISessionMapper
@@ -18,6 +19,7 @@ from .utils import (
 
 __all__ = [
     "ADKOtelSessionMapper",
+    "ATIFSessionMapper",
     "CloudWatchLogsParser",
     "CloudWatchSessionMapper",
     "GenAIConventionVersion",
