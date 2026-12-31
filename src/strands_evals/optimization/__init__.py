@@ -71,6 +71,7 @@ from .scoring.objectives import (
     Pareto,
     WeightedSum,
 )
+from .scoring.policy import compliant
 from .search.blocks import Alternate, Block, Joint, Nested, Schedule, ScheduleContext, Search, Step
 from .search.proposer import ProposalRequest, Proposer
 from .search.reflection import Reflection
@@ -180,6 +181,7 @@ __all__ = [
     "Values",
     "WeightedSum",
     "choice",
+    "compliant",
     "component",
     "design",
     "effects",

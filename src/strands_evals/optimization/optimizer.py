@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from .._async import run_async as _run_in_thread
 from ..evaluators.evaluator import Evaluator
+from ..evaluators.policy_evaluator import TUNABLE_TEXTS_KEY
 from ..experiment import Experiment
 from ..types.optimization import (
     SPLIT_NAMES,
@@ -2107,6 +2108,18 @@ class Optimizer:
 
         return self._build_task(BuildContext(values, lambda name: space.resolve(name, values, workspace), copy))
 
+    def _tunable_texts(self, candidate: Candidate) -> dict[str, Any]:
+        """What the evaluators are told of `candidate` beside its runs: each tunable text as the candidate has it
+        and as the baseline has it, under `TUNABLE_TEXTS_KEY` in the metadata they read. A policy evaluator
+        tells the operator's text from a rewrite by it."""
+        original = self._baseline.values
+        texts = {
+            info.key: {"current": candidate.values[info.key], "original": original.get(info.key, "")}
+            for info in self._space.params()
+            if info.kind == "text" and isinstance(candidate.values.get(info.key), str)
+        }
+        return {TUNABLE_TEXTS_KEY: texts}
+
     async def _score(
         self,
         candidate: Candidate,
@@ -2135,6 +2148,7 @@ class Optimizer:
             allowance=allowance,
             rejudge=rejudge,
             limiter=limiter,
+            context=self._tunable_texts(candidate),
         )
         self._budget.spend(rollouts)
         if sets_scales:

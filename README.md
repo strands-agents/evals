@@ -715,6 +715,19 @@ report = ChaosExperiment(cases=chaos_cases, evaluators=[...]).run_evaluations(ta
 
 Available effects: `Timeout`, `NetworkError`, `ExecutionError`, `ValidationError` (cancel the tool call); `TruncateFields`, `RemoveFields`, `CorruptValues` (corrupt the response). Pair with chaos-aware evaluators in `strands_evals.evaluators.chaos` (`FailureCommunicationEvaluator`, `PartialCompletionEvaluator`, `RecoveryStrategyEvaluator`). For the full authoring guide see [`SKILL.md`](.agents/skills/strands-evals/SKILL.md#chaos-testing-deterministic-fault-injection).
 
+### Policy Evaluation
+
+An agent's operator usually has a policy the agent must follow: rules in its system prompt, or a policy document of its own. `PolicyEvaluator` judges a run against that policy, read word for word. With no argument the policy is the agent's own system prompt, as the run's trace shows it; `policy=[...]` adds rules the prompt does not state, each one text, a sentence or a whole policy document:
+
+```python
+from strands_evals.evaluators import PolicyEvaluator
+
+policy = PolicyEvaluator(policy=["Never state a fee, a limit or a timeline that no tool result gives."])
+experiment = Experiment(cases=cases, evaluators=[HelpfulnessEvaluator(), policy])
+```
+
+The judge reads the policy and the run's whole record (the system prompt, the tool descriptions and schemas the model was given, then every message, tool call and tool result) and scores the run 1 when no finding counts. A finding quotes the policy text it is about and the step that shows it, and counts only when both quotes are found where it says they are. A run the judge could not judge is left out, never counted as a violation.
+
 ### Agent Optimization
 
 Mark what may change about your agent, pass the experiment that measures how well it does its task, and the optimizer searches for a better configuration. Text values are rewritten from the agent's own conversations; choices and numbers are searched with Bayesian optimization; a statistical model ranks every configuration tried. The winner is picked on validation cases the search never saw and compared with your current agent on a held-out test split. Nothing in your code changes: you get a diff for the rewritten text and the new values for everything else. Rewriting text runs model-written shell commands on your machine (Linux or macOS only), so run the optimizer in a container or VM that holds only the credentials it needs.
@@ -753,6 +766,18 @@ print(result.best.diff())   # the rewritten system prompt, as a unified diff
 ```
 
 The same run works from the command line (`strands-evals optimize run experiment.json --agent agent.py:create_agent`), including Strands harness config files (`--config agent.json`) and agent files exported by the strands CLI (`--agent agent.py` or `--agent agent.ts`). Every trial is saved as it finishes, so a stopped run resumes without paying twice. To browse a run's progress, candidates, and trade-offs, even while it runs, use `strands-evals ui .` (runs go under `optimization/runs/` in the working directory by default; `base_dir=` or `--base-dir` puts them elsewhere). The budget counts the agent's rollouts only; the model calls that rewrite text and the LLM judges come on top, and `result.summary()` reports the tokens of each. The [`optimize`](.agents/skills/optimize/SKILL.md) skill walks a coding agent through such a run. Install with `pip install 'strands-agents-evals[optimization]'`; see the [Optimization guide](https://strandsagents.com/docs/user-guide/evals-sdk/optimization/).
+
+#### Optimizing under a policy
+
+The optimizer rewrites the agent's texts, and the operator's policy usually sits in one of them. With a `PolicyEvaluator` ([Policy Evaluation](#policy-evaluation)) among the experiment's evaluators, `compliant(metric)` is the metric on a compliant run and its worst value on any other, so maximizing it rewards only work the policy allows:
+
+```python
+from strands_evals.optimization import Maximize, Optimizer, compliant
+
+result = Optimizer(experiment, create_agent, objective=Maximize(compliant("Helpfulness"))).run()
+```
+
+The optimizer tells evaluators which texts of a run are tunable and what they were in the baseline. The texts as you wrote them are part of the policy, and a rewritten text is judged too: a finding says when it contradicts a rule, adds an exception to it, narrows it to some of its cases, offers a way around a check, drops a requirement of the original text, or conflicts with itself.
 
 ### Custom Evaluators with Structured Output
 
@@ -1158,6 +1183,7 @@ Evaluate the most recent turn in a conversation:
 #### Session-Level Evaluators
 Evaluate entire conversation sessions:
 - **GoalSuccessRateEvaluator**: Measures if user goals were achieved across the full conversation
+- **PolicyEvaluator**: Judges a run against the operator's policy in natural language (the agent's system prompt and any rules given), with findings that quote the policy and the record
 - **ContextUtilizationEvaluator** (experimental): Measures how much of the information the agent gathered it actually used, per tool
 
 ### Multimodal Evaluators

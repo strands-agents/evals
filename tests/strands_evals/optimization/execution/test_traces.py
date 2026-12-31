@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from contextlib import contextmanager
 
 import opentelemetry.trace as trace_api
@@ -7,7 +8,7 @@ import pytest
 from opentelemetry.context import Context
 from opentelemetry.sdk.trace import SpanLimits
 from opentelemetry.sdk.trace import TracerProvider as SDKTracerProvider
-from strands import Agent
+from strands import Agent, tool
 from strands.telemetry.tracer import get_tracer as strands_tracer
 from strands.types.exceptions import ModelThrottledException
 
@@ -22,12 +23,14 @@ from strands_evals.optimization.execution.traces import (
     FACTORY_AGENT,
     FACTORY_TAGGED,
     ROLLOUT_SPAN,
+    SEMCONV_OPT_IN,
     SPAN_KIND,
+    TOOL_DEFINITIONS_OPT_IN,
     TraceCapture,
 )
 from strands_evals.types.optimization import CANDIDATE_SPAN_KEY
 from strands_evals.types.trace import AgentInvocationSpan, InferenceSpan, Session
-from tests.strands_evals.optimization.scripted_model import ScriptedModel
+from tests.strands_evals.optimization.scripted_model import ScriptedModel, ToolUse
 
 
 @pytest.fixture
@@ -640,6 +643,61 @@ def test_the_installed_provider_follows_the_span_event_limit_variable(installed,
     monkeypatch.setenv("OTEL_SPAN_EVENT_COUNT_LIMIT", limit)
 
     assert _events_kept(installed(), 300) == kept
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (None, "gen_ai_tool_definitions"),
+        ("", "gen_ai_tool_definitions"),
+        ("gen_ai_latest_experimental", "gen_ai_latest_experimental,gen_ai_tool_definitions"),
+        # Already there, however it is spaced: the variable is left as it is.
+        ("gen_ai_tool_definitions", "gen_ai_tool_definitions"),
+        (
+            "gen_ai_latest_experimental, gen_ai_tool_definitions ",
+            "gen_ai_latest_experimental, gen_ai_tool_definitions ",
+        ),
+        # A token that only contains the name is another opt-in.
+        (
+            "gen_ai_unredacted_attributes=gen_ai_tool_definitions;gen_ai.output.*",
+            "gen_ai_unredacted_attributes=gen_ai_tool_definitions;gen_ai.output.*,gen_ai_tool_definitions",
+        ),
+    ],
+)
+def test_a_capture_opts_in_to_tool_definitions_and_keeps_the_other_opt_ins(monkeypatch, before, after):
+    monkeypatch.setenv(SEMCONV_OPT_IN, before or "")  # so the variable is restored after the test
+    if before is None:
+        monkeypatch.delenv(SEMCONV_OPT_IN)
+
+    TraceCapture()
+    TraceCapture()
+
+    assert TOOL_DEFINITIONS_OPT_IN == "gen_ai_tool_definitions"
+    assert os.environ[SEMCONV_OPT_IN] == after
+
+
+async def test_session_says_what_a_called_tool_told_the_model(traces, tracer):
+    """With or without the opt-in in effect (Strands reads it once per process), a called tool is described."""
+
+    @tool
+    def lookup(query: str) -> str:
+        """Look something up. Results are a day old."""
+        return "found"
+
+    model = ScriptedModel([ToolUse("lookup", {"query": "q"}), "done"])
+    with _trial(tracer, traces) as trace_id:
+        with _attempt(tracer) as attempt:
+            await Agent(model=model, tools=[lookup], callback_handler=None).invoke_async("hi")
+
+    session = traces.session(trace_id, _ids(attempt)[1])
+
+    assert session is not None
+    (invocation,) = [span for span in session.traces[0].spans if isinstance(span, AgentInvocationSpan)]
+    (described,) = invocation.available_tools
+    assert (described.name, described.description) == ("lookup", "Look something up. Results are a day old.")
+    assert described.parameters is not None
+    assert described.parameters["required"] == ["query"]
+    assert list(described.parameters["properties"]) == ["query"]
 
 
 def _limited(traces):
