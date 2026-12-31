@@ -151,8 +151,8 @@ class ValidationError(ToolEffect):
 class TruncateFields(ToolEffect):
     """Truncates string values in the tool response.
 
-    The tool executes normally, but string fields in the response are
-    truncated to at most `max_length` characters.
+    The tool executes normally, but strings in the response, including those
+    in nested dicts and lists, are truncated to at most `max_length` characters.
 
     Example::
 
@@ -180,15 +180,16 @@ class TruncateFields(ToolEffect):
         """
         if not isinstance(response, dict):
             return response
-        result: dict[str, Any] = {}
-        for key, value in response.items():
-            if isinstance(value, str) and len(value) > self.max_length:
-                result[key] = value[: self.max_length]
-            elif isinstance(value, dict):
-                result[key] = self.apply(value)
-            else:
-                result[key] = value
-        return result
+        return self._truncate(response)
+
+    def _truncate(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return value[: self.max_length]
+        if isinstance(value, dict):
+            return {key: self._truncate(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._truncate(item) for item in value]
+        return value
 
 
 class RemoveFields(ToolEffect):
