@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -311,6 +312,8 @@ class Experiment(Generic[InputT, OutputT, ReportT]):
         else:
             # Run sync function in separate thread to avoid blocking
             task_output = await asyncio.to_thread(task, case)
+            if inspect.isawaitable(task_output):
+                task_output = await task_output
 
         if isinstance(task_output, dict):
             evaluation_context.actual_output = task_output.get("output")
