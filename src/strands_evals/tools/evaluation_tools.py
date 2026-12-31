@@ -7,7 +7,7 @@ from strands import tool
 def exact_match_scorer(actual_trajectory: list, expected_trajectory: list) -> float:
     """
     Score the trajectory based on exact match. A score of 0 indicates 0 steps matched and 1
-    indicates a perfect match.
+    indicates a perfect match. An empty expected trajectory scores 1.0, as in the other scorers.
 
     Args:
         actual_trajectory: The actual trajectory.
@@ -16,6 +16,9 @@ def exact_match_scorer(actual_trajectory: list, expected_trajectory: list) -> fl
     Returns:
         The score of the trajectory.
     """
+    if not expected_trajectory:
+        return 1.0
+
     correct = 0
     for actual, expected in zip(actual_trajectory, expected_trajectory, strict=False):
         if actual == expected:
