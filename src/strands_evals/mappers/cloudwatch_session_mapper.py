@@ -308,10 +308,12 @@ class CloudWatchSessionMapper(SessionMapper):
                 if isinstance(item, dict) and "toolResult" in item:
                     tr_data = item["toolResult"]
                     result_text = self._extract_tool_result_text(tr_data.get("content"))
+                    # Strands marks a failed tool with status "error"; a tool's own "error" key wins.
+                    error = tr_data.get("error") or ("error" if tr_data.get("status") == "error" else None)
                     tool_results.append(
                         ToolResult(
                             content=result_text,
-                            error=tr_data.get("error"),
+                            error=error,
                             tool_call_id=tr_data.get("toolUseId"),
                         )
                     )
@@ -391,10 +393,12 @@ class CloudWatchSessionMapper(SessionMapper):
                 continue
             tool_result = item["toolResult"]
             result_text = self._extract_tool_result_text(tool_result.get("content"))
+            # Strands marks a failed tool with status "error"; a tool's own "error" key wins.
+            error = tool_result.get("error") or ("error" if tool_result.get("status") == "error" else None)
             result.append(
                 ToolResultContent(
                     content=result_text,
-                    error=tool_result.get("error"),
+                    error=error,
                     tool_call_id=tool_result.get("toolUseId"),
                 )
             )
