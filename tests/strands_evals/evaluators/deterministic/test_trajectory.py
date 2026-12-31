@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import pytest
 
 from strands_evals.evaluators.deterministic.trajectory import ToolCalled
+from strands_evals.extractors import tools_use_extractor
 from strands_evals.types import EvaluationData
 from strands_evals.types.trace import (
     Session,
@@ -110,3 +111,51 @@ class TestToolCalled:
         d = evaluator.to_dict()
         assert d["evaluator_type"] == "ToolCalled"
         assert d["tool_name"] == "calculator"
+
+    def test_tool_found_in_extracted_messages_trajectory(self):
+        messages = [
+            {
+                "role": "assistant",
+                "content": [{"toolUse": {"toolUseId": "1", "name": "calculator", "input": {"expression": "2+2"}}}],
+            },
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "1", "content": [{"text": "4"}]}}]},
+        ]
+        trajectory = tools_use_extractor.extract_agent_tools_used_from_messages(messages)
+        evaluator = ToolCalled(tool_name="calculator")
+        results = evaluator.evaluate(EvaluationData(input="2+2?", actual_trajectory=trajectory))
+        assert len(results) == 1
+        assert results[0].score == 1.0
+        assert results[0].test_pass is True
+        assert results[0].reason == "tool 'calculator' was called"
+
+    def test_tool_not_found_in_extracted_messages_trajectory(self):
+        messages = [
+            {
+                "role": "assistant",
+                "content": [{"toolUse": {"toolUseId": "1", "name": "search", "input": {"query": "2+2"}}}],
+            },
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "1", "content": [{"text": "4"}]}}]},
+        ]
+        trajectory = tools_use_extractor.extract_agent_tools_used_from_messages(messages)
+        evaluator = ToolCalled(tool_name="calculator")
+        results = evaluator.evaluate(EvaluationData(input="2+2?", actual_trajectory=trajectory))
+        assert len(results) == 1
+        assert results[0].score == 0.0
+        assert results[0].test_pass is False
+        assert results[0].reason == "tool 'calculator' was not called"
+
+    def test_tool_found_in_extracted_trace_trajectory(self):
+        session = _make_session(["search", "calculator"])
+        trajectory = tools_use_extractor.extract_agent_tools_used(session)
+        evaluator = ToolCalled(tool_name="calculator")
+        results = evaluator.evaluate(EvaluationData(input="q", actual_trajectory=trajectory))
+        assert len(results) == 1
+        assert results[0].score == 1.0
+        assert results[0].test_pass is True
+
+    def test_dict_without_name_in_list_trajectory(self):
+        evaluator = ToolCalled(tool_name="calculator")
+        data = EvaluationData(input="q", actual_trajectory=[{}, {"other": "calculator"}])
+        results = evaluator.evaluate(data)
+        assert results[0].score == 0.0
+        assert results[0].test_pass is False

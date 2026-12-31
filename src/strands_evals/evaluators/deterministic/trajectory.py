@@ -1,3 +1,5 @@
+from typing import Any
+
 from ...types.evaluation import EvaluationData, EvaluationOutput, InputT, OutputT
 from ...types.trace import Session, ToolExecutionSpan
 from ..evaluator import Evaluator
@@ -18,7 +20,7 @@ class ToolCalled(Evaluator[InputT, OutputT]):
         if isinstance(trajectory, Session):
             found = self._check_session(trajectory)
         elif isinstance(trajectory, list):
-            found = self.tool_name in trajectory
+            found = self._check_list(trajectory)
         else:
             return [
                 EvaluationOutput(
@@ -35,6 +37,15 @@ class ToolCalled(Evaluator[InputT, OutputT]):
                 reason=f"tool '{self.tool_name}' {'was called' if found else 'was not called'}",
             )
         ]
+
+    def _check_list(self, trajectory: list[Any]) -> bool:
+        for item in trajectory:
+            if isinstance(item, dict):
+                if item.get("name") == self.tool_name:
+                    return True
+            elif item == self.tool_name:
+                return True
+        return False
 
     def _check_session(self, session: Session) -> bool:
         for trace in session.traces:
