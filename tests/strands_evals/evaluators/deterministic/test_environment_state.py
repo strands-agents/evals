@@ -175,3 +175,67 @@ class TestStateEquals:
         assert d["evaluator_type"] == "StateEquals"
         assert d["name"] == "test_results"
         assert "value" not in d
+
+
+def _mismatch_reason(expected, actual):
+    data = EvaluationData(
+        input="q",
+        actual_environment_state=[EnvironmentState(name="db", state=actual)],
+        expected_environment_state=[EnvironmentState(name="db", state=expected)],
+    )
+    [result] = StateEquals(name="db").evaluate(data)
+    assert result.score == 0.0
+    assert result.test_pass is False
+    prefix = "state 'db' does not match expected value"
+    assert result.reason.startswith(prefix)
+    return result.reason.removeprefix(prefix)
+
+
+class TestStateEqualsDifferences:
+    @pytest.mark.parametrize(
+        ("expected", "actual", "detail"),
+        [
+            ("a", "b", ": expected 'a', got 'b'"),
+            (
+                {"1001": {"item": "KB-CLICKY", "status": "open"}},
+                {"1001": {"item": "KB-SILENT", "status": "open"}},
+                ": ['1001']['item']: expected 'KB-CLICKY', got 'KB-SILENT'",
+            ),
+            ({"a": 1, "b": 2}, {"a": 1}, ": ['b']: missing, expected 2"),
+            ({"a": 1}, {"a": 1, "b": 2}, ": ['b']: unexpected 2"),
+            ([1, {"x": 2}], [1, {"x": 3}], ": [1]['x']: expected 2, got 3"),
+            ([1, 2], [1], ": [1]: missing, expected 2"),
+            ([1], [1, 2], ": [1]: unexpected 2"),
+            ({"a": [1]}, {"a": {"b": 1}}, ": ['a']: expected [1], got {'b': 1}"),
+        ],
+    )
+    def test_reason_locates_the_difference(self, expected, actual, detail):
+        assert _mismatch_reason(expected, actual) == detail
+
+    def test_reason_shows_types_that_look_alike(self):
+        """A saved experiment turns tuples into lists and integer keys into strings."""
+        assert _mismatch_reason((1, 2), [1, 2]) == ": expected (1, 2), got [1, 2]"
+        assert _mismatch_reason({1: "x"}, {"1": "x"}) == ": [1]: missing, expected 'x'; ['1']: unexpected 'x'"
+
+    def test_reason_lists_three_differences_and_counts_the_rest(self):
+        reason = _mismatch_reason(dict.fromkeys("abcde", 0), dict.fromkeys("abcde", 1))
+        assert reason == (
+            ": ['a']: expected 0, got 1; ['b']: expected 0, got 1; ['c']: expected 0, got 1 (and 2 more differences)"
+        )
+
+    def test_reason_shortens_long_values(self):
+        reason = _mismatch_reason("a" * 5000, "b" * 5000)
+        assert "'aaa" in reason and "'bbb" in reason
+        assert len(reason) < 250
+
+    def test_reason_shows_where_long_text_starts_to_differ(self):
+        text = "line\n" * 1000
+        reason = _mismatch_reason({"file": text + "x = 1"}, {"file": text + "x = 2"})
+        assert reason == ": ['file']: at character 5004, expected '1', got '2'"
+
+    def test_a_value_that_cannot_be_described_still_fails_the_case(self):
+        class Unprintable:
+            def __repr__(self):
+                raise RuntimeError("no repr")
+
+        assert _mismatch_reason({"a": 1}, {"a": Unprintable()}) == ""
