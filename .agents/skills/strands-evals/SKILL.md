@@ -184,6 +184,8 @@ from strands_evals.evaluators.deterministic import (
 
 Use these as cheap pre-filters before LLM judges or alongside them.
 
+When the agent changes state (database, files, orders), prefer `StateEquals` over asking a judge whether the task succeeded. Return `"environment_state": [EnvironmentState(name="orders", state=...)]` from the task, set `expected_environment_state` on the case, and use `StateEquals(name="orders")`. The comparison is exact: keep to JSON types, leave out timestamps and generated IDs, and check what the agent said with a separate evaluator.
+
 ## ActorSimulator (multi-turn user simulation)
 
 ```python
