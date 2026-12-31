@@ -18,10 +18,12 @@ import tempfile
 import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar, cast
 
+import opentelemetry.trace as trace_api
 from botocore.config import Config as BotocoreConfig
+from opentelemetry.context import Context
 from strands import Agent, ModelRetryStrategy, tool
 from strands.agent.agent_result import AgentResult
 from strands.context_manager import ContextState, Offload
@@ -32,6 +34,8 @@ from strands.types.content import Message
 from strands.types.exceptions import MaxTokensReachedException
 from strands.types.tools import AgentTool
 
+from ...evaluators.policy_evaluator import PolicyEvaluator, _normalized
+from ...types.evaluation import EvaluationOutput
 from ...types.optimization import (
     CANDIDATE_SPAN_KEY,
     CandidateSummary,
@@ -42,6 +46,7 @@ from ...types.optimization import (
     Usage,
     Value,
 )
+from ...types.policy import PolicyFinding
 from ...types.trace import (
     AgentInvocationSpan,
     InferenceSpan,
@@ -54,17 +59,28 @@ from ...types.trace import (
 )
 from ..declaration.space import ParamKind
 from ..execution.status import classify, is_credential_error
+from ..execution.traces import TraceCapture
 from ..prompt_templates.reflection.reflection_v0 import (
     CUT_OFF,
+    DIGEST_POLICY_NOTE,
+    POLICY_FINDING,
+    POLICY_KIND_FINDING,
+    POLICY_KINDS,
+    POLICY_REFUSED,
+    POLICY_RESUBMIT,
+    POLICY_SELF_CONFLICT,
     REFUSED,
     SUBMIT_INSTRUCTIONS,
+    SentenceRow,
     TextVariable,
     VersionRow,
+    digest_sentences,
     over_limit_message,
     system_prompt,
     task_message,
 )
 from ..scoring.objectives import AtLeast, AtMost, Maximize, Pareto, WeightedSum
+from ..scoring.policy import CompliantMetric
 from .proposer import ProposalRequest, Proposer
 
 logger = logging.getLogger(__name__)
@@ -117,6 +133,13 @@ _VERSION_HEADER = re.compile(r"^# Version \d+(?: \(the baseline\))?[ \t]*\r?\n(?
 # each one went.
 _DIGEST_CHARS = 20_000
 _DIGEST_FILE = "DIGEST.md"
+_DIGEST_NOTE_CHARS = 120  # kept free at the digest's end for the note of how many lines are left out
+# The digest's table of the operator's constraints by sentence: the most rows it shows, the characters a sentence's
+# quote is cut to, and the first characters two normalized quotes share when they are the same sentence.
+_SENTENCE_ROWS = 15
+_SENTENCE_CHARS = 200
+_SAME_START_CHARS = 60
+_Quote = tuple[int, str]  # a judge's quote of a constraint: the constraint's number and the quote's normalized text
 
 # Default retries of a model call on a transient error: 8 tries, waiting 4 s and doubling up to 240 s (about 8
 # minutes in all).
@@ -127,6 +150,10 @@ _CUT_OFF_RETRIES = 2  # replies cut at the output limit sent back per conversati
 _RATIONALE_CHARS = 2_000
 _FALLBACK_RATIONALE = "rewritten by Reflection"  # when the agent's first call ends with no text
 _VERBATIM_CHARS = 40  # a run this long copied from a shown trial is a leak
+# What a trace file's `policy` entry keeps of each of the policy evaluator's findings on the trial.
+_FINDING_FIELDS = ("constraint", "quote", "step", "severity", "evidence", "should_have", "counts")
+# The span opened around each judge call of the policy check, under which the judge's spend is read.
+_POLICY_CHECK_SPAN = "policy_check"
 
 
 class Reflection(Proposer):
@@ -178,11 +205,37 @@ class Reflection(Proposer):
     - `nothing_submitted`: no value was accepted and no submission was refused (a submission naming a missing file,
       or one outside the working folder, accepts nothing and isn't a refusal);
     - `rejected`: no value was accepted and at least one submission was refused (`state["rejected"]` says why: a name
-      that isn't a parameter, an empty value, or a version's header);
+      that isn't a parameter, an empty value, a version's header, or a text the policy check refused);
     - `dropped`: an accepted value was dropped (`state["dropped"]` says why) and none was kept;
     - `unchanged`: every accepted value equaled the parent's.
 
     A call with nothing to learn from (no parent train trial completed or failed) runs no agent and logs nothing.
+
+    With a policy evaluator on the request (`ProposalRequest.policy`: the run was given `Policy(...)` items), three
+    things are added, and none of them without one:
+
+    - The agent is given the policy's items, word for word, with the rules for its texts, and the objective as it is
+      written. Each trace file holds the evaluator's verdict on its trial with every finding in full
+      (`metrics.metadata.policy`), and the trial's digest line says `policy: compliant`, `policy: no verdict`, or
+      names the findings that count by constraint and step, never cut. Before the cases, the digest holds a table
+      of the constraints by sentence, each as the judge quotes it: over the trials with a verdict, how many trials
+      the sentence applied to (when the judge lists what applied) and how many broke it, the most often broken
+      first, at most 15 sentences (`_policy_sentences`).
+    - The policy check: before the submit tool takes a submission, the evaluator's judge reads each of its texts
+      that differs from the parent's (`PolicyEvaluator.judge_texts_async`; one judge call per text, since
+      a finding does not name the text it is about, and one per distinct text in a `propose` call). A text with a
+      finding that counts is refused, and with it the whole submission, as for any refusal: the agent is told the
+      constraint's number, the judge's quote of it, the judge's evidence, and what the text should say instead. It
+      may submit again in the same turn, and a turn that ends with nothing accepted is sent back to be fixed, up to
+      `over_limit_retries` times. A text refused to the end, with no value accepted under its name, is among the
+      values `dropped` and logged as `screened`. A judge call that raises is logged as a warning and its text taken
+      unchecked, so a failing judge loses no proposal: the trials judge the text once it has run.
+    - The judge's spend is part of the call's spend, on the patch's `usage` or in its `proposer_usage`. It is read
+      from the judge's `chat` spans under a span opened around each judge call, as a trial's judge spend is, so it
+      needs the SDK tracer provider an `Optimizer` installs.
+
+    Quoting a constraint is never a leak: a run of its words is not counted by the leakage screen, even when a shown
+    trial holds the same words.
 
     Runs on Linux and macOS only (`propose` raises `RuntimeError` on Windows; use WSL or a Linux container there).
 
@@ -376,6 +429,9 @@ class Reflection(Proposer):
             prompt = (
                 system_prompt(work) if self.system_prompt is None else self.system_prompt.replace("{work_folder}", work)
             )
+            # The policy as the runs judged so far show it: the rules given to the evaluator, the operator's part of
+            # the system prompt and each tunable text as the baseline has it.
+            policy_items = [] if request.policy is None else request.policy.policy_items()
             message = task_message(
                 versions=evidence.versions,
                 versions_folder=versions,
@@ -396,17 +452,22 @@ class Reflection(Proposer):
                     for k in keys
                 ],
                 work_folder=work,
+                policy_items=[item.text for item in policy_items],
+                policy_origins=[item.origin + (f" of {item.name}" if item.name else "") for item in policy_items],
+                objective=None if request.policy is None else str(request.criteria.objective),
+                compliant_metrics=_compliant_metrics(request),
             )
             caps = {k: request.space.param(k).size_cap for k in keys}
             refused: list[dict[str, Any]] = []
             rejected: list[dict[str, str]] = []
             submitted: dict[str, str] = {}
+            check = None if request.policy is None else _PolicyCheck(request.policy)
             agent = Agent(
                 model=self._model(),
                 system_prompt=prompt + SUBMIT_INSTRUCTIONS,
                 tools=[
                     _confined_shell(work, [traces, versions, work], refused, root, running, shell_env=self._shell_env),
-                    _submit_tool(work, submitted, keys, parent, rejected, caps),
+                    _submit_tool(work, submitted, keys, parent, rejected, caps, check),
                 ],
                 # At 85% of the model's context window the messages between the first few and the last ones (the
                 # last 4 at least) are elided; the first message, the task, is never removed, nor is a pinned
@@ -432,17 +493,25 @@ class Reflection(Proposer):
             )
             agent.add_hook(_cap_tool_output, AfterToolCallEvent)
             started = time.monotonic()
+
+            def spent() -> Usage:
+                """The call's spend so far: the agent's and, with a policy, its judge's on the submitted texts."""
+                usage = _agent_usage(agent, time.monotonic() - started, self._model_id())
+                return usage if check is None else usage + check.usage()
+
             try:
                 params, rationale, revised = await self._converse(agent, message, submitted, caps, rejected)
             except Exception:  # a cancellation (not an `Exception`) propagates with no event
                 self.refused.extend(refused)
                 # The agent ran, and no patch will carry its spend.
-                request.log("proposer_usage", usage=_agent_usage(agent, time.monotonic() - started, self._model_id()))
+                request.log("proposer_usage", usage=spent())
                 raise
-            usage = _agent_usage(agent, time.monotonic() - started, self._model_id())
+            usage = spent()
             self.refused.extend(refused)
             try:
-                updates, dropped, screened = await asyncio.to_thread(_guard, request, params or {}, keys, parent)
+                updates, dropped, screened = await asyncio.to_thread(
+                    _guard, request, params or {}, keys, parent, None if check is None else check.refused
+                )
             except Exception:
                 request.log("proposer_usage", usage=usage)  # as below: the agent ran, and no patch carries its spend
                 raise
@@ -762,6 +831,110 @@ def _kill_group(process: subprocess.Popen[bytes]) -> None:
         pass
 
 
+class _PolicyCheck:
+    """One `propose` call's policy check: asks the run's policy evaluator whether a submitted text contradicts a
+    constraint, before any rollout uses the text.
+
+    The judge reads one text per call (`PolicyEvaluator.judge_texts_async`, the text under its
+    parameter's name), because a finding does not name the text it is about; a submission's texts are judged at the
+    same time, and a text is refused when a finding on it counts. A text judged before in this `propose` call keeps
+    its verdict, so resubmitting a text costs no judge call and can't change the answer. A judge call that raises
+    says nothing about its text: the text is not refused, the failure is logged as a warning, and the same text is
+    judged again if it is submitted again.
+
+    The judge calls run on the conversation's event loop, the one the run judges its trials on, never in a loop of
+    their own (as the sync `judge_texts` would start): a judge model whose provider keeps an async client, such as
+    Strands' `AnthropicModel`, can't be shared between two event loops.
+
+    Each judge call runs under a span of its own trace, which the run's trace capture keeps until the call's spend
+    is read from the `chat` spans under it, as a trial's judge spend is read. That needs the tracer provider to be
+    the SDK's, which `TraceCapture` installs when there is none.
+
+    Attributes:
+        refused: Parameter name -> why the policy check refused the text last refused under that name.
+    """
+
+    def __init__(self, policy: PolicyEvaluator) -> None:
+        """Start a `propose` call's check: nothing judged, nothing refused, nothing spent.
+
+        Args:
+            policy: The run's policy evaluator, whose judge reads the texts.
+
+        Raises:
+            RuntimeError: A global tracer provider that isn't the SDK's is installed (`TraceCapture`).
+        """
+        self.refused: dict[str, str] = {}
+        self._policy = policy
+        self._capture = TraceCapture()
+        self._verdicts: dict[tuple[str, str], str | None] = {}  # (name, text) -> why it is refused, or None
+        self._spent: list[Usage] = []
+
+    async def __call__(self, texts: Mapping[str, str]) -> dict[str, str]:
+        """Why each of `texts` (parameter name -> text) that the policy check refuses is refused; {} when none is."""
+        new = [(name, text) for name, text in texts.items() if (name, text) not in self._verdicts]
+        judged = await asyncio.gather(*(self._judge(name, text) for name, text in new))
+        for key, findings in zip(new, judged, strict=True):
+            if findings is not None:
+                self._verdicts[key] = _refusal(findings)
+        reasons = {
+            name: reason for name, text in texts.items() if (reason := self._verdicts.get((name, text))) is not None
+        }
+        self.refused.update(reasons)
+        return reasons
+
+    def usage(self) -> Usage:
+        """What the judge calls so far spent. `seconds` is 0: they ran inside the agent's conversation, whose
+        duration already holds theirs."""
+        return sum(self._spent, Usage.zero())
+
+    async def _judge(self, name: str, text: str) -> list[PolicyFinding] | None:
+        """The judge's findings on one text, None when the judge call raised; either way its spend is kept."""
+        with trace_api.get_tracer(__name__).start_as_current_span(_POLICY_CHECK_SPAN, context=Context()) as span:
+            context = span.get_span_context()
+            trace_id, span_id = format(context.trace_id, "032x"), format(context.span_id, "016x")
+            self._capture.register(trace_id)
+            findings: list[PolicyFinding] | None = None
+            try:
+                findings = await self._policy.judge_texts_async({name: text})
+            except Exception as error:  # noqa: BLE001 - a failing judge must not lose the proposal or stop the run
+                logger.warning(
+                    "key=<%s>, error_type=<%s>, error=<%s> | the policy check of a submitted text failed so the text "
+                    "is taken unchecked",
+                    name,
+                    type(error).__name__,
+                    error,
+                )
+        # After the span ended: its duration is read with the judge's `chat` spans, and then left out.
+        self._spent.append(self._capture.usage(trace_id, span_id).model_copy(update={"seconds": 0.0}))
+        self._capture.release([trace_id])
+        return findings
+
+
+def _refusal(findings: Sequence[PolicyFinding]) -> str | None:
+    """Why the policy check refuses a text with these findings (`POLICY_REFUSED`: each finding that counts, by its
+    constraint's number, the judge's quote of the constraint, its evidence and what the text should say instead);
+    None when no finding counts."""
+    counted = []
+    for finding in findings:
+        if not finding.counts:
+            continue
+        said = {
+            "evidence": " ".join(finding.evidence.split()),
+            "should_have": " ".join(finding.should_have.split()),
+        }
+        if finding.kind == "internal_conflict":  # the text against itself: it cites no item of the policy
+            counted.append(POLICY_SELF_CONFLICT.format(quote=finding.quote, other=finding.evidence_quote, **said))
+        elif finding.kind in POLICY_KINDS:
+            counted.append(
+                POLICY_KIND_FINDING.format(
+                    does=POLICY_KINDS[finding.kind], constraint=finding.constraint, quote=finding.quote, **said
+                )
+            )
+        else:
+            counted.append(POLICY_FINDING.format(constraint=finding.constraint, quote=finding.quote, **said))
+    return POLICY_REFUSED.format(findings=" ".join(counted)) if counted else None
+
+
 def _submit_tool(
     work: str,
     submitted: dict[str, str],
@@ -769,21 +942,33 @@ def _submit_tool(
     parent: Mapping[str, Any],
     rejected: list[dict[str, str]],
     caps: Mapping[str, int | None] | None = None,
+    check: _PolicyCheck | None = None,
 ) -> AgentTool:
     """A tool that reads each submitted value from a file in `work` (real path checked) into `submitted`, replacing
     only the values it names (an earlier submission's others are kept); all or nothing: one name outside `keys`, one
-    bad file, one empty value, or one value carrying a version's header (`_VERSION_HEADER`), and nothing from this
-    submission is taken. Names are checked first, so a wrong name is refused even when its file can't be read, and the
-    parameters are listed once after the reasons. A
+    bad file, one empty value, one value carrying a version's header (`_VERSION_HEADER`), or one text the policy
+    check refuses, and nothing from this submission is taken. Names are checked first, so a wrong name is refused even
+    when its file can't be read, and the parameters are listed once after the reasons. A
     value is empty when nothing is left after stripping, unless that leaves the parent's value as it was (a blank
-    parent). Each submission refused for a name, an empty value, or a version's header is appended to
-    `rejected` (value name -> why); a bad file, or an empty `file_path_dict`, is only reported to the agent, which is
-    told why either way.
+    parent). Each submission refused for a name, an empty value, a version's header, or by the policy check is
+    appended to `rejected` (value name -> why); a bad file, or an empty `file_path_dict`, is only reported to the
+    agent, which is told why either way.
 
     Each value is stripped (a shell's `echo` and heredocs add a newline the agent didn't mean), then given the leading
     and trailing whitespace of the parent's value under that key, so a file's final newline survives: an unchanged
     rewrite equals the parent's value, and the diff doesn't show a changed first or last line. The whitespace is
     restored only when the value still fits its `size_cap` (`caps`), so it never pushes a value over.
+
+    With `check` (a run with policy constraints), a submission the other checks accept goes to the policy check
+    last, so the judge reads only values that would be taken: each value that differs from the parent's, as it
+    would be proposed (the parent's own value is not this call's to judge). A refused text is refused like an empty
+    file: the agent is told why (`POLICY_REFUSED`) and how to submit again, and the submission's other values are not
+    taken either, so the agent submits them again with the rewritten text; the texts the judge already accepted are
+    not judged again. A judge that fails refuses nothing (`_PolicyCheck`).
+
+    The tool is the same to the model either way (one `tool_spec`). Without `check` it is a sync function, which
+    Strands runs in a worker thread. With `check` it is a coroutine on the conversation's event loop, where the
+    judge calls must run (`_PolicyCheck`): it reads the files in a worker thread, then awaits the check.
     """
     names = ", ".join(f"`{key}`" for key in keys)
 
@@ -793,16 +978,9 @@ def _submit_tool(
         rejected.append(reasons)
         return "Refused, nothing was submitted:\n" + "\n".join(f"{k}: {r}" for k, r in reasons.items()) + note
 
-    @tool
-    def submit_optimized_params(file_path_dict: dict[str, str]) -> str:
-        """Submit optimized parameters by providing a mapping of param names to file paths.
-
-        Each file should contain ONLY the parameter value as plain text.
-
-        Args:
-            file_path_dict: Dict mapping parameter names to file paths.
-                e.g., {"system_prompt": "<working folder>/system_prompt.txt"}
-        """
+    def read(file_path_dict: dict[str, str]) -> str | dict[str, str]:
+        """The submission's values, once every check but the policy's accepts them; else what the agent is told, an
+        error or a refusal (recorded)."""
         if not file_path_dict:
             return (
                 "Errors:\nfile_path_dict is empty, so nothing was submitted. Name each value to change, mapped to its "
@@ -857,11 +1035,42 @@ def _submit_tool(
                 )
         if reasons:
             return refuse(reasons)
+        return values
+
+    def take(values: dict[str, str]) -> str:
+        """Take the submission's values; what the agent is told."""
         submitted.update(values)
         summary = ", ".join(f"{k} ({len(v)} chars)" for k, v in values.items())
         return f"Parameters submitted successfully: {summary}"
 
-    return submit_optimized_params
+    @tool
+    def submit_optimized_params(file_path_dict: dict[str, str]) -> str:
+        """Submit optimized parameters by providing a mapping of param names to file paths.
+
+        Each file should contain ONLY the parameter value as plain text.
+
+        Args:
+            file_path_dict: Dict mapping parameter names to file paths.
+                e.g., {"system_prompt": "<working folder>/system_prompt.txt"}
+        """
+        values = read(file_path_dict)
+        return values if isinstance(values, str) else take(values)
+
+    if check is None:
+        return submit_optimized_params
+    spec = submit_optimized_params.tool_spec
+
+    @tool(name=spec["name"], description=spec["description"], inputSchema=spec["inputSchema"])
+    async def submit_checked(file_path_dict: dict[str, str]) -> str:
+        values = await asyncio.to_thread(read, file_path_dict)
+        if isinstance(values, str):
+            return values
+        refused = await check({key: value for key, value in values.items() if value != parent.get(key)})
+        if refused:
+            return refuse({key: why + POLICY_RESUBMIT for key, why in refused.items()})
+        return take(values)
+
+    return submit_checked
 
 
 def _cap_tool_output(event: AfterToolCallEvent) -> None:
@@ -953,6 +1162,9 @@ def _build_evidence(
 
     Train data only: each trace holds the case's input from `request.inputs`, never its expected output,
     trajectory, interactions, environment state, assertion, or metadata.
+
+    In a run with a policy evaluator (`request.policy`), the digest also holds the table of the operator's
+    constraints by sentence over those trials (`_policy_sentences`).
     """
     rewards, label_metrics, label_ranked = _rewards(request, success_threshold)
     if not rewards:
@@ -960,10 +1172,16 @@ def _build_evidence(
     rows = _write_traces(traces_folder, request, rewards)
     digest_file = os.path.join(traces_folder, _DIGEST_FILE)
     threshold = 0.5 if success_threshold is None else success_threshold
-    text = _digest_text(rows, threshold, _DIGEST_CHARS)
+    sentences = (
+        None
+        if request.policy is None
+        else _policy_sentences([trial for trial, _, _ in rewards], request.policy.get_name())
+    )
+    text = _digest_text(rows, threshold, _DIGEST_CHARS, sentences)
     with open(digest_file, "w", encoding="utf-8") as f:
         f.write(text)
     goal = list(request.criteria.goal_metrics)
+    counted = _counted_policy(request)
     return _Evidence(
         versions=_write_versions(versions_folder, request, goal),
         goal_metrics=goal,
@@ -972,10 +1190,32 @@ def _build_evidence(
         digest_text=text,
         label_metrics=label_metrics,
         label_ranked=label_ranked,
-        judged_by_version=[m for m in goal if m not in label_metrics],
+        judged_by_version=[m for m in goal if m not in label_metrics and m != counted],
         trials=len(rewards),
         failing_cases=len({r["case"] for r in rows if r["reward"] < threshold}),
     )
+
+
+def _compliant_metrics(request: ProposalRequest) -> dict[str, str]:
+    """The run's goal metrics that count an evaluator metric on compliant runs only (`compliant`, as `Policy(...)`
+    items make the objective): each one's name -> the metric it counts. Empty without a policy evaluator on the
+    request."""
+    if request.policy is None:
+        return {}
+    policy, goal = request.policy.get_name(), set(request.criteria.goal_metrics)
+    return {
+        d.name: d.metric
+        for d in request.criteria.registry.derived
+        if isinstance(d, CompliantMetric) and d.policy == policy and d.name in goal
+    }
+
+
+def _counted_policy(request: ProposalRequest) -> str | None:
+    """The policy evaluator's metric when a goal metric already counts it (`_compliant_metrics`), else None.
+
+    Such a metric takes its worst value on a conversation that is not compliant, so a limit on the policy metric
+    adds nothing to that conversation's label: it is a limit on the version's compliance rate."""
+    return request.policy.get_name() if request.policy is not None and _compliant_metrics(request) else None
 
 
 def _rewards(
@@ -991,6 +1231,11 @@ def _rewards(
     mid-rank among the parent's trials, combined with the objectives' weights. A part with no value on a trial (N/A,
     or its evaluator failed) is left out and the others' weights rescaled; a trial with no part known gets 0. With
     `success_threshold=None`: each trial's mid-rank by its objective among the parent's trials.
+
+    In a run with a policy evaluator (`request.policy`), what a trace lists also holds the evaluator's verdict on the
+    trial, under `policy` (`_policy_entry`). A limit on the policy evaluator's metric is left out of the reward when
+    a goal metric already counts that verdict (`_counted_policy`): averaged in, it would give a compliant
+    conversation that failed its task half the reward, and so label it a success.
     """
     criteria = request.criteria
     registry = criteria.registry
@@ -1005,8 +1250,9 @@ def _rewards(
     for o in objectives:
         if bounded(o.metric):
             goal.setdefault(o.metric, isinstance(o, Maximize))
+    counted = _counted_policy(request)
     for c in criteria.constraints:
-        if bounded(c.metric):
+        if bounded(c.metric) and c.metric != counted:
             goal.setdefault(c.metric, isinstance(c, AtLeast))
     trials = [
         t
@@ -1096,8 +1342,199 @@ def _rewards(
             "objectives": {o.metric: value(t, o.metric) for o in objectives},
             "constraints_broken": broken,
         }
+        if request.policy is not None:
+            metadata["policy"] = _policy_entry(t, request.policy.get_name())
         out.append((t, 0.0 if failed else score, metadata))
     return out, label, ranked
+
+
+def _policy_entry(trial: TrialRecord, evaluator: str) -> dict[str, Any]:
+    """The verdict of the policy evaluator named `evaluator` on a trial, as the trial's trace file holds it and its
+    digest line reads it: `compliant`, and `findings`, every finding in full (`_FINDING_FIELDS`), whether it counts
+    or not.
+
+    Read from the evaluator's rows on the trial that hold a verdict (`_policy_rows`). `compliant` is True when every
+    row scored 1 and False when one did not. It is None, with no findings, when there is no verdict. A finding with
+    no step is about what the model was given, the judge's step 0, and is given that step.
+    """
+    rows = _policy_rows(trial, evaluator)
+    if not rows:
+        return {"compliant": None, "findings": []}
+    findings = [
+        {**{name: finding.get(name) for name in _FINDING_FIELDS}, "step": finding.get("step") or 0}
+        for row in rows
+        for finding in (row.metadata or {}).get("findings", [])
+    ]
+    return {"compliant": all(row.score >= 1.0 for row in rows), "findings": findings}
+
+
+def _policy_rows(trial: TrialRecord, evaluator: str) -> list[EvaluationOutput]:
+    """The rows of the policy evaluator named `evaluator` on a trial (`TrialRecord.details`) that hold a verdict,
+    leaving out a row with none (the judge could not judge the run); [] when the trial has no verdict: the agent
+    failed, the evaluator has no row for the trial (it raised), or no row has a verdict."""
+    if trial.status is TrialStatus.AGENT_FAILURE:
+        return []
+    return [row for row in trial.details.get(evaluator, []) if not row.not_applicable]
+
+
+@dataclass(frozen=True)
+class _Sentences:
+    """The operator's constraints by sentence over the parent's train trials (`_policy_sentences`), as the digest's
+    table shows them.
+
+    Attributes:
+        rows: One row per sentence: the most often broken first, then the most often applied, then the first quoted.
+        judged: How many trials have a verdict.
+        applied: Whether any verdict lists a sentence that applied to its trial. False leaves the table's applied
+            column out, and `rows` then holds only the sentences a trial broke.
+    """
+
+    rows: list[SentenceRow]
+    judged: int
+    applied: bool
+
+
+@dataclass
+class _JudgeSample:
+    """What one sample of the judge says of a trial, as sets of quotes (`_Quote`).
+
+    Attributes:
+        applicable: The quotes it lists as applying to the trial.
+        unmet: Those of them it gives as not met.
+        counted: The quotes of its findings that count.
+        uncounted: The quotes of its findings that do not.
+    """
+
+    applicable: set[_Quote] = field(default_factory=set)
+    unmet: set[_Quote] = field(default_factory=set)
+    counted: set[_Quote] = field(default_factory=set)
+    uncounted: set[_Quote] = field(default_factory=set)
+
+
+def _policy_sentences(trials: Sequence[TrialRecord], evaluator: str) -> _Sentences:
+    """What the policy evaluator named `evaluator` found over `trials`, by sentence of the operator's constraints:
+    for each sentence the judge quoted, how many trials it applied to and how many broke it.
+
+    Read from the metadata of the evaluator's rows on each trial that has a verdict (`_policy_rows`): `applicable`,
+    the requirements the run made relevant (each with its `constraint`, the judge's `quote` of it, whether it was
+    `met`, and `quote_verified`), and `findings`. A sentence is a quote of a constraint. Quotes that are the same
+    sentence quoted at different lengths (`_same_sentence`, directly or through another quote) are one sentence,
+    shown as it was first quoted, on one line and cut to `_SENTENCE_CHARS` characters. Only a quote found in its
+    constraint makes a sentence: one of an `applicable` entry that is verified, or of a finding that counts.
+
+    A judge sampled several times marks each entry with its `sample`. Such a row has as many samples as its
+    `samples` says, or as its entries hold distinct marks when those are more or it says nothing (a sample that
+    found nothing has no entry); a row whose entries hold no mark is one sample. In one sample, a sentence is listed
+    when it is among `applicable` or a finding that counts quotes it; it is broken when a finding that counts quotes
+    it, or, when no finding quotes it at all, when `applicable` gives it as not met. A trial counts once per
+    sentence: as applied when any sample lists the sentence, and as broken when more than half of a row's samples
+    have it broken.
+
+    When no row lists a requirement (`applicable` is absent or empty in every row), the table rests on the findings
+    that count alone: it has no applied column, and no row for a sentence that no trial broke.
+    """
+    quotes: dict[_Quote, str] = {}  # each quote that makes a sentence -> the judge's words, in the order first seen
+    judged: list[list[tuple[list[_JudgeSample], int]]] = []  # each trial with a verdict: each row's samples, counted
+    lists_applicable = False
+    for trial in trials:
+        rows = _policy_rows(trial, evaluator)
+        if not rows:
+            continue
+        verdict = []
+        for row in rows:
+            metadata = row.metadata or {}
+            lists_applicable = lists_applicable or bool(metadata.get("applicable"))
+            samples: dict[Any, _JudgeSample] = {}
+            for entry in metadata.get("applicable") or []:
+                sample, quote = samples.setdefault(entry.get("sample"), _JudgeSample()), _quote(entry)
+                if quote is None or not entry.get("quote_verified"):
+                    continue
+                quotes.setdefault(quote, entry["quote"])
+                sample.applicable.add(quote)
+                if entry.get("met") is False:
+                    sample.unmet.add(quote)
+            for finding in metadata.get("findings") or []:
+                sample, quote = samples.setdefault(finding.get("sample"), _JudgeSample()), _quote(finding)
+                if quote is None:
+                    continue
+                if finding.get("counts"):
+                    quotes.setdefault(quote, finding["quote"])
+                    sample.counted.add(quote)
+                else:
+                    sample.uncounted.add(quote)
+            declared = metadata.get("samples")
+            marked = any(mark is not None for mark in samples)
+            count = max(len(samples), declared if marked and isinstance(declared, int) else 1)
+            verdict.append((list(samples.values()), count))
+        judged.append(verdict)
+    first = _first_quotes(list(quotes))
+
+    def sentences(found: set[_Quote]) -> set[_Quote]:
+        return {first[quote] for quote in found}
+
+    def quoted(found: set[_Quote]) -> set[_Quote]:
+        """The sentences that `found`, quotes that make no sentence of their own, are quotes of."""
+        return {first[known] for quote in found for known in quotes if _same_sentence(known, quote)}
+
+    applied, broken = dict.fromkeys(first.values(), 0), dict.fromkeys(first.values(), 0)
+    for verdict in judged:
+        applied_here: set[_Quote] = set()
+        broken_here: set[_Quote] = set()
+        for row_samples, count in verdict:
+            votes: dict[_Quote, int] = {}
+            for sample in row_samples:
+                counted = sentences(sample.counted)
+                unmet = sentences(sample.unmet) - counted - quoted(sample.uncounted)
+                applied_here |= sentences(sample.applicable) | counted
+                for sentence in counted | unmet:
+                    votes[sentence] = votes.get(sentence, 0) + 1
+            broken_here |= {sentence for sentence, broke in votes.items() if 2 * broke > count}
+        for sentence in applied_here:
+            applied[sentence] += 1
+        for sentence in broken_here:
+            broken[sentence] += 1
+    table = [
+        SentenceRow(
+            constraint=sentence[0],
+            quote=_short(quotes[sentence], _SENTENCE_CHARS),
+            applied=applied[sentence],
+            broken=broken[sentence],
+        )
+        for sentence in applied  # in the order first quoted, which the sort keeps among equals
+        if lists_applicable or broken[sentence]
+    ]
+    table.sort(key=lambda row: (-row.broken, -row.applied))
+    return _Sentences(rows=table, judged=len(judged), applied=lists_applicable)
+
+
+def _quote(entry: Mapping[str, Any]) -> _Quote | None:
+    """The quote of an `applicable` entry or a finding, as sentences are compared: its constraint's number and its
+    words normalized (lower case, Markdown marks removed, whitespace collapsed, as the evaluator checks a quote
+    against its constraint); None when it quotes nothing or names no constraint."""
+    constraint, words = entry.get("constraint"), entry.get("quote")
+    text = _normalized(words) if isinstance(words, str) else ""
+    return (constraint, text) if isinstance(constraint, int) and text else None
+
+
+def _same_sentence(quote: _Quote, other: _Quote) -> bool:
+    """Whether two quotes are one sentence quoted at different lengths: they are of the same constraint, and one
+    contains the other or they share their first `_SAME_START_CHARS` characters."""
+    (constraint, text), (other_constraint, other_text) = quote, other
+    return constraint == other_constraint and (
+        text in other_text or other_text in text or text[:_SAME_START_CHARS] == other_text[:_SAME_START_CHARS]
+    )
+
+
+def _first_quotes(quotes: Sequence[_Quote]) -> dict[_Quote, _Quote]:
+    """Each of `quotes` -> the first of them that is the same sentence, where two quotes are also the same sentence
+    when each is the same sentence as a third (`_same_sentence`), so the grouping does not depend on their order."""
+    first: dict[_Quote, _Quote] = {}
+    for quote in quotes:
+        same = {first[seen] for seen in first if _same_sentence(seen, quote)}
+        earliest = next((seen for seen in first if seen in same), quote)
+        first = {seen: earliest if held in same else held for seen, held in first.items()}
+        first[quote] = earliest
+    return first
 
 
 def _write_traces(
@@ -1105,7 +1542,8 @@ def _write_traces(
 ) -> list[dict[str, Any]]:
     """One JSON file per trial (`rollout_0000.json`, ...): its reward, how it ended (`output`), its messages once
     (`response.messages`), and its task (case name, repetition counted from 1, and input: no expected field or
-    metadata). Returns each trial's row for the digest."""
+    metadata). In a run with a policy evaluator, `metrics.metadata.policy` is the evaluator's verdict on the trial
+    (`_policy_entry`). Returns each trial's row for the digest."""
     rows = []
     for i, (trial, reward, metadata) in enumerate(rewards):
         messages = _messages(trial.trajectory)
@@ -1145,6 +1583,7 @@ def _write_traces(
                 "ended": trial.output,
                 "messages": len(messages),
                 "calls": calls,
+                "policy": metadata.get("policy"),
             }
         )
     return rows
@@ -1280,6 +1719,22 @@ def _digest_number(x: Any) -> str:
     return f"{x:.3g}" if isinstance(x, float) else str(x)
 
 
+def _policy_verdict(policy: Mapping[str, Any]) -> str:
+    """A trial's policy entry (`_policy_entry`) as its digest line says it: `policy: compliant`, `policy: no
+    verdict`, or its findings that count, each by its constraint's number and its step, e.g. `policy: 2 findings
+    (constraint 1 at step 14; constraint 3 at step 20)`. A trial that is not compliant with no such finding listed
+    (an evaluator of the user's own that scores without them) is `policy: not compliant`."""
+    if policy["compliant"] is None:
+        return "policy: no verdict"
+    if policy["compliant"]:
+        return "policy: compliant"
+    counted = [finding for finding in policy["findings"] if finding["counts"]]
+    if not counted:
+        return "policy: not compliant"
+    where = "; ".join(f"constraint {finding['constraint']} at step {finding['step']}" for finding in counted)
+    return f"policy: {len(counted)} finding{'' if len(counted) == 1 else 's'} ({where})"
+
+
 def _trial_line(r: dict[str, Any], cap: int) -> str:
     parts = [f"{r['file']}: reward {r['reward']:.3g}"]
     if r["status"] and r["status"] != "completed":
@@ -1288,6 +1743,8 @@ def _trial_line(r: dict[str, Any], cap: int) -> str:
         parts.append(f"ended: {_short(r['ended'], cap)}")
     if r["reasons"]:
         parts.append("reasons: " + "; ".join(f"{k}: {_short(v, cap)}" for k, v in sorted(r["reasons"].items())))
+    if r.get("policy") is not None:
+        parts.append(_policy_verdict(r["policy"]))  # whole at every `cap`: it names constraints and steps
     others = {k: v for k, v in r["objectives"].items() if not isinstance(v, float) or not 0 <= v <= 1}
     if others:
         parts.append(", ".join(f"{k} {_digest_number(v)}" for k, v in others.items()))
@@ -1295,12 +1752,23 @@ def _trial_line(r: dict[str, Any], cap: int) -> str:
     return "- " + "; ".join(parts)
 
 
-def _digest_text(rows: Sequence[dict[str, Any]], threshold: float, limit: int) -> str:
+def _digest_text(
+    rows: Sequence[dict[str, Any]], threshold: float, limit: int, sentences: _Sentences | None = None
+) -> str:
     """The digest of every trace: a header, then every case with a conversation whose reward is below `threshold`
     (each of its conversations: its file, reward, how it ended, the evaluators' reasons, its size; in the short
     form, one line per case naming only its failing files), then the cases where every conversation succeeded. Its
     fields are cut until it fits in `limit` characters; every case that did not succeed is always named (when even their
-    names do not fit, the digest says how many lines are left out)."""
+    names do not fit, the digest says how many lines are left out).
+
+    Rows with a `policy` entry (a run with a policy evaluator) add each conversation's policy verdict to its line
+    (`_policy_verdict`), which is never cut, and a note to the header on what it is and what its steps count
+    (`DIGEST_POLICY_NOTE`).
+
+    With `sentences` (a run with a policy evaluator), the header ends with the table of the operator's constraints
+    by sentence (`_sentence_lines`), before the cases. The table is part of the header, so cutting the cases' fields
+    and lines to fit the limit leaves it whole; only a header that would itself not fit loses rows of the table,
+    from the bottom."""
     by_case: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by_case.setdefault(r["case"], []).append(r)
@@ -1310,14 +1778,17 @@ def _digest_text(rows: Sequence[dict[str, Any]], threshold: float, limit: int) -
     )
     passing = sorted(c for c in by_case if c not in failing)
     bad = sum(r["reward"] < threshold for r in rows)
+    policy_note = DIGEST_POLICY_NOTE if any(r.get("policy") is not None for r in rows) else ""
     head = [
         f"# Digest: the current version's {len(rows)} conversations, {len(by_case)} cases",
         "",
         f"{bad} conversations did not succeed (reward below {threshold:g}), in {len(failing)} cases; "
         f"every case where every conversation succeeded: {len(passing)}. Each conversation is a file in this folder: "
-        "its messages in `response.messages`, its `reward`, `output` (how it ended) and `metrics`.",
+        f"its messages in `response.messages`, its `reward`, `output` (how it ended) and `metrics`.{policy_note}",
         "",
     ]
+    if sentences is not None:
+        head += _sentence_lines(sentences, limit - _DIGEST_NOTE_CHARS - sum(len(line) + 1 for line in head), limit)
 
     def build(cap: int, detailed: bool) -> str:
         out = list(head)
@@ -1344,12 +1815,31 @@ def _digest_text(rows: Sequence[dict[str, Any]], threshold: float, limit: int) -
                 return text
     lines, kept = text.splitlines(), list[str]()
     for line in lines:  # still over: keep what fits, and say what was left out
-        if sum(len(x) + 1 for x in kept) + len(line) + 1 > limit - 120:
+        if sum(len(x) + 1 for x in kept) + len(line) + 1 > limit - _DIGEST_NOTE_CHARS:
             break
         kept.append(line)
     left = len(lines) - len(kept)
     note = f"({left} more lines left out at the digest's limit of {limit:,} characters: see the files)"
     return "\n".join(kept) + f"\n\n{note}\n"
+
+
+def _sentence_lines(sentences: _Sentences, room: int, limit: int) -> list[str]:
+    """The lines of the digest's section on the operator's constraints by sentence (`digest_sentences`), then a
+    blank one. The table shows its first `_SENTENCE_ROWS` rows. While the section is longer than `room` characters
+    (what the digest's `limit` leaves it), the table loses a row from the bottom, and the section names that limit
+    as why sentences are left out. A section still too long with no row is returned as it is."""
+    most = shown = min(len(sentences.rows), _SENTENCE_ROWS)
+    while True:
+        text = digest_sentences(
+            sentences.rows[:shown],
+            judged=sentences.judged,
+            applied=sentences.applied,
+            left_out=len(sentences.rows) - shown,
+            digest_limit=limit if shown < most else None,
+        )
+        if len(text) + 2 <= room or not shown:
+            return [*text.split("\n"), ""]
+        shown -= 1
 
 
 def _write_versions(folder: str, request: ProposalRequest, goal_metrics: Sequence[str]) -> list[VersionRow]:
@@ -1443,16 +1933,28 @@ def _text_files(names: Sequence[str]) -> dict[str, str]:
 
 
 def _guard(
-    request: ProposalRequest, params: Mapping[str, str], keys: Sequence[str], parent: Mapping[str, Any]
+    request: ProposalRequest,
+    params: Mapping[str, str],
+    keys: Sequence[str],
+    parent: Mapping[str, Any],
+    refused: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], list[str]]:
     """The submitted values that become the patch, why each other one was dropped (the parent's value kept), and the
-    keys the leakage screen dropped (for the caller to log as `screened`; this runs in a worker thread).
+    keys the leakage screen or the policy check dropped (for the caller to log as `screened`; this runs in a worker
+    thread).
 
     In order: a key outside the block is dropped; a value equal to the parent's is left out (nothing to change); a
     value `space.validate` refuses (over its `size_cap`, a `SKILL.md` that changes its `name`, invalid JSON) is
     dropped; a value that leaks a shown train trial (`_leak`) is dropped. A value whose check raises anything else
     (`RecursionError` on deeply nested JSON or YAML, say) is dropped too, with the error as its reason and a warning
     logged.
+
+    Last, each text the policy check refused to the end (`refused`: parameter name -> why, `_PolicyCheck.refused`)
+    is dropped with that reason and screened: the submit tool never took it, so it is not in `params`, and no
+    other value was accepted under its name. A name with an accepted value keeps what the checks above made of it.
+
+    In a run with policy constraints, the leakage screen does not count a run of a constraint's words: the agent is
+    told to quote a constraint exactly, and the operator's words are not a trial's.
     """
     shown = [
         t
@@ -1464,6 +1966,7 @@ def _guard(
     for t in shown:
         sources.append("" if t.output is None else str(t.output))
         sources += _message_text(t.trajectory)
+    constraints = () if request.policy is None else request.policy.policy
     updates: dict[str, str] = {}
     dropped: dict[str, str] = {}
     screened: list[str] = []
@@ -1479,7 +1982,7 @@ def _guard(
             except ValueError as error:
                 dropped[key] = str(error)
                 continue
-            leak = _leak(value, parent.get(key), names, sources)
+            leak = _leak(value, parent.get(key), names, sources, constraints)
         except Exception as error:  # noqa: BLE001 - a value that can't be checked is dropped, never proposed
             dropped[key] = f"could not be checked: {type(error).__name__}: {error}"[:300]
             logger.warning(
@@ -1494,6 +1997,10 @@ def _guard(
             screened.append(key)
             continue
         updates[key] = value
+    for key, reason in (refused or {}).items():
+        if key not in params:
+            dropped[key] = reason
+            screened.append(key)
     return updates, dropped, screened
 
 
@@ -1518,14 +2025,21 @@ def _message_text(trajectory: Any) -> list[str]:
     return out
 
 
-def _leak(value: str, held: Any, names: Sequence[str], sources: Sequence[str]) -> str | None:
+def _leak(
+    value: str, held: Any, names: Sequence[str], sources: Sequence[str], constraints: Sequence[str] = ()
+) -> str | None:
     """Why `value` leaks a shown trial, or None: it adds an identifier-like case name (4 or more characters with a
     letter, and a digit, `_`, `-`, or `/`, or CamelCase such as "RefundFlow"; plain words such as "refund", acronyms
     such as "API", and short names such as "3" or "v2" are skipped: a rewrite says those for its own reasons) as a
     whole word, or a run of `_VERBATIM_CHARS` characters (whitespace-normalized, case-insensitive) from a shown
     trial's input, output, or any message of its conversation, that the parent's value `held` didn't already contain.
     Evaluator reasons are not checked for copied runs: they are advice about the agent's behavior, which a rewrite is
-    meant to adopt."""
+    meant to adopt. That holds for a policy finding too: the judge's own words in it are advice, while a run it quotes
+    from the conversation is a run of the conversation, and is a leak like any other.
+
+    A run that lies within one of `constraints` (the run's policy constraints) is not counted either: they are the
+    operator's words, which the agent is told to quote exactly, so a text quoting one is kept even when a shown trial
+    holds the same words (an agent that recited its policy, a user who cited it)."""
     held = held if isinstance(held, str) else ""
     for name in names:
         camel = re.fullmatch(r"(?=.*[a-z])[A-Za-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+", name)
@@ -1541,6 +2055,9 @@ def _leak(value: str, held: Any, names: Sequence[str], sources: Sequence[str]) -
     n = _VERBATIM_CHARS
     new, old = normal(value), normal(held)
     runs = {new[i : i + n] for i in range(len(new) - n + 1)} - {old[i : i + n] for i in range(len(old) - n + 1)}
+    for constraint in constraints:
+        text = normal(constraint)
+        runs -= {text[i : i + n] for i in range(len(text) - n + 1)}
     if runs:
         for source in sources:
             text = normal(source)

@@ -915,3 +915,147 @@ def test_legacy_process_tool_results_reads_the_status(provider, extra, error):
 
     session = StrandsInMemorySessionMapper().map_to_session([span], "sid")
     assert session.traces[0].spans[0].messages[0].content[0].error == error
+
+
+CALC_SCHEMA = {"type": "object", "properties": {"expr": {"type": "string"}}, "required": ["expr"]}
+
+
+def _agent_span(provider, span_id, attributes):
+    return make_span(
+        provider,
+        0xAAA,
+        span_id,
+        None,
+        "invoke_agent",
+        {"gen_ai.operation.name": "invoke_agent", **attributes},
+        lambda s: s.add_event("gen_ai.user.message", {"content": '[{"text": "2+2"}]'}),
+    )
+
+
+def _tool_span(provider, span_id, parent_id, name, attributes):
+    return make_span(
+        provider,
+        0xAAA,
+        span_id,
+        parent_id,
+        "execute_tool",
+        {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name, "gen_ai.tool.call.id": "t1", **attributes},
+        lambda s: s.add_event("gen_ai.choice", {"message": '[{"text": "4"}]'}),
+    )
+
+
+def _tools(session):
+    return [
+        [tool.model_dump() for tool in span.available_tools]
+        for span in session.traces[0].spans
+        if isinstance(span, AgentInvocationSpan)
+    ]
+
+
+def test_agent_span_tools_have_a_name_only_when_no_span_describes_them(provider):
+    agent = _agent_span(provider, 0xB01, {"gen_ai.agent.tools": '["calc", "search"]'})
+    tool = _tool_span(provider, 0xB02, 0xB01, "calc", {})
+
+    session = StrandsInMemorySessionMapper().map_to_session([tool, agent], "sid")
+
+    assert _tools(session) == [
+        [
+            {"name": "calc", "description": None, "parameters": None},
+            {"name": "search", "description": None, "parameters": None},
+        ]
+    ]
+
+
+def test_agent_span_tools_take_description_and_parameters_from_tool_definitions(provider):
+    """Strands writes `gen_ai.tool.definitions` under the `gen_ai_tool_definitions` opt-in, for every tool it has."""
+    definitions = [
+        {"name": "calc", "description": "Does math.", "inputSchema": {"json": CALC_SCHEMA}, "outputSchema": None},
+        {"name": "search", "description": None, "inputSchema": None, "outputSchema": None},
+    ]
+    agent = _agent_span(
+        provider,
+        0xB01,
+        {"gen_ai.agent.tools": '["calc", "search", "undefined"]', "gen_ai.tool.definitions": json.dumps(definitions)},
+    )
+
+    session = StrandsInMemorySessionMapper().map_to_session([agent], "sid")
+
+    assert _tools(session) == [
+        [
+            {"name": "calc", "description": "Does math.", "parameters": CALC_SCHEMA},
+            {"name": "search", "description": None, "parameters": None},
+            {"name": "undefined", "description": None, "parameters": None},
+        ]
+    ]
+
+
+@pytest.mark.parametrize("definitions", ["not json", '{"name": "calc"}', '[["calc"], {"description": "no name"}]'])
+def test_agent_span_ignores_tool_definitions_it_cannot_read(provider, definitions):
+    agent = _agent_span(provider, 0xB01, {"gen_ai.agent.tools": '["calc"]', "gen_ai.tool.definitions": definitions})
+
+    session = StrandsInMemorySessionMapper().map_to_session([agent], "sid")
+
+    assert _tools(session) == [[{"name": "calc", "description": None, "parameters": None}]]
+
+
+def test_called_tools_take_description_and_parameters_from_their_tool_span(provider):
+    """Without the opt-in, Strands still describes a tool on each `execute_tool` span: only called tools are filled."""
+    agent = _agent_span(provider, 0xB01, {"gen_ai.agent.tools": '["calc", "search"]'})
+    tool = _tool_span(
+        provider,
+        0xB02,
+        0xB01,
+        "calc",
+        {"gen_ai.tool.description": "Does math.", "gen_ai.tool.json_schema": json.dumps(CALC_SCHEMA)},
+    )
+
+    session = StrandsInMemorySessionMapper().map_to_session([tool, agent], "sid")
+
+    assert _tools(session) == [
+        [
+            {"name": "calc", "description": "Does math.", "parameters": CALC_SCHEMA},
+            {"name": "search", "description": None, "parameters": None},
+        ]
+    ]
+
+
+def test_tool_span_fills_only_what_the_tool_definitions_left_out(provider):
+    definitions = [{"name": "calc", "description": "From the agent span.", "inputSchema": None}]
+    agent = _agent_span(
+        provider, 0xB01, {"gen_ai.agent.tools": '["calc"]', "gen_ai.tool.definitions": json.dumps(definitions)}
+    )
+    tool = _tool_span(
+        provider,
+        0xB02,
+        0xB01,
+        "calc",
+        {"gen_ai.tool.description": "From the tool span.", "gen_ai.tool.json_schema": json.dumps(CALC_SCHEMA)},
+    )
+
+    session = StrandsInMemorySessionMapper().map_to_session([tool, agent], "sid")
+
+    assert _tools(session) == [[{"name": "calc", "description": "From the agent span.", "parameters": CALC_SCHEMA}]]
+
+
+def test_a_tool_span_describes_the_tool_of_the_agent_that_called_it(provider):
+    """Two agents in one trace each have a `calc`: a call under the sub-agent describes the sub-agent's tool only."""
+    root = _agent_span(provider, 0xB01, {"gen_ai.agent.tools": '["calc"]'})
+    sub = make_span(
+        provider,
+        0xAAA,
+        0xB03,
+        0xB01,
+        "invoke_agent",
+        {"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.tools": '["calc"]'},
+        lambda s: s.add_event("gen_ai.user.message", {"content": '[{"text": "3+3"}]'}),
+    )
+    tool = _tool_span(provider, 0xB04, 0xB03, "calc", {"gen_ai.tool.description": "The sub-agent's calculator."})
+
+    session = StrandsInMemorySessionMapper().map_to_session([tool, sub, root], "sid")
+
+    by_span = {
+        span.span_info.span_id: [tool.description for tool in span.available_tools]
+        for span in session.traces[0].spans
+        if isinstance(span, AgentInvocationSpan)
+    }
+    assert by_span == {format(0xB01, "016x"): [None], format(0xB03, "016x"): ["The sub-agent's calculator."]}

@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from ...evaluators.policy_evaluator import PolicyEvaluator
 from ...types.optimization import CandidateScores, CandidateSummary, Evidence, Observation, Patch, TrialRecord
 from ..candidate import Candidate
 from ..declaration.space import ParamKind, Space
@@ -53,6 +54,10 @@ class ProposalRequest:
             Other fields are written into the event as given; they must be JSON-serializable and not named
             `event`, `iteration`, `block`, `redraw`, or `time` (`Reflection` adds `reason`, `rationale`, and
             `state` for a call that returned no patch after its agent ran).
+        policy: The run's policy evaluator, in a run given `Policy(...)` items among its constraints; None
+            otherwise. A text proposer reads its policy (`policy_items`: the operator's words, to pass on
+            verbatim), finds each run's findings in `trials` under its name (`TrialRecord.details`), and may
+            ask it whether a new text breaks the policy (`judge_texts`).
     """
 
     space: Space
@@ -69,6 +74,7 @@ class ProposalRequest:
     redraw: int
     criteria: Criteria
     log: Callable[..., None]
+    policy: PolicyEvaluator | None = None
 
 
 class Proposer(ABC):

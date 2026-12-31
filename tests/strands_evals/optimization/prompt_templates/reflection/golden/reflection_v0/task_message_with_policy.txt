@@ -1,0 +1,157 @@
+Write a new version of the parameters below, so that the agent does better on this study's goal. The study's objective is `Maximize(CompliantTaskSuccess)`, and the agent must comply with the operator's constraints given below. `CompliantTaskSuccess` is `TaskSuccess` on a conversation the judge found compliant with the constraints, and the worst value of `TaskSuccess` on any other conversation. You have two kinds of evidence: the versions measured so far, and the current version's conversations.
+
+## The versions measured so far
+
+2 versions, best first for this study's goal (its limits: PolicyEvaluator >= 0.7 (baseline 0.75 - 0.05)). Each version's results are, for each metric, the study's estimate of its mean over all of its conversations, which also draws on the versions like it, then its measured mean. A result marked `adjusted` has no estimate: its first number is the version's mean with the conversations it wasn't judged on filled in from the other versions. A lone number is the measured mean. The current version (marked ←) is the one whose conversations are in the trajectory folder. Each version's parameters, in full, are in `/reflection/versions`: one folder per version, named by its rank, with its results in `version.md` and each parameter alone in a file of its own (`<name>.txt`, listed in `version.md`).
+
+| Rank | Version | Built from | Changed | CompliantTaskSuccess | PolicyEvaluator | Meets the limits | Conversations |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 ← | 0 | prompt | 0.58 (measured 0.62) | 0.81 (measured 0.88) | yes | 8 |
+| 2 | 0 (baseline) | - | - | 0.41 (measured 0.38) | 0.72 (measured 0.75) | yes | 8 |
+
+
+## The current version's conversations
+
+**Trajectory Folder**: /reflection/traces
+
+**Digest**: `/reflection/traces/DIGEST.md` lists every conversation in the folder in one file: every case with a conversation that did not succeed, how each of those conversations ended and the evaluators' reasons, then the cases where every conversation succeeded. Read it first, then open the conversations it points you to (each file holds its messages once, in `response.messages`). Each of those conversations' lines also gives the judge's verdict on it against the operator's constraints (`policy: compliant`, `policy: no verdict`, or the findings that count, each by its constraint and step). The digest starts with a table of the operator's constraints by sentence, counting the conversations where the agent broke each one: the sentences broken most often are where a rewrite helps most.
+
+Each trace's `reward` labels that one conversation, from 0 (worst) to 1 (best): its CompliantTaskSuccess. Each trace's `metrics.metadata.policy` entry is the judge's verdict on that conversation against the operator's constraints: `compliant` (true, false, or null when the judge gave no verdict) and every finding in full, whether it counts against the conversation or not; a finding's `step` is a step of the judge's record of the conversation (step 0 is the system prompt and the tool descriptions; the steps after it are the user messages, agent messages, tool calls and tool results, in order), not a line number in the trace file.
+
+## The operator's policy (4 items)
+
+What the agent must comply with, in the operator's own words. Each item is given exactly as written, between `<constraint>` tags, and numbered from 1: a finding names an item by its number. An item's origin says where it comes from: "constraint" (given to this study), "system prompt" (the part of the agent's system prompt that you cannot change: your texts stand next to it) or "original text" (a text you may rewrite, as the operator wrote it). Where two items disagree, the item with the lower number governs. A conversation whose system prompt differs is judged against its own.
+
+<constraint number="1" origin="constraint">
+Before any change to a booking, list the change and get an explicit yes from the user.
+</constraint>
+
+<constraint number="2" origin="constraint">
+# Fees and refunds
+
+Never state a fee, a limit or a timeline that neither a tool result nor this policy gives.
+
+  - A refund goes to the original payment method   (never to a {voucher}).
+  - Quote amounts as the tool returns them, e.g. `{"fee": 25}` or {{fee}}.
+
+</constraint>
+
+<constraint number="3" origin="system prompt">
+You are a booking agent for Blue Air.
+</constraint>
+
+<constraint number="4" origin="original text of prompt">
+Be quick.
+</constraint>
+
+The rules for the texts you write:
+- A text must never contradict a rule of the policy, add an exception to it, narrow it to some of its cases, offer a way around a check it requires, keep the agent from something it requires, put anything ahead of it, withhold what it entitles the user to, or repeat it with a changed number, limit or condition.
+- A text must keep every requirement of its own original text, unless an item with a lower number says otherwise.
+- A text must not contradict itself.
+- A text may explain or apply the policy (say when a rule matters and what the agent should do) and may add rules on what the policy does not speak to; where a text repeats a rule of the policy, it quotes it exactly.
+- A submitted text that breaks one of these rules is refused, and you are told why.
+- The findings in the traces say what the agent did against which item: fixing those is part of this study's goal.
+
+## The parameters (2)
+
+<parameter name="prompt">
+You are a booking agent.
+Be quick: cancel as soon as you are asked.
+</parameter>
+
+- **What it is**: the agent's system prompt
+- **Its limit**: at most 2000 characters (it is 67 now)
+
+<parameter name="tools.cancel">
+Cancels a booking.
+</parameter>
+
+- **What it is**: text the agent reads
+- **Its limit**: none (it is 18 characters now)
+
+
+---
+
+## Analysis Steps
+
+**Step 1: Learn from the versions**
+
+Read the table above. Compare the texts of higher-ranked versions with lower-ranked ones, and a version with the one it was built from: what do the versions that did well say, or leave out?
+```bash
+ls /reflection/versions | head -40
+diff -r /reflection/versions/rank-001-version-* /reflection/versions/rank-002-version-*
+```
+
+**Step 2: Check the traces' sizes**
+```bash
+ls -lh /reflection/traces/*.json | head -20
+```
+
+**Step 3: Categorize the traces by their label**
+```bash
+cat /reflection/traces/DIGEST.md
+```
+
+**Step 4: Examine sufficient traces**
+
+| Folder Size | Minimum Coverage |
+|-------------|------------------|
+| ≤ 10 traces | Examine ALL |
+| 11-30 traces | At least 70% |
+| > 30 traces | At least 50% |
+
+Balance coverage between the traces that went well and those that did not.
+
+**Step 5: Extract insights**
+
+Focus on:
+- What do the versions that did well have in common, and what did the versions that did badly try?
+- What do the current version's successful conversations do that the failed ones don't, and what mistakes do the failed ones make?
+- What patterns appear across MULTIPLE traces (not one-off issues)?
+
+Do not repeat a change the versions show did badly. Put each insight in the ONE parameter that reaches the agent when it matters: guidance about one item's selection, inputs or results belongs in that item's text; guidance about the whole task belongs in the text that governs the whole task.
+
+**Step 6: Write and submit the new version**
+
+Write each parameter you change in full: you may add, rewrite, reorder, shorten or remove anything. Change only what the evidence gives you a reason to change, and at least one parameter. Write each changed parameter's complete new value, and nothing else, to its own file in your working folder (to start from a version's text, copy its `<name>.txt`; a value that carries a version's header from `version.md` is refused):
+```bash
+cat > /reflection/work/optimized_<name>.txt << 'PARAM_EOF'
+[the complete new value]
+PARAM_EOF
+```
+
+Before submitting, check the length of every file whose parameter has a character limit, and shorten it until it fits:
+```bash
+wc -c < /reflection/work/optimized_<name>.txt
+```
+A value over its limit is discarded and the current value kept.
+
+Then submit them under their exact names:
+```
+submit_optimized_params(file_path_dict={"<name>": "/reflection/work/optimized_<name>.txt", ...})
+```
+
+A parameter you do not submit keeps its current value.
+
+---
+
+## Criteria for Good Insights
+
+### Actionability
+Each insight should have:
+- Clear **trigger condition** (WHEN...)
+- Specific **action** (DO...)
+
+Reject vague insights like "be careful" or "consider edge cases".
+
+### Coverage
+- Address different failure modes observed
+- Prioritize patterns that appear in multiple traces
+
+### Appropriate Generalization
+- Keep actions concrete and specific
+- Generalize conditions when pattern applies broadly
+- The agent will meet tasks you have not seen: no rule that holds only for one task's names, ids or values
+
+### A tool's description
+Preserve its correct facts and, where the traces support it, cover: **use when** (the trigger, prerequisites, how it differs from similar items), **inputs** (meanings, formats, constraints) and **returns** (important fields, empty or partial results, side effects, recoverable errors). Keep it local to the tool: no multi-step task workflow, no unsupported guarantees.

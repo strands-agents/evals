@@ -52,7 +52,16 @@ from .end_phase import FinalPick
 from .execution.rollout import EnvironmentFn, RolloutFn, TaskFn
 from .execution.status import InfrastructureError
 from .optimizer import Optimizer, ProposerError
-from .result import AgentSpend, CandidateView, Grain, OptimizationResult, RunCost, Spend
+from .result import (
+    AgentSpend,
+    CandidateView,
+    Grain,
+    OptimizationResult,
+    PolicyCounts,
+    PolicySummary,
+    RunCost,
+    Spend,
+)
 from .score_model.bayesbench import BayesBenchModel
 from .score_model.design import design
 from .score_model.effects import effects
@@ -71,6 +80,7 @@ from .scoring.objectives import (
     Pareto,
     WeightedSum,
 )
+from .scoring.policy import Policy, compliant
 from .search.blocks import Alternate, Block, Joint, Nested, Schedule, ScheduleContext, Search, Step
 from .search.proposer import ProposalRequest, Proposer
 from .search.reflection import Reflection
@@ -143,6 +153,9 @@ __all__ = [
     "Patch",
     "PickOutcome",
     "PickRule",
+    "Policy",
+    "PolicyCounts",
+    "PolicySummary",
     "ProposalOutcome",
     "ProposalRequest",
     "Proposer",
@@ -180,6 +193,7 @@ __all__ = [
     "Values",
     "WeightedSum",
     "choice",
+    "compliant",
     "component",
     "design",
     "effects",

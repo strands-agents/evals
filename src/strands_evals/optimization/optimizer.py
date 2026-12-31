@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from .._async import run_async as _run_in_thread
 from ..evaluators.evaluator import Evaluator
+from ..evaluators.policy_evaluator import TUNABLE_TEXTS_KEY, PolicyEvaluator
 from ..experiment import Experiment
 from ..types.optimization import (
     SPLIT_NAMES,
@@ -70,6 +71,7 @@ from .result import (
     _proposal_rows,
     _reports,
     _run_cost,
+    policy_summary,
 )
 from .score_model.bayesbench import BayesBenchModel
 from .score_model.effects import effects_json
@@ -87,6 +89,7 @@ from .scoring.objectives import (
     measured_metrics,
     score,
 )
+from .scoring.policy import Policy, with_policy
 from .search.blocks import Block, ScheduleContext, Search, Step, _outermost_first
 from .search.proposer import ProposalRequest, Proposer
 from .selection.base import Selection, SelectionContext
@@ -144,7 +147,7 @@ class Optimizer:
         build_task: Callable[[BuildContext], TaskFn] | None = None,
         space: Mapping[str, Marker] | None = None,
         objective: Objective | None = None,
-        constraints: Sequence[Constraint] = (),
+        constraints: Sequence[Constraint | Policy] = (),
         search: Search | None = None,
         selection: Selection | None = None,
         score_model: ScoreModel | None = None,
@@ -173,7 +176,14 @@ class Optimizer:
             build_task: Returns the task for one candidate, from a `BuildContext`; needs `space`.
             space: Declared name -> marker, for `build_task`.
             objective: What to maximize or minimize.
-            constraints: Bounds every shipped candidate must meet; during the search they only rank.
+            constraints: Bounds every shipped candidate must meet; during the search they only rank. A
+                `Policy(...)` item among them is not a bound: it gives a rule of the operator's policy and turns
+                policy evaluation on. A `PolicyEvaluator` then judges every run (the experiment's, else one made
+                from the items' rules), each evaluator metric the objective maximizes counts only on compliant
+                runs, and the text proposer is given the policy and has a text that breaks it refused (see
+                `Policy`). Without such an item a `PolicyEvaluator` in the experiment is an evaluator like any
+                other: goals can name its metric (`Maximize(compliant("TaskSuccess"))`,
+                `AtLeast("Policy", 0.9)`), and no proposer is given the policy.
             search: Which proposer changes which variables; None means `Search()`. Its proposers serve this
                 optimizer only (see `Proposer`).
             selection: How the parent is chosen; None means `TopRanked()`.
@@ -217,6 +227,8 @@ class Optimizer:
 
         Raises:
             TypeError: Conflicting arguments, e.g. `factory` and `build_task` together.
+            ValueError: `Policy(...)` items next to more than one `PolicyEvaluator` in the experiment, or items
+                with a text next to one (its rules are its own: give them once).
             ValueError: No evaluators and no objective, case or evaluator names not unique, fewer than one
                 train or validation case, a bad `name`, a budget below the baseline plus the end phase's
                 reserve, or a proposer in `search` that another optimizer has run with. (Split shares not
@@ -273,6 +285,13 @@ class Optimizer:
             raise ValueError(f"case names must be unique; repeated: {repeated}")
         # Experiment replaces an empty evaluator list with a placeholder Evaluator() that always raises.
         evaluators = [e for e in experiment.evaluators if type(e) is not Evaluator]
+        # `Policy(...)` items are not bounds: they turn policy evaluation on, with the experiment's policy evaluator
+        # or one made from their rules.
+        rules = [c for c in constraints if isinstance(c, Policy)]
+        bounds: Sequence[Constraint] = [c for c in constraints if not isinstance(c, Policy)]
+        policy_evaluator, made = _policy_evaluator(evaluators, rules)
+        if policy_evaluator is not None and made:
+            evaluators.append(policy_evaluator)
         evaluator_names = [e.get_name() for e in evaluators]
         repeated = sorted({n for n in evaluator_names if evaluator_names.count(n) > 1})
         if repeated:
@@ -281,9 +300,19 @@ class Optimizer:
                 "evaluator class apart"
             )
         registry = MetricRegistry({e.get_name(): getattr(e, "score_range", None) or (0.0, 1.0) for e in evaluators})
+        # The run's policy evaluator, the `Policy(...)` items as given, and the evaluator metrics the objective
+        # counts on compliant runs only. Only a run with items gives its proposers the evaluator: without them it
+        # is an evaluator like any other.
+        self._policy = policy_evaluator
+        self._policy_rules = tuple(rules)
+        self._compliant_metrics: tuple[str, ...] = ()
+        if policy_evaluator is not None and rules:
+            objective, bounds, self._compliant_metrics = with_policy(
+                objective, bounds, registry, policy=policy_evaluator.get_name()
+            )
         self._criteria = Criteria(
             objective,
-            constraints,
+            bounds,
             registry,
             agent_failure_score=agent_failure_score,
             feasibility_threshold=feasibility_threshold,
@@ -470,7 +499,7 @@ class Optimizer:
             "seed": self._seed,
             "space": space,
             "objective": str(objective),
-            "constraints": [str(c) for c in criteria.constraints],
+            "constraints": [*(str(c) for c in criteria.constraints), *(str(rule) for rule in self._policy_rules)],
             "metrics": metrics,
             "search": {
                 "blocks": [
@@ -1092,6 +1121,15 @@ class Optimizer:
                 split=self._case_split,
             ),
             rows=self._rows(views, finalists, report),
+            policy=None
+            if self._policy is None
+            else policy_summary(
+                self._records,
+                evaluator=self._policy.get_name(),
+                constraints=self._policy.policy,
+                compliant_metrics=self._compliant_metrics,
+                ids=dict.fromkeys([baseline, report.champion_id]),
+            ),
         )
         data = result.to_dict()
         run.save_result(data)
@@ -1231,7 +1269,9 @@ class Optimizer:
         registry = self._criteria.registry
         mine, theirs = scores[candidate_id], scores[baseline]
         difference, ratio = {}, {}
-        for metric in self._criteria.goal_metrics:
+        # With `Policy(...)` items the objective holds each maximized metric in its compliant form; the test report
+        # shows the metric as the evaluator scored it too.
+        for metric in dict.fromkeys((*self._criteria.goal_metrics, *self._compliant_metrics)):
             a = {case: m[metric] for case, m in mine.metrics_by_case.items() if metric in m}
             b = {case: m[metric] for case, m in theirs.metrics_by_case.items() if metric in m}
             compared = paired_interval(a, b, level=TEST_LEVEL)
@@ -1757,6 +1797,7 @@ class Optimizer:
                 redraw=redraw,
                 criteria=self._criteria,
                 log=log,
+                policy=self._policy if self._policy_rules else None,
             )
 
         try:
@@ -2107,6 +2148,18 @@ class Optimizer:
 
         return self._build_task(BuildContext(values, lambda name: space.resolve(name, values, workspace), copy))
 
+    def _tunable_texts(self, candidate: Candidate) -> dict[str, Any]:
+        """What the evaluators are told of `candidate` beside its runs: each tunable text as the candidate has it
+        and as the baseline has it, under `TUNABLE_TEXTS_KEY` in the metadata they read. A policy evaluator
+        tells the operator's text from a rewrite by it."""
+        original = self._baseline.values
+        texts = {
+            info.key: {"current": candidate.values[info.key], "original": original.get(info.key, "")}
+            for info in self._space.params()
+            if info.kind == "text" and isinstance(candidate.values.get(info.key), str)
+        }
+        return {TUNABLE_TEXTS_KEY: texts}
+
     async def _score(
         self,
         candidate: Candidate,
@@ -2135,6 +2188,7 @@ class Optimizer:
             allowance=allowance,
             rejudge=rejudge,
             limiter=limiter,
+            context=self._tunable_texts(candidate),
         )
         self._budget.spend(rollouts)
         if sets_scales:
@@ -2277,7 +2331,7 @@ class Optimizer:
         build_task: Callable[[BuildContext], TaskFn] | None = None,
         space: Mapping[str, Marker] | None = None,
         objective: Objective | None = None,
-        constraints: Sequence[Constraint] = (),
+        constraints: Sequence[Constraint | Policy] = (),
         search: Search | None = None,
         selection: Selection | None = None,
         score_model: ScoreModel | None = None,
@@ -2474,6 +2528,36 @@ class Optimizer:
                 )
         optimizer._run, optimizer._resumed = run, state
         return optimizer
+
+
+def _policy_evaluator(evaluators: Sequence[Evaluator], rules: Sequence[Policy]) -> tuple[PolicyEvaluator | None, bool]:
+    """The run's policy evaluator, and whether the optimizer made it (so it is not among `evaluators` yet).
+
+    A `PolicyEvaluator` the experiment has is the run's. Without one, `Policy(...)` items make one from their
+    rules (`Policy()` alone gives it none: the agent's own texts are then the whole policy). With neither, the
+    run has none.
+
+    Raises:
+        ValueError: `rules` are given and the experiment has more than one `PolicyEvaluator`, or has one and a
+            rule carries a text.
+    """
+    existing = [e for e in evaluators if isinstance(e, PolicyEvaluator)]
+    if not rules:
+        return (existing[0] if existing else None), False
+    if not existing:
+        return PolicyEvaluator(policy=[rule.text for rule in rules if rule.text]), True
+    if len(existing) > 1:
+        names = [e.get_name() for e in existing]
+        raise ValueError(
+            f"the experiment has {len(existing)} PolicyEvaluators ({names}), so Policy(...) can't tell which one "
+            "judges the run; keep one"
+        )
+    if any(rule.text for rule in rules):
+        raise ValueError(
+            f"the experiment already has a PolicyEvaluator ({existing[0].get_name()!r}) with rules of its own; give "
+            "the rules once, to that evaluator (then write Policy() among the constraints) or as Policy(...) items"
+        )
+    return existing[0], False
 
 
 def _same_name(saved: str | None, given: str | None) -> bool:

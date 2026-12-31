@@ -46,6 +46,10 @@ SETTLE_SECONDS = 1.0
 # Instrumentation scopes with a mapper of their own in `strands_evals.mappers`; spans of any other scope (Strands', the
 # Node runner's, the optimizer's own, an unknown one) go through `StrandsInMemorySessionMapper`.
 _MAPPED_SCOPES = frozenset({SCOPE_LANGCHAIN_OTEL, SCOPE_OPENAI_AGENTS, SCOPE_ADK} | SCOPES_OPENINFERENCE_FAMILY)
+# The variable Strands reads its telemetry opt-ins from (a comma-separated list), and the one that makes it record
+# each agent's tool definitions (name, description, input schema) on the agent's `invoke_agent` span.
+SEMCONV_OPT_IN = "OTEL_SEMCONV_STABILITY_OPT_IN"
+TOOL_DEFINITIONS_OPT_IN = "gen_ai_tool_definitions"
 
 
 @dataclass(frozen=True)
@@ -182,10 +186,14 @@ class TraceCapture:
         provider installed earlier keeps its own limits, and `session` warns when they drop messages.
         TypeScript agents follow the same rule.
 
+        It also adds `gen_ai_tool_definitions` to `OTEL_SEMCONV_STABILITY_OPT_IN` for the rest of the process
+        (`_opt_in_to_tool_definitions`), so a trial's `Session` says what each tool told the model.
+
         Raises:
             RuntimeError: A global tracer provider that isn't the SDK's is already installed, so spans
                 can't be read.
         """
+        _opt_in_to_tool_definitions()
         provider = trace_api.get_tracer_provider()
         if not isinstance(provider, SDKTracerProvider):
             unset = OTEL_SPAN_EVENT_COUNT_LIMIT not in os.environ
@@ -403,6 +411,31 @@ class TraceCapture:
     def release(self, trace_ids: Iterable[str]) -> None:
         """Drop only these trials' spans."""
         self._filter.release(trace_ids)
+
+
+def _opt_in_to_tool_definitions() -> None:
+    """Ask Strands to record each agent's tool definitions on its `invoke_agent` span, for the rest of the process.
+
+    Adds `gen_ai_tool_definitions` to `OTEL_SEMCONV_STABILITY_OPT_IN`, after whatever the variable already holds.
+    The variable is a list of independent opt-ins and this one switches on nothing else: the message format, the
+    usage attributes and redaction stay as they were.
+
+    Strands reads the variable once, when it creates its tracer, which it does with the first `Agent` of the
+    process and then keeps. So this takes effect for a run whose agents are all built after the optimizer set up
+    (the factory builds them in the rollouts), and has no effect when an `Agent` was built earlier in the process,
+    or for agents another process runs: set the variable yourself before the first agent in those cases. Without
+    it a `Session` still has the description and schema of every tool that was called, which Strands records on
+    the tool's own span, but not those of the tools the model was given and never called.
+    """
+    current = os.environ.get(SEMCONV_OPT_IN, "")
+    if TOOL_DEFINITIONS_OPT_IN in {opt_in.strip() for opt_in in current.split(",")}:
+        return
+    os.environ[SEMCONV_OPT_IN] = f"{current},{TOOL_DEFINITIONS_OPT_IN}" if current.strip() else TOOL_DEFINITIONS_OPT_IN
+    logger.debug(
+        "variable=<%s>, value=<%s> | opted in to tool definitions on agent spans",
+        SEMCONV_OPT_IN,
+        os.environ[SEMCONV_OPT_IN],
+    )
 
 
 def hold_open(trace_id: str, parent_span_id: str) -> Callable[[], None]:

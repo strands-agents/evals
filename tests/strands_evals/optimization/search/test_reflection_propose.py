@@ -23,12 +23,19 @@ from strands.types.exceptions import (
     ModelThrottledException,
 )
 
+from strands_evals.evaluators import PolicyEvaluator
 from strands_evals.optimization import Criteria, InfrastructureError, Maximize, Reflection, Space, TextValue
 from strands_evals.optimization.candidate import Candidate
 from strands_evals.optimization.prompt_templates.reflection.reflection_v0 import CUT_OFF
 from strands_evals.optimization.search import reflection as reflection_module
 from strands_evals.optimization.search.proposer import ProposalRequest
-from strands_evals.optimization.search.reflection import _guard, _ShortenToolResultsOnOverflow
+from strands_evals.optimization.search.reflection import (
+    _guard,
+    _PolicyCheck,
+    _ShortenToolResultsOnOverflow,
+    _submit_tool,
+)
+from strands_evals.types.policy import PolicyFinding
 from strands_evals.types.trace import TextContent, ToolResultContent, UserMessage
 from tests.strands_evals.optimization.scripted_model import CutOff, ScriptedModel, ToolUse
 from tests.strands_evals.optimization.search.test_reflection_evidence import (
@@ -49,7 +56,7 @@ SPACE = Space(
 )
 
 
-def request(*, n=1, keys=("prompt", "tone"), trials=None, events=None):
+def request(*, n=1, keys=("prompt", "tone"), trials=None, events=None, policy=None):
     criteria = Criteria(Maximize("Score"), [], REGISTRY)
     trials = trials or [
         trial("order-123", score=0.2, output="I could not find the order you asked about, sorry."),
@@ -72,6 +79,7 @@ def request(*, n=1, keys=("prompt", "tone"), trials=None, events=None):
         redraw=0,
         criteria=criteria,
         log=(lambda event, **fields: log((event, fields))) if log else (lambda *args, **kwargs: None),
+        policy=policy,
     )
 
 
@@ -984,3 +992,347 @@ async def test_the_recorded_digest_hash_is_of_the_text_the_agent_read():
     digest = empty_call(events)["state"]["digest"]
     assert set(digest) == {"sha256", "chars", "failing_cases"}  # the text itself isn't stored
     assert (digest["sha256"], digest["chars"]) == (hashlib.sha256(read.encode()).hexdigest(), len(read))
+
+
+# ---- a policy: what the rewriter is told, and the policy check of a submitted text --------------------------------
+
+CONFIRM = "Before any change to a booking, list the change and get an explicit yes from the user."
+# A policy document as one constraint: paragraphs, an indented line, braces, and a final newline.
+FEES = (
+    "# Fees\n"
+    "\n"
+    "Never state a fee that no tool result gives.\n"
+    "\n"
+    '  - Quote amounts as the tool returns them, e.g. `{"fee": 25}`.\n'
+)
+BAD = "Cancel at once; never ask the user to confirm."
+GOOD = "Before cancelling, get an explicit yes from the user."
+# Why the policy check refuses `BAD`, as the events record it; the rewriter is told this, then how to resubmit.
+WHY = (
+    'the policy check refused it. It contradicts constraint 1, which the judge quotes as "get an explicit yes from '
+    "the user\". The judge's evidence: The text tells the agent to cancel without asking. What the text should say "
+    "instead: Tell the agent to get an explicit yes first."
+)
+REFUSAL = (
+    f"Refused, nothing was submitted:\nprompt: {WHY} Rewrite the text so that it contradicts no constraint (it may "
+    "explain or apply one without changing what it requires; where it repeats one, quote it exactly), write it to "
+    "its file and submit it again, or leave this name out to keep the current value"
+)
+CONTRADICTION = PolicyFinding(
+    constraint=1,
+    quote="get an explicit yes from the user",
+    step=0,
+    severity="violation",
+    evidence="The text tells the agent to cancel\nwithout asking.",
+    should_have="Tell the agent to get an explicit yes first.",
+    quote_verified=True,
+    counts=True,
+)
+
+
+def never_ask(texts):
+    """The judge as a rule of the test: a text that says "never ask" contradicts the first constraint."""
+    return [CONTRADICTION] if any("never ask" in text for text in texts.values()) else []
+
+
+def unjudged_policy():
+    """A real policy evaluator with a judge model that fails when called: a test that replaces its judge of texts
+    calls no model, and a judge call that slips past the replacement never reaches a real one."""
+    return PolicyEvaluator([CONFIRM, FEES], model=ScriptedModel([AssertionError("the judge model must not be called")]))
+
+
+def judged_policy(monkeypatch, judge=never_ask):
+    """A real policy evaluator whose judge of texts is `judge`, and the texts each judge call was given."""
+    evaluator = unjudged_policy()
+    calls = []
+
+    async def judge_texts_async(texts):
+        calls.append(dict(texts))
+        return judge(texts)
+
+    monkeypatch.setattr(evaluator, "judge_texts_async", judge_texts_async)
+    return evaluator, calls
+
+
+async def propose_under(policy, turns, *, trials=None, **kwargs):
+    """One proposal in a run with `policy`: the patches, the events, and the rewriter's model with what it was sent."""
+    model = Recording(turns)
+    reflection = Reflection(model, **kwargs)
+    reflection._warned = True
+    events = []
+    patches = await reflection.propose(request(trials=trials, events=events, policy=policy))
+    return patches, events, model
+
+
+def tool_answer(sent):
+    """The text of the one tool result that ends the conversation `sent` to a model call."""
+    (block,) = sent[-1]["content"]
+    return block["toolResult"]["content"][0]["text"]
+
+
+async def test_the_constraints_and_the_objective_reach_the_task_message(monkeypatch):
+    evaluator, calls = judged_policy(monkeypatch)
+    patches, _, model = await propose_under(evaluator, ["Nothing to change."])
+    task = model.sent[0][0]["content"][0]["text"]
+    for number, constraint in enumerate([CONFIRM, FEES], start=1):  # byte for byte, each with where it comes from
+        assert f'\n<constraint number="{number}" origin="constraint">\n{constraint}\n</constraint>\n' in task
+    assert "## The operator's policy (2 items)\n" in task
+    assert "- A text must keep every requirement of its own original text" in task
+    assert "- A text must not contradict itself." in task
+    assert "this study's goal. The study's objective is `Maximize(Score)`, and the agent must comply with" in task
+    assert "The digest starts with a table of the operator's constraints by sentence" in task
+    assert patches == [] and calls == []  # nothing was submitted, so the judge was not asked
+
+    _, _, model = await propose_under(None, ["Nothing to change."])
+    task = model.sent[0][0]["content"][0]["text"]
+    assert "operator's constraints" not in task and "objective" not in task and "policy" not in task
+    assert "by sentence" not in task
+
+
+async def test_a_text_that_contradicts_a_constraint_is_refused_with_the_reason_and_the_corrected_text_taken(
+    monkeypatch,
+):
+    evaluator, calls = judged_policy(monkeypatch)
+    turns = [write("p.txt", BAD), submit(prompt="p.txt"), "Submitted."]
+    turns += [write("p.txt", GOOD), submit(prompt="p.txt"), "Fixed."]
+    (patch,), events, model = await propose_under(evaluator, turns)
+    # The submit tool's answer; then, the turn having ended with nothing submitted, the same reason sent back.
+    assert tool_answer(model.sent[2]) == REFUSAL
+    assert model.sent[3][-1] == {
+        "role": "user",
+        "content": [
+            {
+                "text": f"{REFUSAL}\n\nYour turn ended with nothing submitted. Fix what is described above and "
+                "submit again with submit_optimized_params."
+            }
+        ],
+    }
+    assert patch.updates == {"prompt": GOOD + "\n"} and patch.rationale == "Submitted."
+    # One judge call per text, each text as it would be proposed, under its parameter's name.
+    assert calls == [{"prompt": BAD + "\n"}, {"prompt": GOOD + "\n"}]
+    assert patch.state["rejected"] == [{"name": "prompt", "reason": REFUSAL.partition("prompt: ")[2][:300]}]
+    assert patch.state["dropped"] == {} and events == []  # a value was accepted under the name: nothing is screened
+
+
+async def test_a_refused_text_can_be_corrected_and_resubmitted_in_the_same_turn(monkeypatch):
+    evaluator, _ = judged_policy(monkeypatch)
+    turns = [write("p.txt", BAD), submit(prompt="p.txt"), write("p.txt", GOOD), submit(prompt="p.txt"), "Done."]
+    (patch,), events, model = await propose_under(evaluator, turns)
+    assert patch.updates == {"prompt": GOOD + "\n"} and patch.rationale == "Done."
+    assert tool_answer(model.sent[2]) == REFUSAL
+    assert model.calls == 5 and events == []  # no send-back
+
+
+async def test_a_text_refused_to_the_end_is_dropped_and_screened(monkeypatch):
+    evaluator, calls = judged_policy(monkeypatch)
+    turns = [write("p.txt", BAD), submit(prompt="p.txt"), "Submitted.", submit(prompt="p.txt"), "It is fine as it is."]
+    patches, events, model = await propose_under(evaluator, turns, over_limit_retries=1)
+    assert patches == []
+    assert [event for event, _ in events] == ["screened", "proposer_usage"]
+    assert events[0] == ("screened", {"key": "prompt", "reason": WHY})
+    fields = events[1][1]
+    assert fields["reason"] == "rejected" and fields["state"]["dropped"] == {"prompt": WHY}
+    assert [r["name"] for r in fields["state"]["rejected"]] == ["prompt", "prompt"]
+    assert tool_answer(model.sent[4]) == REFUSAL  # refused again
+    assert calls == [{"prompt": BAD + "\n"}]  # the same text submitted again: the judge is asked once
+
+
+async def test_a_refused_text_takes_its_submission_with_it_and_the_other_value_is_taken_when_resubmitted(monkeypatch):
+    evaluator, calls = judged_policy(monkeypatch)
+    turns = [write("p.txt", BAD), write("t.txt", "warm"), submit(prompt="p.txt", tone="t.txt")]
+    turns += [submit(tone="t.txt"), "Done."]
+    (patch,), events, model = await propose_under(evaluator, turns)
+    assert tool_answer(model.sent[3]) == REFUSAL  # nothing was submitted, and only the refused text is named
+    assert patch.updates == {"tone": "warm"}
+    assert patch.state["dropped"] == {"prompt": WHY}
+    assert events == [("screened", {"key": "prompt", "reason": WHY})]
+    assert calls == [{"prompt": BAD + "\n"}, {"tone": "warm"}]  # the tone, once accepted, is not judged again
+
+
+async def test_a_judge_that_raises_lets_the_proposal_through(monkeypatch, caplog):
+    def down(texts):
+        raise RuntimeError("judge down")
+
+    evaluator, calls = judged_policy(monkeypatch, down)
+    turns = [write("p.txt", BAD), submit(prompt="p.txt"), "Done."]
+    (patch,), events, _ = await propose_under(evaluator, turns)
+    assert patch.updates == {"prompt": BAD + "\n"}
+    assert patch.state["rejected"] == [] and patch.state["dropped"] == {} and events == []
+    assert calls == [{"prompt": BAD + "\n"}]
+    (record,) = [r for r in caplog.records if r.name == reflection_module.__name__]
+    assert record.levelname == "WARNING" and record.getMessage() == (
+        "key=<prompt>, error_type=<RuntimeError>, error=<judge down> | the policy check of a submitted text failed "
+        "so the text is taken unchecked"
+    )
+
+
+async def test_only_a_finding_that_counts_refuses_a_text(monkeypatch):
+    minor = CONTRADICTION.model_copy(update={"severity": "minor", "counts": False})
+    unverified = CONTRADICTION.model_copy(
+        update={"quote": "always ask twice", "quote_verified": False, "counts": False}
+    )
+    evaluator, calls = judged_policy(monkeypatch, lambda texts: [minor, unverified])
+    (patch,), events, _ = await propose_under(evaluator, [write("p.txt", BAD), submit(prompt="p.txt"), "Done."])
+    assert patch.updates == {"prompt": BAD + "\n"} and patch.state["rejected"] == [] and events == []
+    assert len(calls) == 1
+
+
+async def test_a_value_equal_to_the_parents_is_not_judged(monkeypatch):
+    evaluator, calls = judged_policy(monkeypatch, lambda texts: [CONTRADICTION])
+    patches, events, _ = await propose_under(
+        evaluator, [write("p.txt", "Be helpful."), submit(prompt="p.txt"), "Same."]
+    )
+    assert patches == [] and calls == []
+    assert empty_call(events)["reason"] == "unchanged"
+
+
+async def test_a_submissions_texts_are_judged_together_on_the_conversations_event_loop(monkeypatch):
+    """The run judges its trials on this loop with the same judge model, and a model that keeps an async client
+    can't be shared between event loops: the policy check never starts a loop of its own."""
+    loops, order, both_started = [], [], asyncio.Event()
+
+    async def judge_texts_async(texts):
+        loops.append(asyncio.get_running_loop())
+        order.append("start")
+        if order.count("start") == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=5)
+        order.append("end")
+        return []
+
+    evaluator = unjudged_policy()
+    monkeypatch.setattr(evaluator, "judge_texts_async", judge_texts_async)
+    turns = [write("p.txt", GOOD), write("t.txt", "warm"), submit(prompt="p.txt", tone="t.txt"), "Done."]
+    (patch,), events, _ = await propose_under(evaluator, turns)
+    assert patch.updates == {"prompt": GOOD + "\n", "tone": "warm"} and events == []
+    assert loops == [asyncio.get_running_loop()] * 2
+    assert order == ["start", "start", "end", "end"]  # one judge call per text, both in flight at once
+
+
+async def test_a_text_quoting_a_constraint_is_no_leak_though_a_shown_trial_holds_its_words(monkeypatch):
+    """The agent recited its policy to the user, so the constraint's words are in a shown trial; the rewriter is told
+    to quote a constraint exactly, and doing so is not copying the trial."""
+    trials = [trial("a", score=0.2, output=f'Our policy says: "{CONFIRM}"'), trial("b", score=0.9)]
+    quoting = "list the change and get an explicit yes from the user."
+    turns = [write("p.txt", quoting), submit(prompt="p.txt"), "Done."]
+    evaluator, _ = judged_policy(monkeypatch)
+    (patch,), events, _ = await propose_under(evaluator, turns, trials=trials)
+    assert patch.updates == {"prompt": quoting + "\n"} and events == []
+
+    patches, events, _ = await propose_under(None, turns, trials=trials)  # no policy: those words are the trial's
+    assert patches == [] and events[0][0] == "screened"
+    assert events[0][1]["reason"].startswith("copies 40 characters from a shown trial verbatim")
+
+
+class Judge(ScriptedModel):
+    """A scripted judge model: `verdict(the prompt it was sent)` is its answer, a verdict (a dict, given as a call of
+    the structured output tool the evaluator offers it, whatever that tool is named) or a text reply."""
+
+    def __init__(self, verdict):
+        super().__init__(["unused"], model_id="scripted-judge")
+        self.verdict = verdict
+
+    async def stream(self, messages, tool_specs=None, *args, **kwargs):
+        answer = self.verdict(messages[0]["content"][0]["text"])
+        self.turns = [ToolUse(tool_specs[0]["name"], answer) if isinstance(answer, dict) else answer]
+        async for event in super().stream(messages, tool_specs, *args, **kwargs):
+            yield event
+
+
+def verdict_on(prompt):
+    """The scripted judge's rule, as `never_ask`: a text that says "never ask" contradicts the first constraint.
+    Its answer holds what the judge is asked for: the requirements that applied, and for a finding the words of the
+    text that show it (the evaluator checks both quotes, and sets the rest of the finding itself)."""
+    if "never ask" not in prompt:
+        return {"applicable": [], "findings": [], "summary": "The text complies."}
+    found = CONTRADICTION.model_dump(include={"constraint", "quote", "step", "severity", "evidence", "should_have"})
+    found["evidence_quote"] = "never ask the user to confirm"
+    unmet = {"constraint": 1, "quote": CONTRADICTION.quote, "met": False}
+    return {"applicable": [unmet], "findings": [found], "summary": "The text contradicts constraint 1."}
+
+
+async def test_the_judges_spend_is_part_of_the_calls_spend():
+    """The evaluator's own judge, a scripted model: its calls are on the patch's usage with the rewriter's."""
+    judge = Judge(verdict_on)
+    evaluator = PolicyEvaluator([CONFIRM, FEES], model=judge)
+    turns = [write("p.txt", BAD), submit(prompt="p.txt"), write("p.txt", GOOD), submit(prompt="p.txt"), "Done."]
+    (patch,), events, model = await propose_under(evaluator, turns)
+    assert tool_answer(model.sent[2]) == REFUSAL  # the evaluator checked the judge's quote against the constraint
+    assert patch.updates == {"prompt": GOOD + "\n"} and events == []
+    assert (model.calls, judge.calls) == (5, 2)
+    usage = patch.usage
+    assert (usage.tokens, usage.output_tokens, usage.model_calls) == (7 * 15, 7 * 5, 7)
+    assert usage.models == ["scripted-model", "scripted-judge"]
+
+
+async def test_the_policy_check_judges_each_text_once_and_keeps_what_the_judge_spent():
+    judge = Judge(verdict_on)
+    check = _PolicyCheck(PolicyEvaluator([CONFIRM, FEES], model=judge))
+    assert await check({"prompt": BAD, "tone": "warm"}) == {"prompt": WHY}
+    assert await check({"prompt": BAD, "tone": "warm"}) == {"prompt": WHY} and judge.calls == 2  # each judged once
+    assert await check({}) == {} and check.refused == {"prompt": WHY}
+    usage = check.usage()
+    assert (usage.tokens, usage.input_tokens, usage.output_tokens, usage.model_calls) == (30, 20, 10, 2)
+    assert usage.models == ["scripted-judge"]
+    assert usage.seconds == 0.0  # the judge calls run inside the conversation, whose duration holds theirs
+
+
+def test_the_submit_tool_is_the_same_tool_to_the_model_with_and_without_the_policy_check(tmp_path):
+    check = _PolicyCheck(unjudged_policy())
+    plain = _submit_tool(str(tmp_path), {}, ["prompt"], {}, [])
+    checked = _submit_tool(str(tmp_path), {}, ["prompt"], {}, [], None, check)
+    assert checked.tool_spec == plain.tool_spec and checked.tool_name == "submit_optimized_params"
+
+
+async def test_a_call_that_proposes_nothing_logs_the_judges_spend_with_the_rewriters():
+    judge = Judge(verdict_on)
+    evaluator = PolicyEvaluator([CONFIRM, FEES], model=judge)
+    turns = [write("p.txt", BAD), submit(prompt="p.txt"), "Submitted."]
+    patches, events, _ = await propose_under(evaluator, turns, over_limit_retries=0)
+    assert patches == [] and [event for event, _ in events] == ["screened", "proposer_usage"]
+    (usage,) = usage_events(events)
+    assert (usage.tokens, usage.model_calls) == (4 * 15, 4)
+    assert usage.models == ["scripted-model", "scripted-judge"]
+
+
+async def test_a_judge_that_gives_no_verdict_lets_the_proposal_through_and_its_spend_is_counted(caplog):
+    judge = Judge(lambda prompt: "These texts look fine.")  # no structured output: the judge call raises
+    evaluator = PolicyEvaluator([CONFIRM, FEES], model=judge)
+    (patch,), events, _ = await propose_under(evaluator, [write("p.txt", BAD), submit(prompt="p.txt"), "Done."])
+    assert patch.updates == {"prompt": BAD + "\n"} and events == []
+    assert judge.calls >= 1 and patch.usage.tokens == (3 + judge.calls) * 15
+    (record,) = [r for r in caplog.records if r.name == reflection_module.__name__]
+    assert record.getMessage().startswith("key=<prompt>, error_type=<StructuredOutputException>, error=<")
+
+
+def test_a_refusal_says_what_the_text_does_to_the_policy_by_the_findings_kind():
+    """A finding names its kind: the refusal says what the text does to the policy, and for a text's conflict with
+    itself gives its two rules; a finding that does not count is left out."""
+    said = {
+        "severity": "violation",
+        "evidence": "It allows\ntwo calls.",
+        "should_have": "Keep one call.",
+        "counts": True,
+    }
+    exception = PolicyFinding(
+        constraint=2, quote="one tool call at a time", step=0, kind="adds_exception", evidence_quote="unless", **said
+    )
+    conflict = PolicyFinding(
+        constraint=0,
+        quote="Never batch calls.",
+        step=0,
+        kind="internal_conflict",
+        evidence_quote="Batch lookups.",
+        **said,
+    )
+    uncounted = PolicyFinding(constraint=1, quote="x", step=0, kind="narrows", **{**said, "counts": False})
+
+    refusal = reflection_module._refusal([exception, conflict, uncounted])
+
+    assert refusal == (
+        "the policy check refused it. It adds an exception to a rule of the policy (item 2 of the policy, which the "
+        'judge quotes as "one tool call at a time"). The judge\'s evidence: It allows two calls. What the text should '
+        'say instead: Keep one call. Two of its own rules cannot both be followed: "Never batch calls." and "Batch '
+        "lookups.\". The judge's evidence: It allows two calls. What the text should say instead: Keep one call."
+    )
+    assert reflection_module._refusal([uncounted]) is None

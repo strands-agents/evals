@@ -15,12 +15,21 @@ from strands_evals.optimization import (
     MetricRegistry,
     Minimize,
     Pareto,
+    PolicyCounts,
     RunCost,
     Spend,
 )
 from strands_evals.optimization.end_phase import paired_interval, pick
-from strands_evals.optimization.result import CandidateView, OptimizationResult, _decimals, _run_cost, _value_cell
+from strands_evals.optimization.result import (
+    CandidateView,
+    OptimizationResult,
+    _decimals,
+    _run_cost,
+    _value_cell,
+    policy_summary,
+)
 from strands_evals.optimization.score_model.effects import effects_json
+from strands_evals.types.evaluation import NOT_APPLICABLE, EvaluationOutput
 from strands_evals.types.optimization import (
     CandidateScores,
     Estimate,
@@ -28,6 +37,8 @@ from strands_evals.types.optimization import (
     Measured,
     PairedComparison,
     TestReport,
+    TrialRecord,
+    TrialStatus,
     Usage,
 )
 
@@ -907,3 +918,78 @@ def test_the_rollouts_other_agents_count_per_split_in_every_attempt():
     assert {split: usage.tokens for split, usage in cost.benchmark.items()} == {"train": 10, "validation": 0, "test": 2}
     assert cost.agent["train"].usage.tokens == 130  # never in the agent's
     assert cost.total.tokens == 130 + 100 + 12
+
+
+def _judged(case, split, *findings, verdict=True):
+    """A completed trial as the policy evaluator "PolicyEvaluator" judged it: non-compliant when a finding counts;
+    without a verdict, its row is a not-applicable one."""
+    compliant = not any(finding["counts"] for finding in findings)
+    row = EvaluationOutput(
+        score=1.0 if verdict and compliant else 0.0,
+        test_pass=verdict and compliant,
+        label=("compliant" if compliant else "non_compliant") if verdict else NOT_APPLICABLE,
+        metadata={"findings": list(findings)},
+    )
+    return TrialRecord(
+        candidate_id="c1",
+        case_name=case,
+        run_index=0,
+        split=split,
+        status=TrialStatus.COMPLETED,
+        error_type=None,
+        error=None,
+        attempts=1,
+        previous_attempts=[],
+        output="out",
+        trajectory=None,
+        interactions=None,
+        environment_state=None,
+        evaluations={"PolicyEvaluator": row},
+        details={"PolicyEvaluator": [row]},
+        evaluator_errors={},
+        usage=_usage(10),
+        judge_usage={},
+        rollouts=1,
+    )
+
+
+def test_the_policy_summary_counts_judged_runs_and_their_findings_by_rule_source_and_kind():
+    rules = ["Ask before any change.", "Never state a fee that no tool result gives."]
+    fee = {"constraint": 2, "counts": True, "kind": "behaviour", "source": "constraint 2"}
+    prompt = {"constraint": 3, "counts": True, "kind": "behaviour", "source": "system prompt"}
+    conflict = {"constraint": 0, "counts": True, "kind": "internal_conflict", "source": None}
+    minor = {"constraint": 1, "counts": False, "kind": "behaviour", "source": "constraint 1"}
+    records = {
+        "c1": {
+            ("a", 0): _judged("a", "train"),
+            ("b", 0): _judged("b", "train", fee, fee, minor),  # two findings under one rule are one run
+            ("c", 0): _judged("c", "train", prompt, conflict),  # neither cites a rule given to the evaluator
+            ("d", 0): _judged("d", "train", verdict=False),  # no verdict: not a judged run
+            ("v", 0): _judged("v", "validation", fee),
+        },
+        "c2": {},
+    }
+
+    summary = policy_summary(
+        records, evaluator="PolicyEvaluator", constraints=rules, compliant_metrics=["TaskSuccess"], ids=["c1", "c2"]
+    )
+
+    assert (summary.evaluator, summary.constraints, summary.compliant_metrics) == (
+        "PolicyEvaluator",
+        rules,
+        ["TaskSuccess"],
+    )
+    assert summary.candidates == {
+        "c1": {
+            "train": PolicyCounts(
+                judged=3,
+                compliant=1,
+                findings=[0, 1],
+                sources={"constraint 2": 1, "system prompt": 1, "rewritable text": 1},
+                kinds={"behaviour": 2, "internal_conflict": 1},
+            ),
+            "validation": PolicyCounts(
+                judged=1, compliant=0, findings=[0, 1], sources={"constraint 2": 1}, kinds={"behaviour": 1}
+            ),
+        }
+    }

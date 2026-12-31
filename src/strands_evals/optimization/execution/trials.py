@@ -74,10 +74,17 @@ class _EvaluatorProxy:
     pass waits before re-judging that evaluator.
     """
 
-    def __init__(self, evaluator: Evaluator, traces: TraceCapture, state: _TrialState) -> None:
+    def __init__(
+        self,
+        evaluator: Evaluator,
+        traces: TraceCapture,
+        state: _TrialState,
+        context: Mapping[str, Any] | None = None,
+    ) -> None:
         self._evaluator = evaluator
         self._traces = traces
         self._state = state
+        self._context = context
 
     def __getattr__(self, name: str) -> Any:
         evaluator = self.__dict__.get("_evaluator")  # not self._evaluator: copy and pickle call this before __init__
@@ -92,6 +99,12 @@ class _EvaluatorProxy:
             self._state.trace_ids.add(self._state.trace_id)
             self._traces.register(self._state.trace_id)
         name = self._evaluator.get_name()
+        if self._context:
+            # What the caller knows of the candidate that ran (e.g. its rewritable texts), next to the case's own
+            # metadata: an evaluator reads both from `evaluation_case.metadata`.
+            evaluation_case = evaluation_case.model_copy(
+                update={"metadata": {**(evaluation_case.metadata or {}), **self._context}}
+            )
         try:
             outputs = await self._evaluator.evaluate_async(evaluation_case)
             # The range scoring uses: `score_range`, else (0, 1); a None end is unbounded.
@@ -304,8 +317,12 @@ class TrialRunner:
         allowance: int,
         rejudge: bool = False,
         limiter: asyncio.Semaphore | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> tuple[list[TrialRecord], int]:
         """Score every run, then re-run failures; returns (records, rollouts spent).
+
+        `context` is added to the metadata every evaluator of this call reads (`EvaluationData.metadata`), over
+        the case's own: what the caller knows of the candidate, such as its rewritable texts for a policy judge.
 
         Returns one record per requested (case, run), cached ones included, so `score()` sees the whole
         candidate. Saved `infrastructure_invalid` trials are not cache hits: they run again in the first
@@ -382,6 +399,7 @@ class TrialRunner:
             candidate_id=candidate_id,
             task=task,
             semaphore=limiter if limiter is not None else asyncio.Semaphore(self._max_workers),
+            context=context,
         )
         jobs: list[tuple[_Key, bool]] = []  # (key, judge only), case-major
         for key in keys:
@@ -486,7 +504,9 @@ class TrialRunner:
         log = TrialLog()
         experiment: Experiment = Experiment(
             cases=[case],
-            evaluators=cast(list[Evaluator], [_EvaluatorProxy(e, self._traces, state) for e in evaluators]),
+            evaluators=cast(
+                list[Evaluator], [_EvaluatorProxy(e, self._traces, state, call.context) for e in evaluators]
+            ),
         )
         try:
             token = otel_context.attach(otel_context.Context())  # an outer span can't merge trials into one trace
@@ -741,6 +761,7 @@ class _Call:
     # trials whose last attempt failed on infrastructure (the agent, else an evaluator) -> (error type, when)
     infrastructure: dict[_Key, tuple[str, float]] = field(default_factory=dict)
     warned: set[str] = field(default_factory=set)  # the fields `_storable` has warned about
+    context: Mapping[str, Any] | None = None  # added to the metadata the call's evaluators read
 
 
 def _needs_agent(record: TrialRecord | None) -> bool:
