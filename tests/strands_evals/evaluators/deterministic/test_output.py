@@ -41,11 +41,13 @@ class TestEquals:
         assert results[0].score == 0.0
         assert results[0].test_pass is False
 
-    def test_none_matches_none(self):
+    def test_none_does_not_match_none(self):
         evaluator = Equals()
         data = EvaluationData(input="q", actual_output=None, expected_output=None)
         results = evaluator.evaluate(data)
-        assert results[0].test_pass is True
+        assert results[0].score == 0.0
+        assert results[0].test_pass is False
+        assert results[0].reason == "no actual_output provided"
 
     def test_non_string_types(self):
         evaluator = Equals(value=42)
@@ -125,11 +127,14 @@ class TestContains:
         results = evaluator.evaluate(data)
         assert results[0].test_pass is True
 
-    def test_none_actual_output_coerced(self):
-        evaluator = Contains(value="None")
+    @pytest.mark.parametrize("value", ["None", "no", ""])
+    def test_none_actual_output_fails(self, value):
+        evaluator = Contains(value=value, case_sensitive=False)
         data = EvaluationData(input="q", actual_output=None)
         results = evaluator.evaluate(data)
-        assert results[0].test_pass is True
+        assert results[0].score == 0.0
+        assert results[0].test_pass is False
+        assert results[0].reason == "no actual_output provided"
 
     def test_reason_on_found(self):
         evaluator = Contains(value="Paris")
@@ -165,6 +170,15 @@ class TestContains:
 
 
 class TestStartsWith:
+    @pytest.mark.parametrize("value", ["No", "None"])
+    def test_none_actual_output_fails(self, value):
+        evaluator = StartsWith(value=value, case_sensitive=False)
+        data = EvaluationData(input="q", actual_output=None)
+        results = evaluator.evaluate(data)
+        assert results[0].score == 0.0
+        assert results[0].test_pass is False
+        assert results[0].reason == "no actual_output provided"
+
     def test_prefix_matches(self):
         evaluator = StartsWith(value="The capital")
         data = EvaluationData(input="q", actual_output="The capital is Paris")
