@@ -173,7 +173,68 @@ class StrandsInMemorySessionMapper(SessionMapper):
                 if isinstance(converted_span, AgentInvocationSpan) and not converted_span.system_prompt:
                     converted_span.system_prompt = system_prompt
 
-        return Trace(spans=converted_spans, trace_id=trace_id, session_id=session_id)
+        trace = Trace(spans=converted_spans, trace_id=trace_id, session_id=session_id)
+        self._fill_called_tool_definitions(trace, otel_spans)
+        return trace
+
+    def _tool_definitions(self, span: ReadableSpan) -> dict[str, ToolConfig]:
+        """The tools an agent span's `gen_ai.tool.definitions` attribute describes, by name.
+
+        Strands writes the attribute when `OTEL_SEMCONV_STABILITY_OPT_IN` contains `gen_ai_tool_definitions`:
+        a JSON list with each tool's `name`, `description` and `inputSchema` (`{"json": <JSON schema>}`). Empty
+        when the span has no such attribute.
+        """
+        definitions = self._parse_json_attr(span.attributes, "gen_ai.tool.definitions")
+        tools: dict[str, ToolConfig] = {}
+        for definition in definitions if isinstance(definitions, list) else []:
+            if not isinstance(definition, dict) or not isinstance(definition.get("name"), str):
+                continue
+            description = definition.get("description")
+            input_schema = definition.get("inputSchema")
+            parameters = input_schema.get("json") if isinstance(input_schema, dict) else None
+            tools[definition["name"]] = ToolConfig(
+                name=definition["name"],
+                description=description if isinstance(description, str) and description else None,
+                parameters=parameters if isinstance(parameters, dict) else None,
+            )
+        return tools
+
+    def _fill_called_tool_definitions(self, trace: Trace, otel_spans: list[ReadableSpan]) -> None:
+        """Fill in the description and parameters of the tools that were called, where the agent span has none.
+
+        Strands sets `gen_ai.tool.description` and `gen_ai.tool.json_schema` on every `execute_tool` span,
+        whatever the opt-in. Each goes to the same-named tool of the agent invocation the call belongs to
+        (`agent_span_id`, assigned by `Trace`), and only where that tool has no value yet, so what the agent
+        span's own `gen_ai.tool.definitions` says is kept. Tools that were never called stay as they are.
+        """
+        called: dict[str, tuple[str | None, dict | None]] = {}
+        for span in otel_spans:
+            attributes = span.attributes or {}
+            if attributes.get("gen_ai.operation.name") != "execute_tool":
+                continue
+            description = attributes.get("gen_ai.tool.description")
+            schema = self._parse_json_attr(attributes, "gen_ai.tool.json_schema", "null")
+            definition = (
+                description if isinstance(description, str) and description else None,
+                schema if isinstance(schema, dict) else None,
+            )
+            if definition != (None, None):
+                called[format(span.context.span_id, "016x")] = definition
+        if not called:
+            return
+
+        agents = {s.span_info.span_id: s for s in trace.spans if isinstance(s, AgentInvocationSpan)}
+        for tool_span in trace.spans:
+            if not isinstance(tool_span, ToolExecutionSpan) or tool_span.span_info.span_id not in called:
+                continue
+            agent = agents.get(tool_span.agent_span_id)
+            if agent is None:
+                continue
+            description, parameters = called[tool_span.span_info.span_id]
+            for tool in agent.available_tools:
+                if tool.name == tool_span.tool_call.name:
+                    tool.description = tool.description or description
+                    tool.parameters = tool.parameters or parameters
 
     def _create_span_info(self, span: ReadableSpan, session_id: str) -> SpanInfo:
         start_time = span.start_time or 0
@@ -464,7 +525,8 @@ class StrandsInMemorySessionMapper(SessionMapper):
 
         try:
             tool_names = self._parse_json_attr(span.attributes, "gen_ai.agent.tools")
-            available_tools = [ToolConfig(name=name) for name in tool_names]
+            defined = self._tool_definitions(span)
+            available_tools = [defined.get(name) or ToolConfig(name=name) for name in tool_names]
         except Exception as e:
             logger.warning(f"Failed to parse available tools: {e}")
 

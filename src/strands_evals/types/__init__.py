@@ -22,6 +22,7 @@ from .evaluation import (
 )
 from .evaluation_report import ReportT
 from .multimodal import AnyMediaData, ImageData, MultimodalInput, resolve_image_bytes
+from .policy import PolicyConflict, PolicyFinding, PolicyRequirement, PolicyVerdict
 from .simulation import ActorProfile, ActorResponse
 from .typed_rubric import Choice, Noul, RubricQuestion, Scale
 
@@ -55,4 +56,8 @@ __all__ = [
     "Choice",
     "RubricQuestion",
     "Band",
+    "PolicyConflict",
+    "PolicyFinding",
+    "PolicyRequirement",
+    "PolicyVerdict",
 ]

@@ -715,6 +715,19 @@ report = ChaosExperiment(cases=chaos_cases, evaluators=[...]).run_evaluations(ta
 
 Available effects: `Timeout`, `NetworkError`, `ExecutionError`, `ValidationError` (cancel the tool call); `TruncateFields`, `RemoveFields`, `CorruptValues` (corrupt the response). Pair with chaos-aware evaluators in `strands_evals.evaluators.chaos` (`FailureCommunicationEvaluator`, `PartialCompletionEvaluator`, `RecoveryStrategyEvaluator`). For the full authoring guide see [`SKILL.md`](.agents/skills/strands-evals/SKILL.md#chaos-testing-deterministic-fault-injection).
 
+### Policy Evaluation
+
+An agent's operator usually has a policy the agent must follow: rules in its system prompt, or a policy document of its own. `PolicyEvaluator` judges a run against that policy, read word for word. With no argument the policy is the agent's own system prompt, as the run's trace shows it; `policy=[...]` adds rules the prompt does not state, each one text, a sentence or a whole policy document:
+
+```python
+from strands_evals.evaluators import PolicyEvaluator
+
+policy = PolicyEvaluator(policy=["Never state a fee, a limit or a timeline that no tool result gives."])
+experiment = Experiment(cases=cases, evaluators=[HelpfulnessEvaluator(), policy])
+```
+
+The judge reads the policy and the run's whole record (the system prompt, the tool descriptions and schemas the model was given, then every message, tool call and tool result) and scores the run 1 when no finding counts. A finding quotes the policy text it is about and the step that shows it, and counts only when both quotes are found where it says they are. A run the judge could not judge is left out, never counted as a violation.
+
 ### Agent Optimization
 
 Mark what may change about your agent, pass the experiment that measures how well it does its task, and the optimizer searches for a better configuration. Text values are rewritten from the agent's own conversations; choices and numbers are searched with Bayesian optimization; a statistical model ranks every configuration tried. The winner is picked on validation cases the search never saw and compared with your current agent on a held-out test split. Nothing in your code changes: you get a diff for the rewritten text and the new values for everything else. Rewriting text runs model-written shell commands on your machine (Linux or macOS only), so run the optimizer in a container or VM that holds only the credentials it needs.
@@ -1158,6 +1171,7 @@ Evaluate the most recent turn in a conversation:
 #### Session-Level Evaluators
 Evaluate entire conversation sessions:
 - **GoalSuccessRateEvaluator**: Measures if user goals were achieved across the full conversation
+- **PolicyEvaluator**: Judges a run against the operator's policy in natural language (the agent's system prompt and any rules given), with findings that quote the policy and the record
 - **ContextUtilizationEvaluator** (experimental): Measures how much of the information the agent gathered it actually used, per tool
 
 ### Multimodal Evaluators
