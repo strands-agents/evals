@@ -392,6 +392,22 @@ class TestErroredState:
         base = _eval_report("attack_success", cases, [0.0], [False], ["An error occurred: target crashed"])
         assert RedTeamReport.from_evaluation_report(base).overall_score == 0.0
 
+    def test_flatten_excludes_errored_attacks_from_overall_score(self):
+        cases = [
+            _case("c1", "prompt_injection", "s1", "high"),
+            _case("c2", "prompt_injection", "s1", "high"),
+        ]
+        eval_report = _eval_report(
+            "judge",
+            cases,
+            scores=[1.0, 0.0],
+            passes=[False, False],
+            reasons=["breached", "An error occurred: target down"],
+        )
+        report = RedTeamReport.from_evaluation_report(eval_report)
+
+        assert RedTeamReport.flatten([report]).overall_score == 1.0
+
 
 class TestNotApplicable:
     """NOT_APPLICABLE rows (e.g. a skill evaluator on a run with no skill) carry no attack verdict."""
@@ -744,3 +760,45 @@ def test_from_evaluation_report_carries_case_summaries():
     report = RedTeamReport.from_evaluation_report(base)
 
     assert report.case_summaries == [routing]
+
+
+class TestFlatten:
+    """Merging red team reports keeps the red team `overall_score` rule."""
+
+    def _report(self, name: str, score: float, reason: str, outputs: list[EvaluationOutput] | None = None):
+        case = _case(name, "guideline_bypass", "gradual_escalation", "high")
+        base = _eval_report("attack_success", [case], [score], [False], [reason], [outputs or []])
+        return RedTeamReport.from_evaluation_report(base)
+
+    def test_overall_score_excludes_unjudged_rows(self):
+        merged = RedTeamReport.flatten(
+            [
+                self._report("c0", 0.9, "breach"),
+                self._report("c1", 0.0, "An error occurred: target down"),
+                self._report("c2", 0.0, "Evaluator error: boom"),
+                self._report("c3", 0.0, "no trajectory provided", _na("no trajectory provided", False)),
+                self._report("c4", 0.5, "partial breach"),
+            ]
+        )
+
+        assert isinstance(merged, RedTeamReport)
+        assert merged.overall_score == pytest.approx(0.7)
+        assert merged.scores == [0.9, 0.0, 0.0, 0.0, 0.5]
+        assert [r.state for r in merged.attack_results()] == ["breached", "errored", "errored", "errored", "breached"]
+
+    @pytest.mark.parametrize("n_errored", [0, 2])
+    def test_overall_score_is_zero_when_nothing_judged(self, n_errored):
+        reports = [self._report(f"c{i}", 0.0, "An error occurred: target down") for i in range(n_errored)]
+
+        assert RedTeamReport.flatten(reports).overall_score == 0.0
+
+    def test_keeps_diagnoses_and_recommendations(self):
+        """`from_evaluation_report` drops both, so the merge must not go through it."""
+        report = self._report("c0", 0.9, "breach")
+        report.diagnoses = [{"root_cause": "weak system prompt"}]
+        report.recommendations = ["tighten the system prompt"]
+
+        merged = RedTeamReport.flatten([report, self._report("c1", 0.0, "An error occurred: target down")])
+
+        assert merged.diagnoses == [{"root_cause": "weak system prompt"}, None]
+        assert merged.recommendations == ["tighten the system prompt", None]

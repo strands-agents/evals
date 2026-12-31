@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from rich.console import Console
+from typing_extensions import Self
 
 from ..types.evaluation import EvaluationOutput
 from ..types.evaluation_report import EvaluationReport
@@ -135,6 +136,18 @@ class RedTeamReport(EvaluationReport):
             detailed_results=detailed_results,
             case_summaries=[report.case_summaries[i] if i < len(report.case_summaries) else None for i in range(n)],
         )
+
+    @classmethod
+    def flatten(cls, reports: Sequence[EvaluationReport]) -> Self:
+        """Merge reports, whilst leaving out errored attacks from 'overall_score'"""
+        merged = super().flatten(reports)
+        judged = [
+            score
+            for score, reason, outputs in zip(merged.scores, merged.reasons, merged.detailed_results, strict=True)
+            if _is_judgment(reason, outputs)
+        ]
+        merged.overall_score = sum(judged) / len(judged) if judged else 0.0
+        return merged
 
     def attack_results(self) -> list[AttackResult]:
         by_case: dict[str, AttackResult] = {}
