@@ -45,6 +45,7 @@ from ..optimization import (
     ScoreModel,
     Search,
     Selection,
+    SkillCuration,
     Space,
     Split,
     TunableFactory,
@@ -100,6 +101,7 @@ class Inputs:
     reflection_max_tokens: int | None = None
     reflection_model_attempts: int | None = None
     reflection_max_retry_delay: int | None = None
+    curation_model: str | None = None
     search: str | None = None
     selection: str | None = None
     score_model: str | None = None
@@ -419,19 +421,34 @@ REFLECTION_FLAGS = {
     "reflection_model_attempts": "model_attempts",
     "reflection_max_retry_delay": "max_retry_delay",
 }
+# The `--curation-model` flag's `Inputs` field and the `SkillCuration` argument it sets.
+CURATION_FLAGS = {"curation_model": "model"}
+
+
+def _given(source: Any, flags: Mapping[str, str]) -> list[str]:
+    return [field for field in flags if getattr(source, field) is not None]
 
 
 def reflection_given(source: Any) -> list[str]:
     """The `REFLECTION_FLAGS` fields set on `source` (`Inputs` or parsed arguments)."""
-    return [field for field in REFLECTION_FLAGS if getattr(source, field) is not None]
+    return _given(source, REFLECTION_FLAGS)
 
 
 def search_conflict(source: Any) -> str | None:
-    """The error for `--search` given with a `--reflection-*` flag, else None."""
-    given = reflection_given(source)
+    """The error for `--search` given with a `--reflection-*` or `--curation-model` flag, else None."""
+    given = [*reflection_given(source), *_given(source, CURATION_FLAGS)]
     if source.search is None or not given:
         return None
-    return f"--search and {_flag(given[0])}: set {REFLECTION_FLAGS[given[0]]}= on the search's Reflection"
+    flag = given[0]
+    proposer, argument = (
+        ("SkillCuration", CURATION_FLAGS[flag])
+        if flag in CURATION_FLAGS
+        else (
+            "Reflection",
+            REFLECTION_FLAGS[flag],
+        )
+    )
+    return f"--search and {_flag(flag)}: set {argument}= on the search's {proposer}"
 
 
 def _flag(field: str) -> str:
@@ -439,8 +456,9 @@ def _flag(field: str) -> str:
 
 
 def build_search(space: Space, inputs: Inputs, block_order: Sequence[str] | None = None) -> Search | None:
-    """`--search`'s `Search`; else, with a `--reflection-*` flag, the default search with a `Reflection` built from
-    them as the text block's proposer.
+    """`--search`'s `Search`; else, with a flag, the default search with a `Reflection` built from the `--reflection-*`
+    flags as the text block's proposer and a `SkillCuration` built from `--curation-model` as the skills block's. A
+    proposer whose flags aren't given stays the default's: neither flag sets the other's.
 
     The blocks are the default search's, in its order, so a run started without the flags and resumed with one
     records the same search. `block_order` (the block names `run.json` recorded) puts them in a resumed run's order
@@ -451,17 +469,33 @@ def build_search(space: Space, inputs: Inputs, block_order: Sequence[str] | None
         raise ValueError(conflict)
     if inputs.search is not None:
         return load_hook(inputs.search, "--search", Search, "a Search")  # type: ignore[no-any-return]
-    given = reflection_given(inputs)
-    if not given:
+    reflection_flags, curation_flags = reflection_given(inputs), _given(inputs, CURATION_FLAGS)
+    if not reflection_flags and not curation_flags:
         return None
     resolved, _ = Search().resolve(space)
-    is_text = [all(space.param(key).kind == "text" for key in keys) for _, keys in resolved]
-    if not any(is_text):
-        raise ValueError(f"{_flag(given[0])} is set, but nothing tuned is text")
-    reflection = Reflection(**{REFLECTION_FLAGS[field]: getattr(inputs, field) for field in given})
+    kinds = [{space.param(key).kind for key in keys} for _, keys in resolved]
+    is_text = [kind == {"text"} for kind in kinds]
+    is_skills = [kind == {"skills"} for kind in kinds]
+    if reflection_flags and not any(is_text):
+        hint = " (--curation-model sets the model that curates a dynamic skill library)" if any(is_skills) else ""
+        raise ValueError(f"{_flag(reflection_flags[0])} is set, but nothing tuned is text{hint}")
+    if curation_flags and not any(is_skills):
+        raise ValueError(
+            f"{_flag(curation_flags[0])} is set, but no dynamic skill library is tuned (--tune skills=dynamic)"
+        )
+    reflection = (
+        Reflection(**{REFLECTION_FLAGS[f]: getattr(inputs, f) for f in reflection_flags}) if reflection_flags else None
+    )
+    curation = (
+        SkillCuration(**{CURATION_FLAGS[f]: getattr(inputs, f) for f in curation_flags}) if curation_flags else None
+    )
     blocks = [
-        Block(reflection if text else block.proposer, *keys, name=block.name)
-        for (block, keys), text in zip(resolved, is_text, strict=True)
+        Block(
+            reflection if text and reflection else curation if skills and curation else block.proposer,
+            *keys,
+            name=block.name,
+        )
+        for (block, keys), text, skills in zip(resolved, is_text, is_skills, strict=True)
     ]
     # Names that don't match leave the default order, on purpose: `Optimizer.resume` then reports the changed search.
     if block_order is not None and sorted(block_order) == sorted(block.name or "" for block in blocks):
@@ -634,8 +668,8 @@ _AGENT_KEYS = frozenset(key for keys in _ROUTE_KEYS.values() for key in keys)
 _PATH_KEYS = ("experiment", "config", "base_dir")
 # Flags that exclude each other: given on the command line, one replaces the file's value of the other.
 _EXCLUSIVE = (
-    *(("search", flag) for flag in REFLECTION_FLAGS),
-    *((flag, "search") for flag in REFLECTION_FLAGS),
+    *(("search", flag) for flag in (*REFLECTION_FLAGS, *CURATION_FLAGS)),
+    *((flag, "search") for flag in (*REFLECTION_FLAGS, *CURATION_FLAGS)),
     ("final_pick", "n_finalists"),
     ("n_finalists", "final_pick"),
     ("objective_specs", "pareto"),
@@ -666,15 +700,16 @@ def apply_run_file(path: Path, parser: argparse.ArgumentParser, args: argparse.N
     `--agent`, then `build_task`, `space`, `config`, `tune`, `tune_instructions`, `rollout`, `environment`).
     `objective`, `constraint`, and `tune` take the flag's strings or named `[key.NAME]` tables (not one `[key]`,
     `[[key]]`, or inline tables); a table's fields are `{maximize | minimize = METRIC, weight?, scale?}`,
-    `{metric = METRIC, at_most | at_least = X}`, `{path = PATH, choices? | int? | float?}`, and each becomes the
-    flag's spec. A
+    `{metric = METRIC, at_most | at_least = X}`, `{path = PATH, choices? | int? | float? | dynamic?}`, and each
+    becomes the flag's spec. A
     flag on the command line replaces the file's value (for a repeatable flag, its whole list). A route flag on the
     command line
     (`--agent`, `--build-task` / `--space`, `--config`) chooses the route: the file's agent keys that don't fit it
     are dropped, those that do are kept (with `--agent`: `rollout`, `environment`; with `--build-task`: the other
     of `build_task` / `space`; with `--config`, or `--agent` naming an agent file: `tune`, `tune_instructions`,
     `rollout`). Likewise a flag that excludes
-    another replaces the file's value of it (`--search` / `reflection_*`, `--final-pick` / `n_finalists`,
+    another replaces the file's value of it (`--search` / `reflection_*` and `curation_model`, `--final-pick` /
+    `n_finalists`,
     `--objective` / `pareto`). Paths
     (`experiment`, `config`, `base_dir`) and path-form `MODULE:ATTR`s resolve against the file's folder; dotted
     modules import from the working directory, as on the command line.
@@ -855,14 +890,19 @@ def _constraint_spec(where: str, entry: dict[str, Any]) -> str:
 
 def _tune_spec(where: str, entry: dict[str, Any]) -> str:
     """`{path = PATH}` -> `PATH` (a text field); with `choices = [...]` -> `PATH=JSON_LIST` (a choice); with
-    `int = [LO, HI]` / `float = [LO, HI]` -> `PATH=int:LO..HI` / `PATH=float:LO..HI` (a number)."""
+    `int = [LO, HI]` / `float = [LO, HI]` -> `PATH=int:LO..HI` / `PATH=float:LO..HI` (a number); with
+    `dynamic = true` -> `skills=dynamic` (the skills folder as one `DynamicSkillLibrary`)."""
     if not isinstance(entry.get("path"), str):
         raise ValueError(f'{where} needs path = "PATH"')
-    given = [name for name in ("choices", "int", "float") if name in entry]
+    given = [name for name in ("choices", "int", "float", "dynamic") if name in entry]
     if len(given) > 1:
-        raise ValueError(f"{where}: give one of choices, int, float (got {', '.join(given)})")
+        raise ValueError(f"{where}: give one of choices, int, float, dynamic (got {', '.join(given)})")
     if not given:
         return str(entry["path"])
+    if given[0] == "dynamic":
+        if entry["dynamic"] is not True:
+            raise ValueError(f"{where}: dynamic must be true (leave it out to tune each skill's SKILL.md)")
+        return f"{entry['path']}=dynamic"
     if given[0] == "choices":
         if not isinstance(entry["choices"], list):
             raise ValueError(f"{where}: choices must be a list")
@@ -906,7 +946,7 @@ _TOML_HINTS = (
 _TABLES: dict[str, tuple[str, ...]] = {
     "objective": ("maximize", "minimize", "weight", "scale"),
     "constraint": ("metric", "at_most", "at_least"),
-    "tune": ("path", "choices", "int", "float"),
+    "tune": ("path", "choices", "int", "float", "dynamic"),
 }
 _TABLE_SPECS: dict[str, Callable[[str, dict[str, Any]], str]] = {
     "objective": _objective_spec,

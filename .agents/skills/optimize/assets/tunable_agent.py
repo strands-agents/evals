@@ -16,7 +16,7 @@ import strands_harness
 import strands_harness.agent
 from strands_harness import defaults
 
-from strands_evals.optimization import OneOf, SkillLibrary, TextValue, tool_descriptions, tunable
+from strands_evals.optimization import DynamicSkillLibrary, OneOf, SkillLibrary, TextValue, tool_descriptions, tunable
 
 # Edit: the agent file, its call, and each plain knob's value in that call (SKILL.md step 2, Build).
 AGENT_FILE = "/absolute/path/agent.py"
@@ -188,7 +188,7 @@ def _describe(agent, tools):
 MARKERS = {
     "instructions": TextValue(default=CURRENT["instructions"]),
     "effort": OneOf("auto", "low", "high", default=CURRENT["effort"]),
-    "skills": SkillLibrary("/absolute/path/skills"),  # skill wording
+    "skills": SkillLibrary("/absolute/path/skills"),  # skill wording; DynamicSkillLibrary(...) to also add and retire skills
 }
 # Edit: the tools whose descriptions may change, by name (the agent's own or built-in); () when none.
 DESCRIBED = ("lookup",)

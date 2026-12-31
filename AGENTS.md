@@ -148,13 +148,13 @@ strands-evals/
 │   │   ├── score_model/                      # ScoreModel / Fit protocols, BayesBenchModel, effects, the ranking
 │   │   ├── bayesbench/                       # Factor encoder, conjugate posterior, prior-scale averaging, contrasts, held-out
 │   │   │                                     # diagnostics; numpy/scipy only, imported only by score_model/bayesbench.py
-│   │   ├── search/                           # Proposer, Block / Search / schedules, TPE, Reflection, Thompson
+│   │   ├── search/                           # Proposer, Block / Search / schedules, TPE, Reflection, Thompson, SkillCuration
 │   │   ├── selection/                        # Selection, TopRanked (picks the parent)
 │   │   ├── setup/                            # Split, Budget
 │   │   ├── end_phase.py                      # FinalPick: finalists on validation, champion (and Pareto front) vs baseline on test
 │   │   ├── record/                           # Run directory, events.jsonl, resume
 │   │   ├── optimizer.py / result.py
-│   │   ├── prompt_templates/reflection/
+│   │   ├── prompt_templates/                 # reflection/, skill_curation/
 │   │   └── (data records in types/optimization/)
 │   │
 │   ├── experimental/                         # Experimental features (no stability guarantees)

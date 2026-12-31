@@ -3,11 +3,14 @@ files that build their agent with strands-harness's `create_harness`; building m
 
 import asyncio
 import importlib.util
+import json
 import re
 import uuid
 from pathlib import Path
 
 import pytest
+
+from tests.strands_evals.optimization.scripted_model import ScriptedModel
 
 ASSET = Path(__file__).parents[2] / ".agents" / "skills" / "optimize" / "assets" / "tunable_agent.py"
 MODEL = 'model="us.anthropic.claude-haiku-4-5-20251001-v1:0"'
@@ -20,9 +23,9 @@ def folder(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _load(folder, agent_code, described="()"):
-    """The asset filled in as the skill does: the agent file, an instructions knob, the tools in `described`, no
-    switches."""
+def _load(folder, agent_code, described="()", markers='{"instructions": TextValue(default=CURRENT["instructions"])}'):
+    """The asset filled in as the skill does: the agent file, `markers` (an instructions knob by default), the tools
+    in `described`, no switches."""
     agent_file = folder / f"agent_{uuid.uuid4().hex[:8]}.py"
     agent_file.write_text(agent_code.replace("MODEL", MODEL))
     source = ASSET.read_text()
@@ -30,7 +33,7 @@ def _load(folder, agent_code, described="()"):
     source = re.sub(r"^CURRENT = .*$", 'CURRENT = {"instructions": "Be brief."}', source, flags=re.M)
     source = re.sub(
         r"^MARKERS = \{.*?^\}",
-        'MARKERS = {"instructions": TextValue(default=CURRENT["instructions"])}',
+        f"MARKERS = {markers}",
         source,
         flags=re.M | re.S,
     )
@@ -119,3 +122,44 @@ async def test_a_file_that_calls_asyncio_run_builds_inside_a_running_loop(folder
     asyncio.get_running_loop()  # the rollout and the optimizer's build check call the factory inside one
 
     assert "NEW" in module.create_agent.bind({"instructions": "NEW"})().system_prompt
+
+
+def _skill(name, description):
+    return f"---\nname: {name}\ndescription: {description}\n---\nBody of {name}.\n"
+
+
+def test_a_curated_skills_folder_reaches_the_agent_with_its_new_and_retired_skills(folder):
+    skills = folder / "skills"
+    for name in ("geo", "maps"):
+        (skills / name).mkdir(parents=True)
+        (skills / name / "SKILL.md").write_text(_skill(name, f"Use for {name} questions."))
+    module = _load(
+        folder,
+        "from strands_harness import create_harness\n"
+        f'agent = create_harness(MODEL, instructions="Be brief.", skills=[{str(skills)!r}])\n',
+        markers=f'{{"skills": DynamicSkillLibrary({str(skills)!r})}}',
+    )
+    # The curator revised geo, retired maps, and added routes.
+    value = {
+        "geo": _skill("geo", "Use for capitals and borders."),
+        "routes": _skill("routes", "Use for travel routes."),
+    }
+    agent = module.create_agent.bind({"skills": json.dumps(value)})()
+    seen = []
+
+    class Recording(ScriptedModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            seen.append(system_prompt)
+            async for event in super().stream(messages, tool_specs, system_prompt, **kwargs):
+                yield event
+
+    agent.model = Recording(["Done."])
+    agent("Hi.")
+
+    (prompt,) = seen
+    assert "<name>geo</name>" in prompt and "Use for capitals and borders." in prompt
+    assert "<name>routes</name>" in prompt and "<name>maps</name>" not in prompt
+    baseline = module.create_agent()
+    baseline.model = Recording(["Done."])
+    baseline("Hi.")
+    assert "<name>maps</name>" in seen[-1] and "<name>routes</name>" not in seen[-1]

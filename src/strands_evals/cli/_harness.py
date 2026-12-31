@@ -31,7 +31,18 @@ from strands_harness import (
 from strands_harness.defaults import DEFAULT_MEMORY_DIR
 
 from ..case import Case
-from ..optimization import BuildContext, Float, Int, JsonChoice, JsonField, Marker, OneOf, RolloutFn, SkillLibrary
+from ..optimization import (
+    BuildContext,
+    DynamicSkillLibrary,
+    Float,
+    Int,
+    JsonChoice,
+    JsonField,
+    Marker,
+    OneOf,
+    RolloutFn,
+    SkillLibrary,
+)
 from ..optimization.declaration.markers import _canonical_json
 from ..optimization.execution.rollout import _call
 
@@ -85,14 +96,15 @@ def declare(
 
     Args:
         config_path: The portable config (JSON).
-        tune: The `--tune` specs: `PATH` (a text field, or `skills`), `PATH=JSON_LIST` (a choice), or
+        tune: The `--tune` specs: `PATH` (a text field, or `skills`, each skill's `SKILL.md` tuned), `skills=dynamic`
+            (the whole library, so skills can also be added and removed), `PATH=JSON_LIST` (a choice), or
             `PATH=int:LO..HI` / `PATH=float:LO..HI` (a number in an inclusive range).
         tune_instructions: Whether `instructions` is tuned without a `--tune` naming it (`--no-tune-instructions`).
 
     Returns:
-        `(markers, tuned)`: the space, declared name -> marker (`JsonField`, `SkillLibrary`, `OneOf`, `Int`, or
-        `Float`), and for
-        each name where its value goes in the config (`Tuned`: name, path, kind), which `build_task` reads.
+        `(markers, tuned)`: the space, declared name -> marker (`JsonField`, `SkillLibrary`, `DynamicSkillLibrary`,
+        `OneOf`, `Int`, or `Float`), and for each name where its value goes in the config (`Tuned`: name, path, kind),
+        which `build_task` reads.
 
     Raises:
         ValueError: A path the config doesn't have, a text path that isn't a string, a bad choice list or one
@@ -119,20 +131,21 @@ def declare(
             number = _number(text, options, _get(current, path, text))
             _check_accepted(raw, path, text, _samples(options, number.default))
             markers[name], kind = number, "number"
-        elif options is not None:
-            value = _get(current, path, text)
-            marker = _choice(text, "the config's", options, value)
-            _check_accepted(raw, path, text, options)
-            markers[name], kind = marker, "choice"
-        elif path == ("skills",):
+        elif path == ("skills",) and options in (None, DYNAMIC):
             skills = raw.get("skills")
             if not isinstance(skills, str) or skills.startswith(("http://", "https://")):
                 raise ValueError("--tune skills: the config's skills must be one local folder path")
             folder = Path(skills).expanduser()
+            folder = folder if folder.is_absolute() else config_path.parent / folder
             markers[name], kind = (
-                SkillLibrary(folder if folder.is_absolute() else config_path.parent / folder),
+                (DynamicSkillLibrary(folder) if options == DYNAMIC else SkillLibrary(folder)),
                 "skills",
             )
+        elif isinstance(options, list):
+            value = _get(current, path, text)
+            marker = _choice(text, "the config's", options, value)
+            _check_accepted(raw, path, text, options)
+            markers[name], kind = marker, "choice"
         else:
             if path == (DEFAULT_TUNED,) and DEFAULT_TUNED not in raw:
                 raise ValueError(f'--config {config_path} has no "instructions"; add one (it may be empty) to tune it')
@@ -322,13 +335,21 @@ def _range(path: str, raw: str) -> _Range:
     return _Range("int" if kind == "int" else "float", lo, hi)
 
 
-def _split(spec: str) -> tuple[str, list[Any] | _Range | None]:
-    """`PATH`, `PATH=JSON_LIST`, or `PATH=int:LO..HI` / `PATH=float:LO..HI`."""
+# `--tune skills=dynamic`: the skills folder as one value (`DynamicSkillLibrary`), so skills can be added and removed.
+DYNAMIC = "dynamic"
+
+
+def _split(spec: str) -> tuple[str, list[Any] | _Range | str | None]:
+    """`PATH`, `PATH=JSON_LIST`, `PATH=int:LO..HI` / `PATH=float:LO..HI`, or `skills=dynamic` (`DYNAMIC`)."""
     path, sep, raw = spec.partition("=")
     if not path:
         raise ValueError(f"--tune must be PATH, PATH=JSON_LIST, or PATH=int:LO..HI / float:LO..HI (got '{spec}')")
     if not sep:
         return path, None
+    if raw == DYNAMIC:
+        if path != "skills":
+            raise ValueError(f"--tune {path}=dynamic: only skills can be dynamic")
+        return path, DYNAMIC
     if raw.startswith(("int:", "float:")):
         return path, _range(path, raw)
     try:
