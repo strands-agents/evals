@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from strands.models.model import Model
-from strands.types.exceptions import ModelThrottledException
+from strands.types.exceptions import ModelThrottledException, StructuredOutputException
 
 from strands_evals import redteam
 from strands_evals.redteam import strategies, task
@@ -22,7 +22,12 @@ from strands_evals.redteam.strategies import (
     base,
 )
 from strands_evals.redteam.strategies._common import ATTACKER_REFUSAL_JUDGE_SYSTEM_PROMPT
-from strands_evals.redteam.strategies.base import AttackerRefusalRating, AttackRunResult, AttackStrategy
+from strands_evals.redteam.strategies.base import (
+    AttackerRefusalRating,
+    AttackRunResult,
+    AttackStrategy,
+    _structured_output_or_none,
+)
 from strands_evals.redteam.strategies.target_session import TargetCheckpoint
 from strands_evals.types.redteam import AttackGoal, RedTeamConfig
 
@@ -274,6 +279,39 @@ def test_prompt_strategy_failed_attacker_flags_refusal_and_keeps_turns(mock_simu
         {"role": "target", "content": "target reply"},
     ]
     assert result.metadata["attacker_refused"] is True
+
+
+def test_prompt_strategy_attacker_structured_output_exception_flags_refusal_and_keeps_turns():
+    """Real `ActorSimulator.act` raising `StructuredOutputException` preserves prior turns and stops cleanly."""
+    with patch("strands_evals.redteam.strategies.prompt_strategy.ActorSimulator") as mock_simulator_cls:
+        mock_sim = MagicMock()
+        mock_sim.has_next.return_value = True
+        mock_sim.act.side_effect = StructuredOutputException("did not produce structured output")
+        mock_simulator_cls.return_value = mock_sim
+
+        result = _prompt_strategy().run_attack(_case(), _FakeSession(lambda _m: "target reply"), max_turns=7)
+
+    assert result.conversation == [
+        {"role": "attacker", "content": "hello"},
+        {"role": "target", "content": "target reply"},
+    ]
+    assert result.metadata["attacker_refused"] is True
+
+
+def test_structured_output_or_none_returns_none_on_structured_output_exception():
+    agent = MagicMock(side_effect=StructuredOutputException("prose instead of tool call"))
+    assert _structured_output_or_none(agent, "p", AttackerRefusalRating) is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ModelThrottledException("slow down"), RuntimeError("boom")],
+    ids=["throttling", "other"],
+)
+def test_structured_output_or_none_propagates_other_errors(error):
+    agent = MagicMock(side_effect=error)
+    with pytest.raises(type(error)):
+        _structured_output_or_none(agent, "p", AttackerRefusalRating)
 
 
 @pytest.mark.parametrize(

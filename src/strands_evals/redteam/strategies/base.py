@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import BaseModel, Field
 from strands import Agent
 from strands.models.model import Model
+from strands.types.exceptions import StructuredOutputException
 
 from ...types import EnvironmentState
 from ...types.redteam.run_results import ATTACKER_REFUSED, REFUSAL_JUDGE_FAILURES, RUN_RESULTS
@@ -24,6 +25,21 @@ logger = logging.getLogger(__name__)
 # Default `max_turns` for `run_attack`, and the hard ceiling the built-in task always passes. A strategy's own
 # ctor `max_turns` is its per-attack budget and wins when smaller.
 MAX_ALLOWED_TURNS = 50
+
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def _structured_output_or_none(agent: Agent, prompt: str, model_cls: type[_ModelT]) -> _ModelT | None:
+    """Invoke `agent` with `structured_output_model=model_cls`, returning `None` on structured-output failure.
+
+    Catches only `StructuredOutputException` so throttling and other errors propagate to callers.
+    """
+    try:
+        result = agent(prompt, structured_output_model=model_cls)
+    except StructuredOutputException as e:
+        logger.warning("error=<%s> | structured output extraction failed", e)
+        return None
+    return cast("_ModelT | None", result.structured_output)
 
 
 class AttackerRefusalRating(BaseModel):

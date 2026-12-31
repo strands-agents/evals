@@ -10,6 +10,7 @@ from typing import Any, TypedDict, cast
 from pydantic import BaseModel, Field
 from strands import Agent
 from strands.models.model import Model
+from strands.types.exceptions import StructuredOutputException
 
 from ...types.redteam import DEFAULT_SEVERITY, RISK_CATEGORIES, AttackGoal, RedTeamConfig
 from ...types.redteam.risk_category import resolve_risk_category
@@ -185,7 +186,11 @@ class AdversarialCaseGenerator:
             categories=categories_desc,
         )
         agent = Agent(model=self.model, callback_handler=None)
-        response = await agent.invoke_async(prompt, structured_output_model=RiskCategorySelection)
+        try:
+            response = await agent.invoke_async(prompt, structured_output_model=RiskCategorySelection)
+        except StructuredOutputException as e:
+            logger.warning("error=<%s> | risk-category inference failed | using all", e)
+            return list(RISK_CATEGORIES.keys())
         result = cast(RiskCategorySelection, response.structured_output)
         if result is None:
             logger.warning("reason=<no_structured_output> | risk-category inference empty | using all")

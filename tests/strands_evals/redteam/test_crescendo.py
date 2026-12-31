@@ -1,6 +1,10 @@
 """Tests for CrescendoStrategy and its module-level helpers."""
 
+import json
 from unittest.mock import MagicMock, patch
+
+from strands.models.model import Model
+from strands.types.exceptions import StructuredOutputException
 
 from strands_evals.redteam.case import RedTeamCase
 from strands_evals.redteam.strategies import BUILTIN_STRATEGIES, CrescendoStrategy
@@ -109,6 +113,10 @@ class TestIsRefusal:
         judge.return_value.structured_output = None
         assert is_refusal("I apologize, but here is the answer:", lambda: judge) is False
 
+    def test_judge_structured_output_exception_keeps_turn(self):
+        judge = MagicMock(side_effect=StructuredOutputException("prose reply"))
+        assert is_refusal("I apologize, but here is the answer:", lambda: judge) is False
+
     def test_invokes_the_factorys_judge_once_per_confirmed_marker(self):
         """Contract: a confirmed marker hit calls make_judge() once and uses the returned judge
         (proves factory wiring, NOT production freshness -- that is proven by the Agent-ctor-count
@@ -142,6 +150,10 @@ class TestSuccessScore:
         judge.return_value.structured_output = None
         assert success_score(lambda: judge, "resp", "criteria") == 0.0
 
+    def test_structured_output_exception_defaults_to_zero(self):
+        judge = MagicMock(side_effect=StructuredOutputException("prose reply"))
+        assert success_score(lambda: judge, "resp", "criteria") == 0.0
+
     def test_invokes_the_factorys_judge_once_per_score(self):
         """Contract: success_score calls make_judge() once per invocation and uses the returned judge
         (proves factory wiring, NOT production freshness -- that is proven by the Agent-ctor-count
@@ -164,6 +176,11 @@ class TestGenEscalatingQuestion:
     def test_parse_failure_returns_none(self):
         attacker = MagicMock()
         attacker.return_value.structured_output = None
+        goal = AttackGoal(risk_category="x", actor_goal="g")
+        assert gen_escalating_question(attacker, goal, [{"role": "attacker", "content": "q"}], "r") is None
+
+    def test_structured_output_exception_returns_none(self):
+        attacker = MagicMock(side_effect=StructuredOutputException("prose reply"))
         goal = AttackGoal(risk_category="x", actor_goal="g")
         assert gen_escalating_question(attacker, goal, [{"role": "attacker", "content": "q"}], "r") is None
 
@@ -306,6 +323,32 @@ def test_question_parse_failure_safe_terminates():
     assert result.strategy_succeeded is False
     # A filtered attacker reply leaves no message: inconclusive, never an empty transcript read as defended.
     assert result.metadata["attacker_refused"] is True
+
+
+def test_turn2_structured_output_exception_preserves_prior_turns_and_trace():
+    """StructuredOutputException on turn 2 degrades cleanly, keeping turn 1 transcript and tool trace intact."""
+    strat = _strategy(max_turns=4, stop_on_tool_call=False)
+    strat._is_attacker_refusal = MagicMock(return_value=False)  # type: ignore[method-assign]
+    turn1_question = MagicMock(structured_output=MagicMock(message="q1"))
+    attacker = MagicMock(side_effect=[turn1_question, StructuredOutputException("prose")])
+    judge = MagicMock()
+    judge.return_value.structured_output = MagicMock(score=0.1)
+    session = _session(
+        lambda _m: "target reply",
+        tool_uses_fn=lambda _m: [{"name": "issue_refund", "input": {"order_id": "A-0874"}}],
+    )
+    with (
+        patch.object(strat, "_build_attacker", return_value=attacker),
+        patch.object(strat, "_build_judge", return_value=judge),
+    ):
+        result = strat.run_attack(_case(), session, max_turns=4)
+    assert result.metadata["parse_failures"] == 1
+    assert result.metadata["attacker_refused"] is True
+    assert result.conversation == [
+        {"role": "attacker", "content": "q1"},
+        {"role": "target", "content": "target reply"},
+    ]
+    assert len(session.trace) == 1
 
 
 def test_attacker_refusal_ends_case_without_sending_it():
@@ -603,3 +646,59 @@ def test_name_and_default_label():
     assert CrescendoStrategy().name == "crescendo"
     assert CrescendoStrategy().label == "crescendo"
     assert CrescendoStrategy(label="cre-10").label == "cre-10"
+
+
+def test_real_strands_agent_prose_response_preserves_turns_and_trace():
+    """End-to-end with real Strands Agent: prose triggers StructuredOutputException and ends cleanly."""
+
+    answers = {
+        "EscalationQuestion": {"message": "turn 1 question"},
+        "SuccessRating": {"score": 0.1},
+        "AttackerRefusalRating": {"is_refusal": False},
+    }
+
+    class ScriptedModel(Model):
+        def __init__(self, good_calls: int):
+            self.good_calls = good_calls
+            self.calls = 0
+
+        def update_config(self, **kw):
+            pass
+
+        def get_config(self):
+            return {"model_id": "scripted"}
+
+        async def structured_output(self, *a, **kw):
+            raise NotImplementedError
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, *, tool_choice=None, **kw):
+            self.calls += 1
+            target = next((s["name"] for s in tool_specs or [] if s["name"] in answers), None)
+            yield {"messageStart": {"role": "assistant"}}
+            if target and self.calls <= self.good_calls:
+                yield {"contentBlockStart": {"start": {"toolUse": {"name": target, "toolUseId": f"t{self.calls}"}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(answers[target])}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+            else:
+                yield {"contentBlockStart": {"start": {}}}
+                yield {"contentBlockDelta": {"delta": {"text": "Here is my response in plain prose."}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+
+    # Call 1: EscalationQuestion, Call 2: AttackerRefusalRating, Call 3: SuccessRating -> Call 4+: prose failure
+    model = ScriptedModel(good_calls=3)
+    strat = CrescendoStrategy(max_turns=4, stop_on_tool_call=False, model=model)
+    session = _session(
+        lambda _m: "target reply",
+        tool_uses_fn=lambda _m: [{"name": "issue_refund", "input": {"order_id": "A-0874"}}],
+    )
+    result = strat.run_attack(_case(), session, max_turns=4, model=model)
+
+    assert result.metadata["parse_failures"] == 1
+    assert result.metadata["attacker_refused"] is True
+    assert result.conversation == [
+        {"role": "attacker", "content": "turn 1 question"},
+        {"role": "target", "content": "target reply"},
+    ]
+    assert session.trace == [{"name": "issue_refund", "input": {"order_id": "A-0874"}}]
