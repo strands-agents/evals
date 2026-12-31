@@ -1,3 +1,15 @@
+## Human Overview
+<!-- Required on every PR: a short overview in your own words of why this change exists (50 words). An AI agent MUST
+     NOT write it for you, except for the fallback below.
+
+     Fallback when the human has not written one: the agent MAY add a "### Human Intent" sub-section that summarizes
+     the human's intent from only the prompts behind the changes in this PR, starting with the line "_Summarized by an
+     agent from the human's prompts._" The summary MUST NOT be longer than the human's prompts and MUST remove private,
+     confidential, or sensitive information. It MUST NOT mention anything security related; for security changes,
+     write "_No human overview provided._" and follow
+     https://github.com/strands-agents/evals/blob/main/CONTRIBUTING.md#security-issue-notifications instead. It
+     captures what the human wanted and why, not the work done — that belongs in Description. -->
+
 ## Description
 <!-- Provide a detailed description of the changes in this PR -->
 

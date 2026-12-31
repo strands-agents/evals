@@ -146,6 +146,7 @@ A few things that help us help you:
 
 - **Keep changes small and incremental.** A focused PR that does one thing is far easier for us to understand, guide, and merge than a large one that touches many areas. When in doubt, split it up.
 - **Open an issue first for anything significant**, so we can align on the approach before you (or your agent) invest the time.
+- **Write the Human Overview yourself.** Every PR starts with a short Human Overview in your own words. If you skip it, your agent may add a labeled summary of your prompts instead, which is posted publicly in the PR.
 - **Review every line your agent generates.** Delete what you don't need, simplify what's over-engineered, and make sure tests actually exercise the behavior — not just pass.
 
 High-quality PRs get reviewed faster and are far more likely to be accepted. Taking the time to understand and trim your changes is the single best thing you can do to get them merged.
