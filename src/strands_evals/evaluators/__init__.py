@@ -5,6 +5,7 @@ from .coherence_evaluator import CoherenceEvaluator
 from .conciseness_evaluator import ConcisenessEvaluator
 from .correctness_evaluator import CorrectnessEvaluator
 from .deterministic import (
+    AnswerLeakageEvaluator,
     Contains,
     Equals,
     SkillInvoked,
@@ -38,6 +39,7 @@ from .trajectory_evaluator import TrajectoryEvaluator
 from .typed_rubric_evaluator import TypedRubricEvaluator
 
 __all__ = [
+    "AnswerLeakageEvaluator",
     "SkillSelectionAccuracyEvaluator",
     "SkillInstructionFollowingEvaluator",
     "SkillInvoked",

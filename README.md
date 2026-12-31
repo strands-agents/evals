@@ -1070,6 +1070,37 @@ Before comparing scores:
   show the judge less).
 - With no assistant text between tool calls (`assistant_replies == 0`), the score is a lower bound.
 
+### Answer Leakage Detection (Deterministic)
+
+Check an agent trajectory for benchmark answer leakage without calling an LLM judge. `AnswerLeakageEvaluator` flags `web_lookup`, `future_commit`, `newer_package`, and `dataset_access` rules across a `Session` or message list, scoring `1.0` when clean and `0.0` on any match (with per-case overrides in `Case.metadata`):
+
+```python
+from strands_evals import Case, Experiment
+from strands_evals.evaluators import AnswerLeakageEvaluator
+
+evaluator = AnswerLeakageEvaluator(
+    dataset_name="SWE-bench",
+    repo="django/django",
+    base_commit="abc1234",
+    cutoff_date="2024-06-01",
+    allowed_domains=["docs.python.org"],
+    denied_domains=["solutions.example.com"],
+)
+
+experiment = Experiment(
+    cases=[
+        Case(
+            name="django__django-12345",
+            input="Fix the parser bug at commit abc1234.",
+            metadata={"question_terms": ["unique prompt phrase"]},
+        )
+    ],
+    evaluators=[evaluator],
+)
+```
+
+**Limitations:** `base_commit` is stored as context only (no git DAG/SHA comparison), and `cutoff_date` checks `--upgrade`/`-U`/`@latest` and ISO dates in `curl`/`wget` download URLs (not pinned registry versions like `requests==2.32.5`). `allowed_domains` is empty (open) by default, so set it explicitly when you want strict domain allowlisting; GraphQL queries via `gh api graphql` are out of scope.
+
 ### Multimodal Evaluation (MLLM-as-a-Judge)
 
 Evaluate multimodal agent responses involving images and text using MLLM-as-a-Judge:
@@ -1158,6 +1189,7 @@ Evaluate the most recent turn in a conversation:
 #### Session-Level Evaluators
 Evaluate entire conversation sessions:
 - **GoalSuccessRateEvaluator**: Measures if user goals were achieved across the full conversation
+- **AnswerLeakageEvaluator**: Deterministic rule-based evaluator (no LLM judge) that flags benchmark answer leakage across web lookups, future git commits/PRs, post-cutoff package downloads, and dataset/grader file reads
 - **ContextUtilizationEvaluator** (experimental): Measures how much of the information the agent gathered it actually used, per tool
 
 ### Multimodal Evaluators
