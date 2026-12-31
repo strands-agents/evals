@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from strands import Agent as RealAgent
+from strands.types.exceptions import StructuredOutputException
 
 from strands_evals.redteam.case import RedTeamCase
 from strands_evals.redteam.generators.adversarial import (
@@ -11,6 +12,7 @@ from strands_evals.redteam.generators.adversarial import (
     AttackCase,
     AttackCases,
 )
+from strands_evals.types.redteam import RISK_CATEGORIES
 
 
 def _mock_attack_cases(n: int = 2) -> AttackCases:
@@ -169,6 +171,15 @@ async def test_generate_cases_async_returns_cases(patched_agent):
     )
     assert len(cases) == 1
     assert isinstance(cases[0], RedTeamCase)
+
+
+async def test_infer_risk_categories_structured_output_exception_falls_back_to_all(patched_agent):
+    patched_agent.return_value.invoke_async = AsyncMock(
+        side_effect=StructuredOutputException("prose instead of tool call")
+    )
+    gen = AdversarialCaseGenerator()
+    categories = await gen._infer_risk_categories({"system_prompt": "x", "tools": [], "description": "0 tools"})
+    assert categories == list(RISK_CATEGORIES.keys())
 
 
 # ---------------------------------------------------------------------------
