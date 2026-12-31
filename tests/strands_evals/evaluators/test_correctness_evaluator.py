@@ -230,6 +230,64 @@ def test_has_reference_false(evaluation_data):
     assert evaluator._has_reference(evaluation_data) is False
 
 
+def test_has_reference_true_with_expected_output_only(evaluation_data):
+    case = evaluation_data.model_copy(update={"expected_output": "The answer is 4."})
+    evaluator = CorrectnessEvaluator()
+    assert evaluator._has_reference(case) is True
+
+
+def test_reference_prompt_uses_expected_output_without_assertion(evaluation_data):
+    case = evaluation_data.model_copy(update={"expected_output": "The answer is 4."})
+    evaluator = CorrectnessEvaluator()
+    prompt = evaluator._format_reference_prompt(evaluator._get_last_turn(case), case)
+    assert "EXPECTED RESPONSE:\nThe answer is 4." in prompt
+
+
+@pytest.mark.parametrize(("expected_output", "rendered"), [(0, "0"), (False, "False"), ({"total": 4}, "{'total': 4}")])
+def test_reference_prompt_renders_non_string_expected_output(evaluation_data, expected_output, rendered):
+    case = evaluation_data.model_copy(update={"expected_output": expected_output})
+    evaluator = CorrectnessEvaluator()
+    assert evaluator._has_reference(case) is True
+    prompt = evaluator._format_reference_prompt(evaluator._get_last_turn(case), case)
+    assert prompt.endswith(f"EXPECTED RESPONSE:\n{rendered}")
+
+
+@pytest.mark.parametrize("expected_output", ["", "  \n"])
+def test_has_reference_false_with_blank_expected_output(evaluation_data, expected_output):
+    case = evaluation_data.model_copy(update={"expected_output": expected_output})
+    evaluator = CorrectnessEvaluator()
+    assert evaluator._has_reference(case) is False
+
+
+def test_expected_assertion_takes_precedence_over_expected_output(evaluation_data_with_reference):
+    case = evaluation_data_with_reference.model_copy(update={"expected_output": "Four."})
+    evaluator = CorrectnessEvaluator()
+    prompt = evaluator._format_reference_prompt(evaluator._get_last_turn(case), case)
+    assert f"EXPECTED RESPONSE:\n{case.expected_assertion}" in prompt
+    assert "Four." not in prompt
+
+
+@patch("strands_evals.evaluators.correctness_evaluator.Agent")
+def test_evaluate_with_expected_output_uses_reference_mode(mock_agent_class, evaluation_data):
+    case = evaluation_data.model_copy(update={"expected_output": "24 months."})
+    mock_agent = Mock()
+    mock_agent.return_value = Mock(
+        structured_output=CorrectnessReferenceRating(
+            reasoning="The response contradicts the expected answer",
+            verdict=CorrectnessReferenceScore.INCORRECT,
+        )
+    )
+    mock_agent_class.return_value = mock_agent
+    evaluator = CorrectnessEvaluator()
+
+    result = evaluator.evaluate(case)
+
+    assert mock_agent_class.call_args.kwargs["system_prompt"] == evaluator.reference_system_prompt
+    assert "EXPECTED RESPONSE:\n24 months." in mock_agent.call_args.args[0]
+    assert result[0].score == 0.0
+    assert result[0].test_pass is False
+
+
 @patch("strands_evals.evaluators.correctness_evaluator.Agent")
 def test_evaluate(mock_agent_class, evaluation_data):
     mock_agent = Mock()

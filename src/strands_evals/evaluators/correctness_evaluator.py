@@ -53,8 +53,10 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
     - **Basic mode**: Evaluates correctness based on the conversation context and the
       assistant's response alone. Uses a 3-level scoring rubric
       (Perfectly Correct=1.0, Partially Correct=0.5, Incorrect=0.0).
-    - **Reference mode**: When `expected_assertion` is provided on the evaluation case,
-      evaluates whether the agent's response is correct by comparing it to the reference.
+    - **Reference mode**: When `expected_assertion` or `expected_output` is provided on the
+      evaluation case, evaluates whether the agent's response is correct by comparing it to
+      the reference. `expected_assertion` is used when both are set. A blank `expected_output`
+      string is not a reference.
       Uses a binary CORRECT/INCORRECT scoring rubric (CORRECT=1.0, INCORRECT=0.0).
     """
 
@@ -81,8 +83,8 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
         disclosure: DisclosureMode = "never",
     ):
         # `disclosure` applies to the basic path only. The reference path (a case with
-        # `expected_assertion`) inlines no trajectory, just the user query, the response
-        # and the expected text, so there is nothing to disclose there.
+        # `expected_assertion` or `expected_output`) inlines no trajectory, just the user
+        # query, the response and the expected text, so there is nothing to disclose there.
         super().__init__(name=name)
         self.system_prompt = system_prompt if system_prompt is not None else get_template(version).SYSTEM_PROMPT
         self.reference_system_prompt = (
@@ -94,9 +96,22 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
         self.model = model
         self.disclosure = self._validate_disclosure(disclosure)
 
+    def _reference(self, evaluation_case: EvaluationData[InputT, OutputT]) -> str | None:
+        """Return the reference answer: expected_assertion if set, otherwise expected_output.
+
+        expected_output is checked against None, not truthiness, so `0` and `False` count.
+        A blank string gives the judge nothing to compare against, so it is not a reference.
+        """
+        if evaluation_case.expected_assertion:
+            return evaluation_case.expected_assertion
+        if evaluation_case.expected_output is None:
+            return None
+        reference = str(evaluation_case.expected_output)
+        return reference if reference.strip() else None
+
     def _has_reference(self, evaluation_case: EvaluationData[InputT, OutputT]) -> bool:
-        """Check if the evaluation case contains an expected_assertion for reference-based evaluation."""
-        return bool(evaluation_case.expected_assertion)
+        """Check if the evaluation case has a reference answer for reference-based evaluation."""
+        return self._reference(evaluation_case) is not None
 
     def evaluate(self, evaluation_case: EvaluationData[InputT, OutputT]) -> list[EvaluationOutput]:
         parsed_input = self._get_last_turn(evaluation_case)
@@ -181,6 +196,6 @@ class CorrectnessEvaluator(Evaluator[InputT, OutputT]):
         parts = []
         parts.append(f"USER QUERY:\n{user_prompt}")
         parts.append(f"AGENT RESPONSE:\n{parsed_input.agent_response.text}")
-        parts.append(f"EXPECTED RESPONSE:\n{evaluation_case.expected_assertion}")
+        parts.append(f"EXPECTED RESPONSE:\n{self._reference(evaluation_case)}")
 
         return "\n\n".join(parts)
