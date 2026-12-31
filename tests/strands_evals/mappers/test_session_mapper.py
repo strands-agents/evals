@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import pytest
+
 from strands_evals.mappers.session_mapper import SessionMapper
 from strands_evals.types.trace import Session
 
@@ -101,3 +103,43 @@ class TestParseTimestamp:
         """An unsupported type (e.g. list) falls back to current UTC time."""
         result = self.mapper.parse_timestamp([1, 2, 3])
         assert result.tzinfo == timezone.utc
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            1700000000,
+            1700000000000,
+            1700000000000000,
+            1700000000000000000,
+            "1700000000",
+            "1700000000000",
+            "1700000000000000",
+            "1700000000000000000",
+        ],
+    )
+    def test_epoch_units_int_and_ascii_string(self, value: int | str):
+        """Seconds, ms, us, and ns epochs (int or ASCII digits) decode to the encoded instant."""
+        expected = datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
+        result = self.mapper.parse_timestamp(value)
+        assert result.tzinfo == timezone.utc
+        assert abs((result - expected).total_seconds()) < 1e-3
+
+    @pytest.mark.parametrize(
+        "malformed",
+        [
+            "\u00b2",
+            "\u0661\u0662\u0663",
+            "9" * 25,
+            10**25,
+            float("nan"),
+            float("inf"),
+            True,
+        ],
+    )
+    def test_malformed_or_overflowing_inputs_fall_back(self, malformed: Any):
+        """Non-ASCII digit strings, overflowing epochs, NaN/Inf, and bools degrade safely to now(utc)."""
+        before = datetime.now(timezone.utc)
+        result = self.mapper.parse_timestamp(malformed)
+        after = datetime.now(timezone.utc)
+        assert result.tzinfo == timezone.utc
+        assert before <= result <= after
