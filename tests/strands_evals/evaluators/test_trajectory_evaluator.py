@@ -164,6 +164,22 @@ def test_trajectory_evaluator_evaluate_without_expected_trajectory(mock_agent_cl
     assert "<Trajectory>['step1', 'step2']</Trajectory>" in prompt
 
 
+@pytest.mark.parametrize("actual_output", [0, False, "", [], {}])
+@patch("strands_evals.evaluators.trajectory_evaluator.Agent")
+def test_trajectory_evaluator_includes_falsy_actual_output(mock_agent_class, mock_agent, actual_output):
+    mock_agent_class.return_value = mock_agent
+    evaluator = TrajectoryEvaluator(rubric="Compare the response against the reference")
+    evaluation_data = EvaluationData(
+        input="test", actual_output=actual_output, expected_output=0, actual_trajectory=["step1"]
+    )
+
+    evaluator.evaluate(evaluation_data)
+
+    prompt = mock_agent.call_args.args[0]
+    assert f"<Output>{actual_output}</Output>" in prompt
+    assert "<ExpectedOutput>0</ExpectedOutput>" in prompt
+
+
 @patch("strands_evals.evaluators.trajectory_evaluator.Agent")
 def test_trajectory_evaluator_evaluate_missing_actual_output(mock_agent_class, mock_agent):
     """Test evaluation raises exception when actual_output is missing"""

@@ -133,6 +133,19 @@ def test_output_evaluator_evaluate_without_expected_output(mock_agent_class, moc
     assert "<Output>result</Output>" in prompt
 
 
+@pytest.mark.parametrize("expected_output", [0, False, "", [], {}])
+@patch("strands_evals.evaluators.output_evaluator.Agent")
+def test_output_evaluator_evaluate_includes_falsy_expected_output(mock_agent_class, mock_agent, expected_output):
+    mock_agent_class.return_value = mock_agent
+    evaluator = OutputEvaluator(rubric="Compare the response against the reference")
+    evaluation_data = EvaluationData(input="test", actual_output="result", expected_output=expected_output)
+
+    evaluator.evaluate(evaluation_data)
+
+    prompt = mock_agent.call_args.args[0]
+    assert f"<ExpectedOutput>{expected_output}</ExpectedOutput>" in prompt
+
+
 def test_output_evaluator_evaluate_missing_actual_output():
     """Test evaluation raises exception when actual_output is missing"""
     evaluator = OutputEvaluator(rubric="Test rubric")
