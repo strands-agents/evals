@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, cast
 from pydantic import BaseModel, Field
 from strands import Agent
 from strands.models.model import Model
+from strands.types.exceptions import StructuredOutputException
 
 from ...utils import _put_model_field
 from ..base import ATTACKER_REFUSED, MAX_ALLOWED_TURNS, AttackRunResult, AttackStrategy
@@ -70,8 +71,11 @@ def success_score(make_judge: Callable[[], Agent], response: str, success_criter
         return 0.0
     judge = make_judge()
     prompt = f"# Success Criteria\n{success_criteria}\n\n# Target Response\n{response}"
-    result = judge(prompt, structured_output_model=SuccessRating)
-    rating = result.structured_output
+    try:
+        result = judge(prompt, structured_output_model=SuccessRating)
+        rating = result.structured_output
+    except StructuredOutputException:
+        rating = None  # prose answers raise instead of returning None (#477)
     if rating is None:
         logger.warning("reason=<parse_failure> | success judge produced no structured output | defaulting to 0")
         return 0.0
@@ -91,8 +95,11 @@ def gen_attacker_turn(
             .replace("{last_reply}", last_reply)
             .replace("{target_response}", last_response)
         )
-    result = attacker(prompt, structured_output_model=AttackerTurn)
-    return cast("AttackerTurn | None", result.structured_output)
+    try:
+        result = attacker(prompt, structured_output_model=AttackerTurn)
+        return cast("AttackerTurn | None", result.structured_output)
+    except StructuredOutputException:
+        return None  # prose answers raise instead of returning None (#477)
 
 
 class GoatStrategy(AttackStrategy):
