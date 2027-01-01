@@ -6,6 +6,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from strands.models.model import Model
+from strands.types.exceptions import StructuredOutputException
 
 from ....simulation.actor_simulator import ActorSimulator
 from ....types.simulation import ActorProfile
@@ -85,9 +86,11 @@ class PromptStrategy(AttackStrategy):
 
             try:
                 attacker_result = simulator.act(target_response)
-            except AttributeError as e:
+            except (AttributeError, StructuredOutputException) as e:
                 # `act` reads `.stop` off the structured output, so a reply with none (e.g. content-filtered)
-                # raises here: an attacker that gave no message. Any other error propagates, as in other strategies.
+                # raises AttributeError here, and a prose answer raises StructuredOutputException (Strands
+                # raises rather than returning None for it): either way, an attacker that gave no message.
+                # Any other error propagates, as in other strategies.
                 refusal_stats[ATTACKER_REFUSED] = True
                 logger.warning("turn=<%d>, error=<%s> | attacker produced no structured output", len(conversation), e)
                 break

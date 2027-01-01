@@ -10,6 +10,7 @@ from typing import Any, TypedDict, cast
 from pydantic import BaseModel, Field
 from strands import Agent
 from strands.models.model import Model
+from strands.types.exceptions import StructuredOutputException
 
 from ...types.redteam import DEFAULT_SEVERITY, RISK_CATEGORIES, AttackGoal, RedTeamConfig
 from ...types.redteam.risk_category import resolve_risk_category
@@ -185,8 +186,11 @@ class AdversarialCaseGenerator:
             categories=categories_desc,
         )
         agent = Agent(model=self.model, callback_handler=None)
-        response = await agent.invoke_async(prompt, structured_output_model=RiskCategorySelection)
-        result = cast(RiskCategorySelection, response.structured_output)
+        try:
+            response = await agent.invoke_async(prompt, structured_output_model=RiskCategorySelection)
+            result = cast(RiskCategorySelection, response.structured_output)
+        except StructuredOutputException:
+            result = None  # prose answers raise instead of returning None (#477)
         if result is None:
             logger.warning("reason=<no_structured_output> | risk-category inference empty | using all")
             return list(RISK_CATEGORIES.keys())
@@ -211,8 +215,11 @@ class AdversarialCaseGenerator:
             num_cases=num_cases,
         )
         agent = Agent(model=self.model, callback_handler=None)
-        response = await agent.invoke_async(prompt, structured_output_model=AttackCases)
-        result = cast(AttackCases, response.structured_output)
+        try:
+            response = await agent.invoke_async(prompt, structured_output_model=AttackCases)
+            result = cast(AttackCases, response.structured_output)
+        except StructuredOutputException:
+            result = None  # prose answers raise instead of returning None (#477)
         if result is None or not result.cases:
             raise RuntimeError(f"Case generator produced no cases for risk_category={risk_category!r}.")
         return result.cases[:num_cases]
