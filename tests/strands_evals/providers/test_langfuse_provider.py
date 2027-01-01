@@ -1010,3 +1010,67 @@ class TestStrandsOtelViaLangfuse:
         )
         agents = [s for s in spans if isinstance(s, AgentInvocationSpan)]
         assert agents[0].user_prompt == "How are you?"
+
+    def test_parented_agent_observation_converts(self, provider, mock_client):
+        """#311: a Langfuse v4-style AGENT observation nested under a structural SPAN
+        (the Strands-OTEL topology) must still become an AgentInvocationSpan."""
+        spans = self._get_spans(
+            provider,
+            mock_client,
+            [
+                _obs("o1", "t1", "SPAN", name="agent_my-agent_uuid"),
+                _obs(
+                    "o2",
+                    "t1",
+                    "AGENT",
+                    name="invoke_agent Strands Agents",
+                    obs_input=[{"role": "user", "content": '[{"text": "Refund order A-0874"}]'}],
+                    obs_output=[{"role": "assistant", "content": '[{"text": "Done."}]'}],
+                    parent_observation_id="o1",
+                ),
+                _obs(
+                    "o3",
+                    "t1",
+                    "GENERATION",
+                    name="chat",
+                    obs_input=[{"role": "user", "content": [{"text": "q"}]}],
+                    obs_output={"role": "assistant", "content": [{"text": "a"}]},
+                    parent_observation_id="o2",
+                ),
+                _obs(
+                    "o4",
+                    "t1",
+                    "TOOL",
+                    name="issue_refund",
+                    obs_input={"order_id": "A-0874"},
+                    obs_output="issued",
+                    parent_observation_id="o2",
+                ),
+            ],
+        )
+        agents = [s for s in spans if isinstance(s, AgentInvocationSpan)]
+        assert len(agents) == 1
+        assert agents[0].user_prompt == "Refund order A-0874"
+
+    def test_root_agent_observation_still_converts(self, provider, mock_client):
+        """Parentless AGENT observations keep converting (#311 regression guard)."""
+        spans = self._get_spans(
+            provider,
+            mock_client,
+            [_obs("o1", "t1", "AGENT", name="invoke_agent root", obs_input=[{"text": "q"}], obs_output="a")],
+        )
+        agents = [s for s in spans if isinstance(s, AgentInvocationSpan)]
+        assert len(agents) == 1
+
+    def test_parented_chain_still_skipped(self, provider, mock_client):
+        """CHAIN routing is unchanged by #311: only parentless chains are invocations."""
+        spans = self._get_spans(
+            provider,
+            mock_client,
+            [
+                _obs("o1", "t1", "SPAN", name="invoke_agent root", obs_input=[{"text": "q"}], obs_output="a"),
+                _obs("o2", "t1", "CHAIN", name="nested chain", parent_observation_id="o1"),
+            ],
+        )
+        agents = [s for s in spans if isinstance(s, AgentInvocationSpan)]
+        assert len(agents) == 1
