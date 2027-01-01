@@ -201,13 +201,15 @@ class LangfuseProvider(TraceProvider):
         - GENERATION — LLM call (LangChain, Strands, LlamaIndex, etc.)
         - TOOL — Tool invocation (LangChain sends these)
         - CHAIN — Orchestration/agent (root chain = agent invocation)
+        - AGENT — Agent invocation (Langfuse v4+; Strands-OTEL nests it under a SPAN
+          wrapper, so it may carry a parent)
         - SPAN — Strands-specific spans (fallback by ``obs.name``)
 
         Routing:
             obs.type == "GENERATION"                        → InferenceSpan
             obs.type == "TOOL"                              → ToolExecutionSpan
+            obs.type == "AGENT"                             → AgentInvocationSpan (parented or not)
             obs.type == "CHAIN" and no parent               → AgentInvocationSpan
-            obs.type == "AGENT" and no parent               → AgentInvocationSpan (Langfuse v4+)
             obs.type == "SPAN", name starts "execute_tool"  → ToolExecutionSpan
             obs.type == "SPAN", name starts "invoke_agent"  → AgentInvocationSpan
             Otherwise                                       → None (skipped)
@@ -220,7 +222,13 @@ class LangfuseProvider(TraceProvider):
         if obs_type == "TOOL":
             return self._convert_tool_execution(obs, session_id)
 
-        if obs_type in ("CHAIN", "AGENT") and obs.parent_observation_id is None:
+        # Langfuse v4+ marks agent invocations with the AGENT type itself; a parent does not
+        # change that - Strands-OTEL nests invoke_agent under a structural agent_<uuid> SPAN,
+        # and skipping parented AGENT observations lost every AgentInvocationSpan (#311).
+        if obs_type == "AGENT":
+            return self._convert_agent_invocation(obs, session_id)
+
+        if obs_type == "CHAIN" and obs.parent_observation_id is None:
             return self._convert_agent_invocation(obs, session_id)
 
         # Strands-specific fallback for SPAN type
