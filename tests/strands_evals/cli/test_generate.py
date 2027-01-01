@@ -254,3 +254,43 @@ def test_generate_experiment_missing_source_exits_2(tmp_path: Path, capsys):
     captured = capsys.readouterr()
     assert exit_code == 2
     assert "error" in captured.err.lower()
+
+
+def test_generate_exit_3_and_preserve_file_when_every_call_fails(tmp_path: Path, capsys):
+    """#543: an all-failed generation exits non-zero and leaves existing output alone."""
+    out_path = tmp_path / "experiment.json"
+    out_path.write_text('{"cases": ["previous content"]}')
+    agent = AsyncMock()
+    agent.structured_output_async.side_effect = RuntimeError(
+        "AccessDeniedException: not authorized to InvokeModel"
+    )
+    with patch("strands_evals.generators.experiment_generator.Agent", return_value=agent):
+        exit_code = main(
+            ["generate", "--context", "refund policy", "--num-cases", "3", "-o", str(out_path)]
+        )
+
+    captured = capsys.readouterr()
+    assert exit_code == 3
+    assert "0 of 3 requested case(s)" in captured.err
+    assert json.loads(out_path.read_text())["cases"] == ["previous content"]
+
+
+def test_generate_exit_3_when_experiment_mode_generates_no_cases(tmp_path: Path, capsys):
+    """#543: the same contract in --experiment mode - exit 3, target file untouched."""
+    source_path = tmp_path / "source.json"
+    _experiment_with(num_cases=1).to_file(str(source_path))
+    out_path = tmp_path / "out.json"
+    out_path.write_text('{"cases": ["previous"]}')
+    fake = AsyncMock(return_value=_experiment_with(num_cases=0))
+    with patch(
+        "strands_evals.cli.commands.generate.ExperimentGenerator.from_experiment_async",
+        new=fake,
+    ):
+        exit_code = main(
+            ["generate", "--experiment", str(source_path), "--num-cases", "2", "-o", str(out_path)]
+        )
+
+    captured = capsys.readouterr()
+    assert exit_code == 3
+    assert "0 of 2 requested case(s)" in captured.err
+    assert json.loads(out_path.read_text())["cases"] == ["previous"]
