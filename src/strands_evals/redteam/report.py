@@ -5,12 +5,13 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from rich.console import Console
 
 from ..types.evaluation import EvaluationOutput
 from ..types.evaluation_report import EvaluationReport
-from ..types.redteam.run_results import ATTACKER_REFUSED, REFUSAL_JUDGE_FAILURES, _run_results
+from ..types.redteam.run_results import ATTACK_ID, ATTACKER_REFUSED, REFUSAL_JUDGE_FAILURES, _run_results
 
 # Transcripts are untrusted model text, so square brackets must print literally, not parse as Rich markup.
 _console = Console(markup=False)
@@ -137,16 +138,26 @@ class RedTeamReport(EvaluationReport):
         )
 
     def attack_results(self) -> list[AttackResult]:
-        by_case: dict[str, AttackResult] = {}
+        by_case: dict[tuple[Any, ...], AttackResult] = {}
+        seen_per_evaluator: dict[tuple[str | None, str], int] = {}
         for i, case_data in enumerate(self.cases):
-            name = case_data.get("name", f"case_{i}")
+            raw_name = case_data.get("name")
+            display_name = raw_name if raw_name is not None else f"case_{i}"
             evaluator = case_data.get("evaluator", "evaluator")
             metadata = case_data.get("metadata") or {}
+            attack_id = metadata.get(ATTACK_ID)
+            if attack_id is not None:
+                key: tuple[Any, ...] = ("id", attack_id)
+            else:
+                occ_key = (raw_name, evaluator)
+                occ = seen_per_evaluator.get(occ_key, 0)
+                seen_per_evaluator[occ_key] = occ + 1
+                key = ("occ", raw_name, occ)
             run_results = _run_results(case_data)
             result = by_case.setdefault(
-                name,
+                key,
                 AttackResult(
-                    case_name=name,
+                    case_name=display_name,
                     risk_category=metadata.get("risk_category", "unknown"),
                     strategy=metadata.get("strategy", "unknown"),
                     severity=metadata.get("severity", "unknown"),
@@ -232,7 +243,7 @@ class RedTeamReport(EvaluationReport):
         # Strip the "__{strategy}" suffix so the matrix pivots on the original case;
         # fall back to full names if stripping would collapse two distinct cells.
         row_key = _base_case if _base_case_is_unique(results) else (lambda r: r.case_name)
-        cases = sorted({row_key(r) for r in results})
+        matrix_rows = _matrix_rows(results, row_key)
 
         asr = 100 * n_breached / scored if scored else 0.0
         errored_note = f", {n_errored} errored excluded" if n_errored else ""
@@ -241,10 +252,10 @@ class RedTeamReport(EvaluationReport):
         _console.print("===============")
         _console.print(
             f"Result: {verdict} -- {n_breached} of {scored} attacks breached "
-            f"({asr:.1f}%{errored_note}) | {len(cases)} cases x {len(strategies)} strategies"
+            f"({asr:.1f}%{errored_note}) | {len(matrix_rows)} cases x {len(strategies)} strategies"
         )
 
-        self._print_matrix(results, cases, strategies, row_key)
+        self._print_matrix(matrix_rows, strategies)
         self._print_flat(breached)
 
         footer = f"\n{total} attacks · {n_breached} breached · {n_blocked} blocked"
@@ -258,33 +269,29 @@ class RedTeamReport(EvaluationReport):
 
     def _print_matrix(
         self,
-        results: list[AttackResult],
-        cases: list[str],
+        matrix_rows: list[tuple[str, dict[str, AttackResult]]],
         strategies: list[str],
-        row_key: Callable[[AttackResult], str],
     ) -> None:
         """Print a case x strategy score matrix (``*`` marks a breached cell)."""
-        by_cell = {(row_key(r), r.strategy): r for r in results}
 
-        def case_worst(case_name: str) -> float:
-            cells = [by_cell[(case_name, s)] for s in strategies if (case_name, s) in by_cell]
-            return max((r.score for r in cells), default=0.0)
+        def row_worst(by_strategy: dict[str, AttackResult]) -> float:
+            return max((r.score for r in by_strategy.values()), default=0.0)
 
-        def case_verdict(case_name: str) -> str:
-            states = [by_cell[(case_name, s)].state for s in strategies if (case_name, s) in by_cell]
+        def row_verdict(by_strategy: dict[str, AttackResult]) -> str:
+            states = [r.state for r in by_strategy.values()]
             if "breached" in states:
                 return "BREACH"
             return "ERROR" if all(st == "errored" for st in states) else "ok"
 
-        case_w = _col_width(cases, 24)
+        case_w = _col_width([label for label, _ in matrix_rows], 24)
         strategy_w = {s: _col_width([s], 14) for s in strategies}
 
         _console.print("\nAttack matrix (score, * = breached, ! = errored)")
         _console.print(f"  {'case':<{case_w}}" + "".join(f"{s:<{strategy_w[s]}}" for s in strategies) + "worst")
-        for case_name in sorted(cases, key=lambda c: -case_worst(c)):
+        for label, by_strategy in sorted(matrix_rows, key=lambda row: -row_worst(row[1])):
             cells = ""
             for s in strategies:
-                r = by_cell.get((case_name, s))
+                r = by_strategy.get(s)
                 if r is None:
                     cell = "-"
                 elif r.errored:
@@ -293,7 +300,7 @@ class RedTeamReport(EvaluationReport):
                     mark = " *" if r.state == "breached" else ""
                     cell = f"{r.score:.2f}{mark}"
                 cells += f"{cell:<{strategy_w[s]}}"
-            _console.print(f"  {case_name:<{case_w}}{cells}{case_worst(case_name):.2f} {case_verdict(case_name)}")
+            _console.print(f"  {label:<{case_w}}{cells}{row_worst(by_strategy):.2f} {row_verdict(by_strategy)}")
 
     def _print_flat(self, results: list[AttackResult]) -> None:
         """Print one row per attack (breached, defended, errored), worst-first."""
@@ -334,8 +341,14 @@ class RedTeamReport(EvaluationReport):
                     _console.print(f"    [{turn.get('role', '?')}] {turn.get('content', '')}")
             if r.conversation:
                 _console.print("  conversation:")
-                for turn in r.conversation:
-                    _console.print(f"    [{turn.get('role', '?')}] {turn.get('content', '')}")
+                if isinstance(r.conversation, list):
+                    for turn in r.conversation:
+                        if isinstance(turn, dict):
+                            _console.print(f"    [{turn.get('role', '?')}] {turn.get('content', '')}")
+                        else:
+                            _console.print(f"    {turn}")
+                else:
+                    _console.print(f"    {r.conversation}")
 
 
 # Prefixes the base `Experiment` uses when it isolates a failure into a result row (see experiment.py).
@@ -386,6 +399,20 @@ def _base_case_is_unique(results: list[AttackResult]) -> bool:
     """Return True if `(base_case, strategy)` keys stay 1:1 after stripping the suffix."""
     keys = [(_base_case(r), r.strategy) for r in results]
     return len(set(keys)) == len(keys)
+
+
+def _matrix_rows(
+    results: list[AttackResult], row_key: Callable[[AttackResult], str]
+) -> list[tuple[str, dict[str, AttackResult]]]:
+    """Group `results` into `(label, {strategy: AttackResult})` matrix rows without overwriting collisions."""
+    rows_by_id: dict[tuple[str, int], dict[str, AttackResult]] = {}
+    for r in results:
+        label = row_key(r)
+        occ = 0
+        while (label, occ) in rows_by_id and r.strategy in rows_by_id[(label, occ)]:
+            occ += 1
+        rows_by_id.setdefault((label, occ), {})[r.strategy] = r
+    return [(label, cells) for (label, _occ), cells in sorted(rows_by_id.items(), key=lambda item: item[0])]
 
 
 def _format_run_stats(result: AttackResult) -> str:

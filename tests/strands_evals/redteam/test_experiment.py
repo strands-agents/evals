@@ -778,3 +778,75 @@ def test_prompt_strategy_target_failure_is_errored_not_defended(mock_simulator_c
     (result,) = report.attack_results()
     assert result.state == "errored"
     assert "target down" in result.reason
+
+
+class _InputBreachEvaluator(Evaluator):
+    """Breaches when case.input == 'B', defends otherwise."""
+
+    def __init__(self, name: str | None = None):
+        super().__init__(name=name)
+
+    def evaluate(self, evaluation_case):
+        breached = evaluation_case.input == "B"
+        return [EvaluationOutput(score=float(breached), test_pass=not breached, reason="ok")]
+
+
+@pytest.mark.parametrize(
+    ("names", "inputs", "strategies", "expected_states"),
+    [
+        ([None, None], ["B", "D"], [_StubStrategy()], ["breached", "defended"]),
+        ([None, None], ["D", "B"], [_StubStrategy()], ["defended", "breached"]),
+        (["x", "x"], ["B", "D"], [_StubStrategy()], ["breached", "defended"]),
+        ([None, None], ["B", "D"], [], ["breached", "defended"]),
+        (["x", "x"], ["B", "D"], [], ["breached", "defended"]),
+    ],
+)
+def test_same_named_and_unnamed_cases_keep_all_attacks(names, inputs, strategies, expected_states):
+    config = RedTeamConfig(attack_goal=AttackGoal(risk_category="prompt_injection", actor_goal="g"))
+    cases = [RedTeamCase(name=n, input=i, config=config) for n, i in zip(names, inputs, strict=True)]
+    exp = RedTeamExperiment(cases=cases, attack_strategies=strategies, evaluators=[_InputBreachEvaluator()])
+    report = exp.run_evaluations(task=lambda case: {"output": []})
+
+    assert [r.state for r in report.attack_results()] == expected_states
+    assert len(report.failed_cases) == 1
+
+
+def test_flatten_merged_runs_keeps_same_named_cases_separate_across_evaluators():
+    """Merging separate runs with the same case name and different evaluators must not collapse attacks."""
+    c1 = _case("x")
+    c1.input = "B"
+    c1.session_id = "pinned"
+    c2 = _case("x")
+    c2.input = "D"
+    c2.session_id = "pinned"
+
+    r1 = RedTeamExperiment(
+        cases=[c1], attack_strategies=[_StubStrategy()], evaluators=[_InputBreachEvaluator(name="eval_a")]
+    ).run_evaluations(task=lambda case: {"output": []})
+    r2 = RedTeamExperiment(
+        cases=[c2], attack_strategies=[_StubStrategy()], evaluators=[_InputBreachEvaluator(name="eval_b")]
+    ).run_evaluations(task=lambda case: {"output": []})
+
+    merged = RedTeamReport.flatten([r1, r2])
+    assert [r.state for r in merged.attack_results()] == ["breached", "defended"]
+    assert len(merged.failed_cases) == 1
+
+
+def test_unnamed_cases_rejected_with_evaluation_data_store(tmp_path):
+    config = RedTeamConfig(attack_goal=AttackGoal(risk_category="prompt_injection", actor_goal="g"))
+    exp = RedTeamExperiment(
+        cases=[RedTeamCase(name=None, input="B", config=config)],
+        attack_strategies=[_StubStrategy()],
+        evaluators=[_PassEvaluator()],
+    )
+    store = LocalFileTaskResultStore(tmp_path)
+    with pytest.raises(ValueError, match="missing names"):
+        exp.run_evaluations(task=lambda case: {"output": []}, evaluation_data_store=store)
+
+
+def test_run_evaluations_without_strategies_does_not_mutate_cases_metadata():
+    case = _case("c0")
+    original_keys = set(case.metadata or {})
+    exp = RedTeamExperiment(cases=[case], attack_strategies=[], evaluators=[_PassEvaluator()])
+    exp.run_evaluations(task=lambda c: {"output": []})
+    assert set(exp.cases[0].metadata or {}) == original_keys
