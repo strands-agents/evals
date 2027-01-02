@@ -212,6 +212,25 @@ def test_parse_text_result_markdown_fenced():
     assert result[0].span_id == "s1"
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{payload}",
+        "```json\n{payload}\n```",
+        "The agent wrote:\n```python\nrun()\n```\nMy annotation:\n{payload}",
+    ],
+    ids=["bare", "fenced", "after_code_sample"],
+)
+def test_parse_text_result_keeps_failure_whose_evidence_quotes_a_code_block(template):
+    """Code fences quoted in the evidence are not mistaken for the fence around the payload."""
+    evidence = "Agent answered with ```python\nrun()\n``` but never executed it"
+    payload = _make_json_response(
+        [{"location": "s1", "category": ["err"], "confidence": ["high"], "evidence": [evidence]}]
+    )
+    result = _parse_text_result(template.format(payload=payload))
+    assert [(f.span_id, f.evidence) for f in result] == [("s1", [evidence])]
+
+
 def test_parse_text_result_malformed_json():
     """Malformed JSON should return empty list, not crash."""
     result = _parse_text_result("this is not json at all")

@@ -185,6 +185,10 @@ def _extract_json(text: str) -> str:
          "Looking at the session, here are the failures:\n{ ... }".
       3. Clean JSON with no wrapping.
 
+    A fenced block is used only when it holds the detector payload. The
+    evidence often quotes code from the session, so the first pair of fences
+    can sit inside a JSON string, or wrap a code sample in the model's prose.
+
     For (2) we scan for balanced `{...}`/`[...]` spans (tracking string
     literals and escapes so brackets inside strings don't fool the matcher)
     and pick the one most likely to be the detector payload: a JSON object
@@ -199,13 +203,24 @@ def _extract_json(text: str) -> str:
     """
     match = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
     if match:
-        return match.group(1).strip()
+        fenced = match.group(1).strip()
+        if _is_detector_payload(fenced):
+            return fenced
 
     extracted = _extract_balanced_json(text)
     if extracted is not None:
         return extracted
 
     return text.strip()
+
+
+def _is_detector_payload(text: str) -> bool:
+    """Whether `text` is a JSON object with the detector's top-level `"errors"` key."""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict) and "errors" in parsed
 
 
 def _iter_balanced_spans(text: str, open_ch: str, close_ch: str) -> Iterator[str]:
