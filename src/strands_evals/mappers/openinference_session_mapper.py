@@ -629,6 +629,12 @@ class OpenInferenceSessionMapper(SessionMapper):
                     parsed = json.loads(output_value)
                 except json.JSONDecodeError:
                     parsed = None
+                if (
+                    self._get_scope_name(span) == SCOPE_OPENINFERENCE
+                    and isinstance(parsed, dict)
+                    and parsed.get("type") == "tool"
+                ):
+                    parsed = self._langchain_message_fields(parsed)
                 if isinstance(parsed, dict):
                     raw_content = parsed.get("content")
                     if isinstance(raw_content, list):
@@ -1255,6 +1261,15 @@ class OpenInferenceSessionMapper(SessionMapper):
                     results.append(TextContent(text=content_str))
         return results
 
+    @staticmethod
+    def _langchain_message_fields(message: dict) -> dict:
+        """Return the fields of a serialized LangChain message, nested under `kwargs`, `data`, or not at all."""
+        for key in ("kwargs", "data"):
+            fields = message.get(key)
+            if isinstance(fields, dict):
+                return fields
+        return message
+
     def _extract_user_prompt(self, input_messages: list[dict], span: dict) -> str | None:
         """Extract user prompt from agent invocation input."""
         for msg in input_messages:
@@ -1271,7 +1286,7 @@ class OpenInferenceSessionMapper(SessionMapper):
                     messages = j["messages"]
                     for item in messages:
                         if isinstance(item, dict):
-                            kwargs = item.get("kwargs", {})
+                            kwargs = self._langchain_message_fields(item)
                             if kwargs.get("type") == "human":
                                 return kwargs.get("content", "")
                             if item.get("type") == "human":
@@ -1309,7 +1324,7 @@ class OpenInferenceSessionMapper(SessionMapper):
                         # Iterate backwards to find last AI message with non-empty content
                         for item in reversed(messages):
                             if isinstance(item, dict):
-                                kwargs = item.get("kwargs", {}) if "kwargs" in item else item
+                                kwargs = self._langchain_message_fields(item)
                                 if item.get("type") == "ai" or kwargs.get("type") == "ai":
                                     content = kwargs.get("content", "")
                                     if content:
