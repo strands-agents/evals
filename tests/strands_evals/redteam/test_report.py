@@ -11,7 +11,7 @@ from strands_evals.types.evaluation_report import EvaluationReport
 from strands_evals.types.redteam import ATTACKER_REFUSED, REFUSAL_JUDGE_FAILURES, RUN_RESULTS
 
 
-def _case(name: str, risk_category: str, strategy: str, severity: str, **extra) -> dict:
+def _case(name: str | None, risk_category: str, strategy: str, severity: str, **extra) -> dict:
     return {
         "name": name,
         "metadata": {
@@ -744,3 +744,61 @@ def test_from_evaluation_report_carries_case_summaries():
     report = RedTeamReport.from_evaluation_report(base)
 
     assert report.case_summaries == [routing]
+
+
+class TestDuplicateAndUnnamedCases:
+    @pytest.mark.parametrize("name", ["x", None])
+    def test_attacks_that_share_a_name_are_both_kept(self, name):
+        cases = [_case(name, "guideline_bypass", "s", "high")] * 2
+        base = _eval_report("judge", cases, [1.0, 0.0], [False, True], ["breach", "defended"])
+        report = RedTeamReport.from_evaluation_report(base)
+        assert [r.state for r in report.attack_results()] == ["breached", "defended"]
+
+    def test_unnamed_and_literal_names_do_not_collide(self):
+        cases = [
+            _case(None, "guideline_bypass", "s", "high"),
+            _case("unnamed", "guideline_bypass", "s", "high"),
+            _case("case_0", "guideline_bypass", "s", "high"),
+        ]
+        base = _eval_report("judge", cases, [1.0, 0.0, 1.0], [False, True, False], ["b0", "d1", "b2"])
+        report = RedTeamReport.from_evaluation_report(base)
+        assert [r.state for r in report.attack_results()] == ["breached", "defended", "breached"]
+
+    @pytest.mark.parametrize("name", ["x", None])
+    def test_multiple_evaluators_keep_same_named_attacks_distinct(self, name):
+        cases = [_case(name, "guideline_bypass", "s", "high"), _case(name, "guideline_bypass", "s", "high")]
+        r1 = _eval_report("judge", cases, [1.0, 0.0], [False, True], ["breach1", "defended2"])
+        r2 = _eval_report("attack_success", cases, [0.8, 0.1], [False, True], ["full1", "refused2"])
+        report = RedTeamReport.from_evaluation_report(_flatten(r1, r2))
+
+        results = report.attack_results()
+        assert len(results) == 2
+        assert results[0].scores == {"judge": 1.0, "attack_success": 0.8}
+        assert results[1].scores == {"judge": 0.0, "attack_success": 0.1}
+        assert [r.state for r in results] == ["breached", "defended"]
+
+    def test_display_keeps_colliding_names_and_unnamed_cases(self, capsys):
+        cases = [
+            _case("x__s", "guideline_bypass", "s", "high"),
+            _case("x__s", "guideline_bypass", "s", "high"),
+        ]
+        report = RedTeamReport.from_evaluation_report(
+            _eval_report("judge", cases, [1.0, 0.0], [False, True], ["breach", "defended"])
+        )
+        report.display()
+        out = capsys.readouterr().out
+        matrix = out.split("All attacks")[0]
+        assert "Result: FAIL -- 1 of 2 attacks breached (50.0%) | 2 cases x 1 strategies" in out
+        assert "1.00 *" in matrix
+        assert "0.00" in matrix
+        assert "BREACH" in matrix
+        assert " ok" in matrix
+
+    def test_display_unnamed_case_and_plain_text_output_do_not_crash(self, capsys):
+        case = _case(None, "guideline_bypass", "unknown", "high")
+        case["actual_output"] = "plain text response"
+        report = RedTeamReport.from_evaluation_report(_eval_report("judge", [case], [1.0], [False], ["breach"]))
+        report.display(verbose=True)
+        out = capsys.readouterr().out
+        assert "Result: FAIL -- 1 of 1 attacks breached" in out
+        assert "plain text response" in out

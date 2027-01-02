@@ -10,6 +10,9 @@ if TYPE_CHECKING:
 # Name of the task-output `environment_state` entry `RedTeamReport` reads run stats from.
 RUN_RESULTS = "redteam_run_results"
 
+# Case metadata key giving each attack run a unique id shared across all evaluators that judge it.
+ATTACK_ID = "redteam_attack_id"
+
 # Run-stats key a strategy sets when its attacker model declined its role, and the conversation role of the
 # refused message it keeps for debugging (never sent, so it is the last entry and has no target reply). The
 # target was never fully tested, so `AttackSuccessEvaluator` and `RedTeamReport` treat the attack as

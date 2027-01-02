@@ -21,6 +21,7 @@ from ..evaluators.evaluator import Evaluator
 from ..evaluators.redteam import AttackSuccessEvaluator
 from ..experiment import Experiment
 from ..types import InputT, OutputT
+from ..types.redteam.run_results import ATTACK_ID
 from .case import RedTeamCase
 from .report import RedTeamReport
 from .strategies import AttackStrategy
@@ -148,21 +149,31 @@ class RedTeamExperiment(Experiment[InputT, OutputT, RedTeamReport]):
     def _expand_cross_product(self) -> list[Case[InputT, OutputT]]:
         """Return a new list of (case x strategy) work items; does not mutate `self._cases`.
 
-        Each item is a copy of the case named `"{case}__{label}"` and tagged with `metadata["strategy"] = label`
-        so cache keys stay unique. Each item also gets its own `session_id`, derived from the base case's
-        `session_id` and the strategy label, so spans and logs tagged with it don't mix the strategy variants
-        of one case, and a pinned base `session_id` gives the same variant ids on every run.
+        Each item is a copy of the case named `"{case}__{label}"` (or `None` if unnamed) and tagged with
+        `metadata["strategy"] = label` so cache keys stay unique, plus a fresh `metadata[ATTACK_ID]` shared
+        across all evaluators judging that attack. Each item also gets its own `session_id`, derived from
+        the base case's `session_id` and the strategy label, so spans and logs tagged with it don't mix the
+        strategy variants of one case, and a pinned base `session_id` gives the same variant ids on every run.
         """
         if not self._attack_strategies:
-            return list(self._cases)
+            expanded_no_strat: list[Case[InputT, OutputT]] = []
+            for case in self._cases:
+                item = case.model_copy(deep=True)
+                metadata = dict(item.metadata or {})
+                metadata[ATTACK_ID] = str(uuid.uuid4())
+                item.metadata = metadata
+                expanded_no_strat.append(item)
+            return expanded_no_strat
         expanded: list[Case[InputT, OutputT]] = []
         for case in self._cases:
             for strategy in self._attack_strategies:
                 item = case.model_copy(deep=True)
-                item.name = f"{case.name}__{strategy.label}"
+                if case.name is not None:
+                    item.name = f"{case.name}__{strategy.label}"
                 item.session_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"{case.session_id}:{strategy.label}"))
                 metadata = dict(item.metadata or {})
                 metadata["strategy"] = strategy.label
+                metadata[ATTACK_ID] = str(uuid.uuid4())
                 item.metadata = metadata
                 # Attached after the copy, so every variant shares the experiment's instance. A plain
                 # `Case` has no `strategy` field
