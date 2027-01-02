@@ -2860,3 +2860,51 @@ class TestOpenAIAgentsAdotFixtureIntegration:
         all_spans = [s for t in openai_agents_adot_session.traces for s in t.spans]
         for span in all_spans:
             assert span.span_info.session_id == "openai-agents-adot-sess"
+
+
+@pytest.mark.parametrize("status,expected_error", [("success", None), ("error", "error")])
+def test_langchain_tool_message_nested_under_data(status, expected_error):
+    """The ToolMessage is read from {"type": "tool", "data": {...}}, so a failed call is reported as failed."""
+    tool_message = {"content": "card declined", "type": "tool", "name": "pay", "tool_call_id": "c0", "status": status}
+    span = make_span(
+        name="pay",
+        attributes={
+            "openinference.span.kind": "TOOL",
+            "tool.name": "pay",
+            "input.value": json.dumps({"amount": 1}),
+            "output.value": json.dumps({"type": "tool", "data": tool_message}),
+        },
+    )
+
+    session = OpenInferenceSessionMapper().map_to_session([span], "sess-1")
+
+    tool_result = session.traces[0].spans[0].tool_result
+    assert tool_result.content == "card declined"
+    assert tool_result.error == expected_error
+    assert tool_result.tool_call_id == "c0"
+
+
+def test_langchain_agent_messages_nested_under_data():
+    """The prompt and final answer are read from {"type": ..., "data": {...}} messages."""
+
+    def message(kind, content):
+        return {"type": kind, "data": {"type": kind, "content": content}}
+
+    prompt = message("human", "Pay 1 euro")
+    span = make_span(
+        name="LangGraph",
+        attributes={
+            "openinference.span.kind": "CHAIN",
+            "input.value": json.dumps({"messages": [prompt]}),
+            "output.value": json.dumps(
+                {"messages": [prompt, message("ai", ""), message("ai", "Your card was declined.")]}
+            ),
+        },
+    )
+
+    session = OpenInferenceSessionMapper().map_to_session([span], "sess-1")
+
+    agent_span = session.traces[0].spans[0]
+    assert isinstance(agent_span, AgentInvocationSpan)
+    assert agent_span.user_prompt == "Pay 1 euro"
+    assert agent_span.agent_response == "Your card was declined."
