@@ -84,6 +84,65 @@ class TestEquals:
         assert d["evaluator_type"] == "Equals"
         assert "value" not in d
 
+    def test_strict_bool_default_unchanged(self):
+        # bool is a subclass of int: True == 1 passes by default (#793).
+        evaluator = Equals()
+        data = EvaluationData(input="q", actual_output=True, expected_output=1)
+        results = evaluator.evaluate(data)
+        assert results[0].score == 1.0
+        assert results[0].test_pass is True
+
+    def test_strict_bool_rejects_bool_vs_number(self):
+        evaluator = Equals(strict_bool=True)
+        for actual, expected in [(True, 1), (False, 0)]:
+            data = EvaluationData(input="q", actual_output=actual, expected_output=expected)
+            results = evaluator.evaluate(data)
+            assert results[0].score == 0.0
+            assert results[0].test_pass is False
+
+    def test_strict_bool_rejects_nested_bool_vs_number(self):
+        evaluator = Equals(strict_bool=True)
+        cases = [
+            ({"approved": 1}, {"approved": True}),
+            ([0], [False]),
+            ({"flags": [1, {"ok": 0}]}, {"flags": [True, {"ok": False}]}),
+        ]
+        for actual, expected in cases:
+            data = EvaluationData(input="q", actual_output=actual, expected_output=expected)
+            results = evaluator.evaluate(data)
+            assert results[0].test_pass is False, f"{actual!r} vs {expected!r} should fail"
+
+    def test_strict_bool_still_passes_matching_types(self):
+        evaluator = Equals(strict_bool=True)
+        cases = [
+            (True, True),
+            (False, False),
+            (1, 1.0),
+            ({"approved": True}, {"approved": True}),
+            ([0, False], [0, False]),
+            ("Paris", "Paris"),
+        ]
+        for actual, expected in cases:
+            data = EvaluationData(input="q", actual_output=actual, expected_output=expected)
+            results = evaluator.evaluate(data)
+            assert results[0].score == 1.0, f"{actual!r} vs {expected!r} should pass"
+            assert results[0].test_pass is True
+
+    def test_strict_bool_reason_on_type_mismatch(self):
+        evaluator = Equals(strict_bool=True)
+        data = EvaluationData(input="q", actual_output=True, expected_output=1)
+        results = evaluator.evaluate(data)
+        assert "strict_bool" in results[0].reason
+
+    def test_strict_bool_serializes_round_trip(self):
+        evaluator = Equals(value=42, strict_bool=True)
+        d = evaluator.to_dict()
+        assert d["strict_bool"] is True
+        restored = Equals(**{k: v for k, v in d.items() if k != "evaluator_type"})
+        assert restored.strict_bool is True
+        # Default is omitted, like every other default-valued field.
+        assert "strict_bool" not in Equals().to_dict()
+
 
 class TestContains:
     def test_substring_found(self):
